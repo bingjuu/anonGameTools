@@ -72,18 +72,6 @@ Ask in plain words and it looks into the running game and changes it for you. Wi
 - **See every step**: the reasoning and each tool call are folded into the chat; click to expand.
 - **Long chats keep going**: choose a 128K / 256K / 1M / custom context window; older content is tidied up automatically near the limit.
 
-<details>
-<summary>More screenshots: confirmation card, the stop-and-ask card, reasoning</summary>
-
-| | |
-|---|---|
-| <img src="docs/images/agent-demosaic-confirm-en.png" alt="Confirmation card before writing"> | <img src="docs/images/agent-checkin-en.png" alt="Continue / Stop card"> |
-| <img src="docs/images/agent-thinking-en.png" alt="Expanded reasoning"> | |
-
-</details>
-
-The game data in the screenshots comes from a mock game used for testing.
-
 ## Features
 
 - **One-click inject and launch**: detects Mono / IL2CPP, installs the components you ticked and starts the game. On an IL2CPP game's first launch it generates the interop assemblies, then restarts into the game by itself.

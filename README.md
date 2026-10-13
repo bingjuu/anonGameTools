@@ -72,18 +72,6 @@
 - **过程随时可看**：思考过程和每一步工具调用都折叠在对话里，点开就能看。
 - **长对话不断线**：上下文窗口可选 128K / 256K / 1M / 自定义，接近上限时自动整理旧内容。
 
-<details>
-<summary>更多截图：确认卡、停下来问你、思考过程</summary>
-
-| | |
-|---|---|
-| <img src="docs/images/agent-demosaic-confirm-zh.png" alt="写入前的确认卡"> | <img src="docs/images/agent-checkin-zh.png" alt="继续 / 停止卡片"> |
-| <img src="docs/images/agent-thinking-zh.png" alt="展开思考过程"> | |
-
-</details>
-
-截图里的游戏数据来自测试用的模拟游戏。
-
 ## 功能
 
 - **一键注入启动**：自动识别 Mono / IL2CPP，按需勾选组件后直接启动；IL2CPP 游戏首次启动会先生成注入组件，再自动重启进游戏。
