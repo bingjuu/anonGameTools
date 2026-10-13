@@ -1,0 +1,552 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.Linq;
+using System.Reflection;
+using System.Threading;
+using SimpleJSON;
+
+namespace UnityTools
+{
+    // 只读类型/成员元数据检索：不加载程序集、不实例化、不执行 getter，只扫描已加载程序集。
+    public static class TypeSearch
+    {
+        private const BindingFlags Flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;
+        public const int PageSize = 20;   // 与 find 分页一致；inspect 的 children 也按此分页
+
+        public static JSONNode Search(JSONNode args)
+        {
+            if (args == null || !args.IsObject) throw new InvalidOperationException("arguments-must-be-object");
+            var query = (args["query"].Value ?? "").Trim();
+            if (query.Length == 0) throw new InvalidOperationException("query-required");
+            var offset = Math.Max(0, args["offset"].AsInt);
+            var needle = query.ToLowerInvariant();
+            var types = new JSONArray();
+            var total = 0;
+            var included = 0;
+            foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                var assemblyName = assembly.GetName().Name ?? "";
+                if (Excluded(assemblyName)) continue;
+                Type[] candidates;
+                try { candidates = assembly.GetTypes(); } catch { continue; }
+                foreach (var type in candidates)
+                {
+                    if (type == null || type.IsInterface || type.IsPointer || type.IsByRef) continue;
+                    var fullName = type.FullName ?? "";
+                    if (fullName.Length == 0) continue;
+                    var members = MatchingMembers(type, needle);
+                    if (members.Count == 0 && !fullName.ToLowerInvariant().Contains(needle)) continue;
+                    ++total;
+                    if (total <= offset || included >= PageSize) continue;
+                    ++included;
+                    var row = new JSONObject();
+                    row["fullName"] = fullName;
+                    row["assembly"] = assemblyName;
+                    row["members"] = members;
+                    row["hints"] = Hints(type);
+                    types.Add(row);
+                }
+            }
+            var result = new JSONObject();
+            result["types"] = types;
+            result["total"] = total;
+            result["offset"] = offset;
+            result["pageSize"] = PageSize;
+            return result;
+        }
+
+        // 静态入口提示：静态字段/属性（含继承来的公开静态，如 Singleton<T>.Instance）类型等于本类型 → "singleton:<名>"；
+        // 本类型自己声明了非 const 静态字段或静态属性（IL2CPP 投影把静态字段变成属性）→ "static-members"。只看元数据，不调用 getter。
+        public static JSONArray Hints(Type type)
+        {
+            var hints = new JSONArray();
+            var staticMembers = false;
+            MemberInfo[] members;
+            try { members = type.GetMembers(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.FlattenHierarchy); }
+            catch { return hints; }
+            foreach (var member in members)
+            {
+                var field = member as FieldInfo;
+                var property = member as PropertyInfo;
+                var name = member.Name ?? "";
+                if (field == null && property == null || name.IndexOf('<') >= 0 || name.StartsWith("Native", StringComparison.Ordinal) && name.Contains("Ptr")) continue;
+                if (property != null && property.GetIndexParameters().Length > 0) continue;
+                if ((field != null ? field.FieldType : property.PropertyType) == type && (field == null || !field.IsLiteral)) hints.Add("singleton:" + name);
+                if (member.DeclaringType == type && (field == null || !field.IsLiteral)) staticMembers = true;
+            }
+            if (staticMembers) hints.Add("static-members");
+            return hints;
+        }
+
+        internal static bool Excluded(string name)
+        {
+            if (name.Length == 0) return true;
+            foreach (var prefix in new[] { "System", "mscorlib", "netstandard", "Mono", "Unity", "UnityEditor",
+                                           "BepInEx", "XUnity", "Harmony", "0Harmony", "Il2CppInterop", "Il2Cpp",
+                                           "SimpleJson", "UnityTools" })
+                if (name.StartsWith(prefix, StringComparison.Ordinal)) return true;
+            return false;
+        }
+
+        private static JSONArray MatchingMembers(Type type, string needle)
+        {
+            var result = new JSONArray();
+            MemberInfo[] members;
+            try { members = type.GetMembers(Flags); } catch { return result; }
+            foreach (var member in members)
+            {
+                var field = member as FieldInfo;
+                var property = member as PropertyInfo;
+                if (field == null && property == null) continue;
+                if (property != null && property.GetIndexParameters().Length > 0) continue;
+                if ((member.Name ?? "").ToLowerInvariant().Contains(needle))
+                {
+                    result.Add(member.Name);
+                    if (result.Count >= 12) return result;
+                }
+            }
+            return result;
+        }
+    }
+
+    // 数值搜索（Ruling 29）：只读根对象的基元/字符串/枚举/decimal 字段，以及字段所指游戏对象的同类字段（深一层），不调用 getter。
+    // 带已知 searchId 只复查那次的命中；每满 4 ms 让出一帧（Task 25 帧预算）。两个运行时共用：IL2CPP 用 IsField 只认字段投影属性。
+    public sealed class ValueSearch
+    {
+        private sealed class Hit { public object root; public MemberInfo[] path; }
+        private const BindingFlags Declared = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+        private readonly Dictionary<string, List<Hit>> searches = new Dictionary<string, List<Hit>>();
+        private readonly Dictionary<Type, List<MemberInfo>> instanceMembers = new Dictionary<Type, List<MemberInfo>>();
+        public Func<MemberInfo, bool> IsField = member => member is FieldInfo && !((FieldInfo)member).IsLiteral;
+        public Func<object, object> Project = value => value;
+        public Func<object, bool> IsAlive = value => value != null;
+        public Func<object, string> NameOf = value => null;
+        public Func<object, string> Register;
+
+        private string lastFresh;
+        public void Clear() { searches.Clear(); lastFresh = null; }
+
+        // 静态根：已加载的游戏程序集里的非泛型定义类型（程序集排除规则同 search_types）。
+        // 跳过编译器生成的 <PrivateImplementationDetails>：其静态字段是 RVA 常量块，IL2CPP 投影读取会使游戏崩溃（be.788 实测）
+        public static IEnumerable<object> StaticRoots()
+        {
+            foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                if (TypeSearch.Excluded(assembly.GetName().Name ?? "")) continue;
+                Type[] types;
+                try { types = assembly.GetTypes(); } catch { continue; }
+                foreach (var type in types)
+                    if (type != null && !type.IsInterface && !type.ContainsGenericParameters && !type.Name.Contains("PrivateImplementationDetails")) yield return type;
+            }
+        }
+
+        public IEnumerable<JSONNode> Search(JSONNode args, IEnumerable<object> roots)
+        {
+            var text = args["text"].Value ?? "";
+            var searchId = args["searchId"].Value;
+            List<Hit> previous = null;
+            var narrowing = !String.IsNullOrEmpty(searchId) && searches.TryGetValue(searchId, out previous);
+            if (!narrowing)
+            {
+                // 新的首次搜索释放上一次首次搜索（及其缩小链）保存的命中，只占一份内存
+                if (lastFresh != null) searches.Remove(lastFresh);
+                lastFresh = searchId = Guid.NewGuid().ToString("N");
+            }
+            var hits = new List<Hit>();
+            var rows = new JSONArray();
+            var clock = Stopwatch.StartNew();
+            foreach (var item in narrowing ? (IEnumerable<object>)previous : roots)
+            {
+                if (narrowing) Recheck((Hit)item, text, hits, rows); else Scan(item, text, hits, rows);
+                if (clock.ElapsedMilliseconds >= 4) { yield return null; clock = Stopwatch.StartNew(); }
+            }
+            searches[searchId] = hits;
+            yield return new JSONObject { ["searchId"] = searchId, ["candidates"] = rows, ["total"] = rows.Count, ["narrowed"] = narrowing };
+        }
+
+        private void Scan(object root, string text, List<Hit> hits, JSONArray rows)
+        {
+            List<MemberInfo> members;
+            try
+            {
+                root = Project(root);
+                if (!IsAlive(root)) return;
+                members = root is Type ? ((Type)root).GetMembers(BindingFlags.Static | Declared).Where(IsField).ToList() : Members(root.GetType());
+            }
+            catch { return; }
+            var owner = root is Type ? null : root;
+            foreach (var member in members)
+            {
+                try
+                {
+                    var declared = MemberType(member);
+                    if (Plain(declared)) { Match(root, new[] { member }, Read(member, owner), text, hits, rows); continue; }
+                    if (!Nested(declared)) continue;
+                    var child = Project(Read(member, owner));
+                    if (!IsAlive(child) || !Nested(child.GetType())) continue;
+                    foreach (var inner in Members(child.GetType()))
+                        if (Plain(MemberType(inner))) Match(root, new[] { member, inner }, Read(inner, child), text, hits, rows);
+                }
+                catch { }
+            }
+        }
+
+        private void Recheck(Hit hit, string text, List<Hit> hits, JSONArray rows)
+        {
+            try
+            {
+                if (!IsAlive(hit.root)) return;
+                var value = Read(hit.path[0], hit.root is Type ? null : hit.root);
+                if (hit.path.Length > 1) { value = Project(value); if (!IsAlive(value)) return; value = Read(hit.path[1], value); }
+                Match(hit.root, hit.path, value, text, hits, rows);
+            }
+            catch { }
+        }
+
+        private void Match(object root, MemberInfo[] path, object value, string text, List<Hit> hits, JSONArray rows)
+        {
+            if (value == null || Convert.ToString(value, CultureInfo.InvariantCulture) != text) return;
+            var type = root as Type ?? root.GetType();
+            var member = new JSONArray();
+            foreach (var step in path) member.Add(step.Name);
+            var row = new JSONObject { ["objectId"] = Register(root), ["type"] = type.AssemblyQualifiedName,
+                ["name"] = NameOf(root) ?? type.Name, ["member"] = member, ["value"] = text };
+            if (root is Type) row["source"] = "static-type";
+            hits.Add(new Hit { root = root, path = path });
+            rows.Add(row);
+        }
+
+        // 实例字段：沿基类链收集，遇到引擎/系统基类（MonoBehaviour 等）即停；按类型缓存
+        private List<MemberInfo> Members(Type type)
+        {
+            List<MemberInfo> members;
+            if (instanceMembers.TryGetValue(type, out members)) return members;
+            members = new List<MemberInfo>();
+            for (var current = type; current != null && GameType(current); current = current.BaseType)
+                members.AddRange(current.GetMembers(BindingFlags.Instance | Declared).Where(IsField));
+            return instanceMembers[type] = members;
+        }
+
+        private static Type MemberType(MemberInfo member) { return member is FieldInfo ? ((FieldInfo)member).FieldType : ((PropertyInfo)member).PropertyType; }
+        private static object Read(MemberInfo member, object owner) { return member is FieldInfo ? ((FieldInfo)member).GetValue(owner) : ((PropertyInfo)member).GetValue(owner, null); }
+        private static bool Plain(Type type) { return type.IsPrimitive && type != typeof(IntPtr) && type != typeof(UIntPtr) || type.IsEnum || type == typeof(string) || type == typeof(decimal); }
+
+        // 只下钻到普通游戏对象/结构体：不进集合、不进 UnityEngine.Object（它们本身就是根）、不进系统/引擎类型
+        private static bool Nested(Type type)
+        {
+            if (Plain(type) || !GameType(type) || typeof(IEnumerable).IsAssignableFrom(type)) return false;
+            for (var current = type; current != null; current = current.BaseType)
+                if (current.FullName == "UnityEngine.Object") return false;
+            return true;
+        }
+
+        private static bool GameType(Type type)
+        {
+            var name = type.FullName ?? "";
+            return !(name.StartsWith("System.", StringComparison.Ordinal) || name.StartsWith("Il2CppSystem.", StringComparison.Ordinal)
+                || name.StartsWith("UnityEngine.", StringComparison.Ordinal) || name.StartsWith("Il2CppInterop.", StringComparison.Ordinal)
+                || name.StartsWith("BepInEx.", StringComparison.Ordinal));
+        }
+    }
+
+    public sealed class BridgeProtocol
+    {
+        private sealed class RequestRecord
+        {
+            public string fingerprint;
+            public long deadline;
+            public string state = "queued";
+            public string response;
+            public string outcome;
+            public bool executing;
+        }
+
+        private readonly object gate = new object();
+        private readonly string sessionId;
+        private readonly string token;
+        private readonly int pid;
+        private readonly string runtime;
+        private readonly Action<Action> enqueue;
+        private readonly Func<string, JSONNode, JSONNode> route;
+        private readonly Dictionary<string, RequestRecord> requests = new Dictionary<string, RequestRecord>();
+        private readonly Dictionary<string, string> acknowledgedFingerprints = new Dictionary<string, string>();
+        private readonly HashSet<string> cancelledBeforeArrival = new HashSet<string>();
+        private bool closed;
+        public Func<string, JSONNode, IEnumerable<JSONNode>> FrameRoute;
+        public Action OnSessionClosed;
+
+        public BridgeProtocol(string sessionId, string token, int pid, string runtime,
+                              Action<Action> enqueue, Func<string, JSONNode, JSONNode> route)
+        {
+            this.sessionId = sessionId ?? "";
+            this.token = token ?? "";
+            this.pid = pid;
+            this.runtime = runtime ?? "";
+            this.enqueue = enqueue ?? throw new ArgumentNullException("enqueue");
+            this.route = route ?? throw new ArgumentNullException("route");
+        }
+
+        private static long Now { get { return (long)(DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalMilliseconds; } }
+
+        public string Handle(string method, string path, string body, IDictionary<string, string> headers)
+        {
+            var requestId = Header(headers, "X-UnityTools-Request");
+            if (String.IsNullOrEmpty(sessionId) || String.IsNullOrEmpty(token) || String.IsNullOrEmpty(requestId)
+                || Header(headers, "X-UnityTools-Session") != sessionId || Header(headers, "X-UnityTools-Token") != token)
+                return Envelope(requestId, "not-executed", null, "unauthorized");
+
+            var control = path == "/requests/cancel" || path == "/requests/status" || path == "/requests/ack";
+            var readOnly = path == "/capabilities" || path == "/playdata" || path == "/translation/state" || path == "/types/search" || path == "/mosaic/candidates" || path == "/time/scale" || path == "/hooks";
+            if ((control && method != "POST") || (!control && method != "POST" && !(readOnly && method == "GET")))
+                return Envelope(requestId, "not-executed", null, "method-not-allowed");
+            long deadline;
+            if (!Int64.TryParse(Header(headers, "X-UnityTools-Deadline"), out deadline)) deadline = Now + 15000;
+            var fingerprint = method + "\n" + path + "\n" + body;
+            RequestRecord record;
+            bool dispatch = false;
+            lock (gate)
+            {
+                if (closed) return Envelope(requestId, "not-executed", null, "bridge-closed");
+                if (path == "/requests/status") return Status(body, requestId);
+                if (path == "/requests/ack") return Acknowledge(body, requestId);
+                if (requests.TryGetValue(requestId, out record))
+                {
+                    if (record.fingerprint != fingerprint) return Envelope(requestId, "not-executed", null, "request-id-conflict");
+                }
+                else if (acknowledgedFingerprints.TryGetValue(requestId, out var acknowledged))
+                {
+                    if (acknowledged != fingerprint) return Envelope(requestId, "not-executed", null, "request-id-conflict");
+                    return Envelope(requestId, "completed", null, "result-acknowledged");
+                }
+                else
+                {
+                    record = new RequestRecord { fingerprint = fingerprint, deadline = deadline };
+                    requests.Add(requestId, record);
+                    if (path == "/requests/cancel")
+                        record.response = Cancel(body, requestId);
+                    else if (cancelledBeforeArrival.Remove(requestId))
+                        Finish(record, Envelope(requestId, "cancelled", null, "cancelled"), "cancelled");
+                    else if (deadline <= Now)
+                        Finish(record, Envelope(requestId, "not-executed", null, "deadline-expired"), "not-executed");
+                    else dispatch = true;
+                }
+            }
+            if (dispatch)
+            {
+                try { enqueue(() => Execute(requestId, path, body)); }
+                catch (Exception error)
+                {
+                    lock (gate)
+                    {
+                        if (!record.executing && record.response == null)
+                            Finish(record, Envelope(requestId, "not-executed", null, error.Message), "not-executed");
+                    }
+                }
+            }
+            lock (gate)
+            {
+                while (record.response == null)
+                {
+                    var remaining = record.deadline - Now;
+                    if (remaining <= 0)
+                    {
+                        var state = record.executing ? "unknown" : "not-executed";
+                        Finish(record, Envelope(requestId, state, null, "deadline-expired"), state);
+                        break;
+                    }
+                    Monitor.Wait(gate, (int)Math.Min(remaining, Int32.MaxValue));
+                }
+                return record.response;
+            }
+        }
+
+        private void Execute(string requestId, string path, string body)
+        {
+            RequestRecord record;
+            lock (gate)
+            {
+                if (!requests.TryGetValue(requestId, out record) || record.response != null) return;
+                if (closed || Now >= record.deadline)
+                {
+                    var earlyState = closed ? "cancelled" : "not-executed";
+                    Finish(record, Envelope(requestId, earlyState, null, closed ? "bridge-closed" : "deadline-expired"), earlyState);
+                    return;
+                }
+                record.executing = true;
+                record.state = "executing";
+            }
+            string response;
+            string state;
+            JSONNode args;
+            try
+            {
+                args = String.IsNullOrEmpty(body) ? new JSONObject() : JSON.Parse(body);
+                if (args == null || !args.IsObject) throw new FormatException("arguments-must-be-object");
+            }
+            catch (Exception error)
+            {
+                response = Envelope(requestId, "not-executed", null, error.Message);
+                lock (gate) { record.executing = false; record.outcome = response; if (record.response == null) Finish(record, response, "not-executed"); }
+                return;
+            }
+            if (FrameRoute != null && (path == "/objects/find" || path == "/objects/inspect" || path == "/mosaic/candidates" || path == "/values/search"))
+            {
+                try { ContinueFrames(requestId, record, FrameRoute(path, args).GetEnumerator(), null); }
+                catch (Exception error) { CompleteFrames(requestId, record, null, error); }
+                return;
+            }
+            try
+            {
+                var result = route(path, args);
+                state = result == null || String.IsNullOrEmpty(result["state"].Value) ? "completed" : result["state"].Value;
+                response = Envelope(requestId, state, result, null);
+            }
+            catch (Exception error)
+            {
+                // A route may already have entered a game setter/method. Only the
+                // object accessor can prove a failure occurred before its side effect.
+                state = "executed-unverified";
+                response = Envelope(requestId, state, null, (error.InnerException ?? error).Message);
+            }
+            lock (gate)
+            {
+                record.executing = false;
+                record.outcome = response;
+                if (record.response == null) Finish(record, response, state);
+                Monitor.PulseAll(gate);
+            }
+        }
+
+        private void ContinueFrames(string id, RequestRecord record, IEnumerator<JSONNode> iterator, JSONNode snapshot)
+        {
+            lock (gate)
+            {
+                if (record.response != null || closed || Now >= record.deadline)
+                {
+                    record.executing = false;
+                    if (record.response == null) Finish(record, Envelope(id, "cancelled", null, "discovery-cancelled"), "cancelled");
+                    iterator.Dispose();
+                    return;
+                }
+            }
+            try
+            {
+                if (!iterator.MoveNext()) { iterator.Dispose(); CompleteFrames(id, record, snapshot ?? new JSONObject(), null); return; }
+                if (iterator.Current != null) snapshot = iterator.Current;
+                var nextSnapshot = snapshot;
+                enqueue(() => ContinueFrames(id, record, iterator, nextSnapshot));
+            }
+            catch (Exception error) { iterator.Dispose(); CompleteFrames(id, record, null, error); }
+        }
+
+        private void CompleteFrames(string id, RequestRecord record, JSONNode snapshot, Exception error)
+        {
+            lock (gate)
+            {
+                record.executing = false;
+                var state = error == null ? "completed" : "not-executed";
+                var response = Envelope(id, state, snapshot, error == null ? null : (error.InnerException ?? error).Message);
+                record.outcome = response;
+                if (record.response == null) Finish(record, response, state);
+                Monitor.PulseAll(gate);
+            }
+        }
+
+        private string Cancel(string body, string requestId)
+        {
+            var id = TargetId(body);
+            if (String.IsNullOrEmpty(id)) return Envelope(requestId, "not-executed", null, "request-id-required");
+            RequestRecord target;
+            if (!requests.TryGetValue(id, out target))
+            {
+                cancelledBeforeArrival.Add(id);
+                return Envelope(requestId, "cancelled", null, "cancelled-before-arrival");
+            }
+            if (target.response != null) return Envelope(requestId, "completed", JSON.Parse(target.response), null);
+            var state = target.executing ? "unknown" : "cancelled";
+            Finish(target, Envelope(id, state, null, target.executing ? "cancelled-after-start" : "cancelled"), state);
+            return Envelope(requestId, state, null, target.executing ? "cancelled-after-start" : "cancelled");
+        }
+
+        private string Status(string body, string requestId)
+        {
+            RequestRecord target;
+            var id = TargetId(body);
+            if (String.IsNullOrEmpty(id) || !requests.TryGetValue(id, out target))
+                return Envelope(requestId, "not-executed", null, "request-not-found");
+            var snapshot = new JSONObject();
+            snapshot["requestId"] = id;
+            snapshot["state"] = target.state;
+            snapshot["executing"] = target.executing;
+            if (target.outcome != null) snapshot["outcome"] = JSON.Parse(target.outcome);
+            else if (target.response != null) snapshot["outcome"] = JSON.Parse(target.response);
+            return Envelope(requestId, "completed", snapshot, null);
+        }
+
+        private string Acknowledge(string body, string requestId)
+        {
+            RequestRecord target;
+            var id = TargetId(body);
+            if (String.IsNullOrEmpty(id) || !requests.TryGetValue(id, out target))
+                return Envelope(requestId, "not-executed", null, "request-not-found");
+            if (target.executing || target.response == null) return Envelope(requestId, "not-executed", null, "request-not-finished");
+            target.outcome = null;
+            acknowledgedFingerprints[id] = target.fingerprint;
+            requests.Remove(id);
+            return Envelope(requestId, "completed", new JSONObject(), null);
+        }
+
+        public void Close()
+        {
+            lock (gate)
+            {
+                closed = true;
+                acknowledgedFingerprints.Clear();
+                foreach (var pair in requests)
+                {
+                    if (pair.Value.response != null) continue;
+                    var state = pair.Value.executing ? "unknown" : "cancelled";
+                    Finish(pair.Value, Envelope(pair.Key, state, null, "bridge-closed"), state);
+                }
+                Monitor.PulseAll(gate);
+            }
+            try { OnSessionClosed?.Invoke(); } catch { }
+            try { MethodHooks.ClearAll(); } catch { }   // Ruling 27：会话关闭/游戏退出即撤销全部钩子
+        }
+
+        private void Finish(RequestRecord record, string response, string state)
+        {
+            record.response = response;
+            record.state = state;
+            Monitor.PulseAll(gate);
+        }
+
+        private string Envelope(string requestId, string state, JSONNode result, string error)
+        {
+            var envelope = new JSONObject();
+            envelope["sessionId"] = sessionId;
+            envelope["pid"] = pid;
+            envelope["runtime"] = runtime;
+            envelope["requestId"] = requestId ?? "";
+            envelope["state"] = state;
+            if (!String.IsNullOrEmpty(error)) envelope["error"] = error;
+            else envelope["result"] = result ?? new JSONObject();
+            return envelope.ToString();
+        }
+
+        private static string TargetId(string body)
+        {
+            try { return JSON.Parse(body ?? "{}")["requestId"].Value; } catch { return null; }
+        }
+
+        private static string Header(IDictionary<string, string> headers, string name)
+        {
+            if (headers == null) return "";
+            foreach (var item in headers) if (String.Equals(item.Key, name, StringComparison.OrdinalIgnoreCase)) return item.Value;
+            return "";
+        }
+    }
+}

@@ -1,0 +1,16 @@
+<RCC>
+    <qresource prefix="/theme">
+        <file>arrows/light/down.png</file>
+        <file>arrows/light/down@2x.png</file>
+        <file>arrows/light/up.png</file>
+        <file>arrows/light/up@2x.png</file>
+        <file>arrows/dark/down.png</file>
+        <file>arrows/dark/down@2x.png</file>
+        <file>arrows/dark/up.png</file>
+        <file>arrows/dark/up@2x.png</file>
+        <file>arrows/light/check.png</file>
+        <file>arrows/light/check@2x.png</file>
+        <file>arrows/dark/check.png</file>
+        <file>arrows/dark/check@2x.png</file>
+    </qresource>
+</RCC>

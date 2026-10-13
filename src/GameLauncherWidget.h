@@ -1,0 +1,134 @@
+#pragma once
+#include <QWidget>
+#include <QTimer>
+#include <QHash>
+#include <QCheckBox>
+#include <QLineEdit>
+#include <QPointer>
+#include <QLabel>
+#include "CheatBridgeClient.h"
+#include "ConfigManager.h"
+class QLabel;
+class QPushButton;
+class QVBoxLayout;
+class QCheckBox;
+class QLineEdit;
+class QFrame;
+class QGridLayout;
+
+// ==========================================
+// 启动页（MTool 式）：拖入游戏 exe → 引擎检测 → 按勾选部署 → 启动
+// 作为主窗口「启动」标签页；游戏控制台为独立非模态窗口。
+// ==========================================
+
+class GameLauncherWidget : public QWidget
+{
+    Q_OBJECT
+    friend class TestDeployment; // 单测读取私有 m_engineLabel 并调用 updateEngineLabel
+    friend class TestUiStartup;  // 单测设置 m_exePath 触发启动钩子
+public:
+    explicit GameLauncherWidget(QWidget *parent = nullptr);
+
+    // 按钮点击与测试共用的唯一入口：校验 → 按勾选幂等部署 → 启动游戏
+    void launchGame(const QString &exePath);
+    void setLaunchConfig(const AppConfig &config) { m_launchConfig = config; } // 部署与启动用的配置（主窗口在 aboutToLaunch 中注入）
+    bool isBusy() const { return m_busy; }   // 忙 = 「启动游戏」按钮禁用（部署 / 启动中或游戏运行中）
+    bool isPlaying() const { return m_busy && m_phase == Phase::Playing; }   // 忙且游戏已进入正常游玩
+    QString gameExePath() const { return m_exePath; } // 运行面板/语言写入定位游戏用
+    qint64 processId() const { return m_pid; }
+    QString sessionId() const { return m_session.sessionId; }
+    QString sessionToken() const { return m_session.token; }
+    QString translationToken() const { return m_translationToken; } // 独立翻译令牌：不授予 Bridge 控制权
+    QString sessionRuntime() const { return m_session.runtime; }
+    QString handshakePath() const { return m_handshakePath; }
+    QList<QPair<QString, int>> saveDirs() const { return m_saveDirs; } // 当前存档面板的 {路径, 条目数}（Agent 工具用）
+    // Agent 应用状态：部署开关、磁盘上已部署项、去马赛克模块 {current, available}、engine、runtime（未选有效游戏时为空）
+    QJsonObject deployState() const;
+    void setDeployOption(const QString &component, bool on); // bepinex / xuat / demosaic / cheat：同点击开关
+
+    // 纯逻辑：exe 存在且同目录存在 *_Data（单测覆盖）
+    static bool validateGameExe(const QString &exePath);
+    void updateDeployStatus();                // 依据 m_exePath 刷新各部署项 ✓/✗ 与去马赛克模块行（Agent 改模块后也调用）
+    void setLanguage(int language);           // 0 = English，1 = 中文；重刷静态文案与当前游戏的检测结果
+
+signals:
+    void aboutToLaunch(const QString &gameDir, bool xuat); // 部署前发出（同步直连），主窗口落盘当前 UI 配置；xuat = 本次部署/启用 XUAT
+    void gameLaunched();                      // 游戏进程成功拉起
+    void bridgeSessionReady(const GameSession &session); // Bridge 握手已匹配当前 PID/runtime
+    void gameFinished(int exitCode);          // 游戏退出（PID 轮询发现）
+    void launchFailed(const QString &reason); // 校验/部署/启动失败
+    void controlSessionDetached();
+    void translationSessionStarted(const QString &sessionId, qint64 pid, bool enabled, bool xuat); // enabled = 本次启动的翻译初值；xuat = 本次启用了 XUAT
+    void gameSessionEnded(const QString &sessionId, qint64 pid);
+
+protected:
+    void dragEnterEvent(QDragEnterEvent *event) override;
+    void dropEvent(QDropEvent *event) override;
+    bool eventFilter(QObject *watched, QEvent *event) override;
+
+private:
+    void startClicked();
+    void releasePolling(); // Playing 阶段放弃旧轮询，允许直接切换新游戏
+    void prepareGame(const QString &exePath); // 拖入/选择：仅检测与状态展示，不启动
+    QStringList selectedDemosaicModules() const;
+    void updateEngineLabel(const QString &exePath); // 选择后显示引擎/架构检测结果
+    void updateSavePanel(const QString &exePath);   // 选择后异步扫描存档位置
+    void renderSavePanel(const QStringList &dirs);  // 回填扫描结果（UI 线程）
+    bool startGameProcess(const QString &program, const QString &workDir, qint64 *pid);
+    void checkBridgeHandshake();
+    void trackPlayingSession();
+    void newControlIdentity(bool il2cpp);
+    void syncRepairButtons(); // 一键清理 / 还原：跟随「启动游戏」可点状态；还原另需该游戏已有备份
+
+    QString t(const char *chinese, const char *english) const;
+    void showStatus(const QString &chinese, const QString &english, const char *tone = "secondary"); // 记两种语言，切语言时重显
+    void reportFailure(const QString &chinese, const QString &english); // 红字状态 + 运行日志 + launchFailed
+    void refreshDropLabel(); // 未选游戏 = 提示文案，否则 = 当前游戏路径
+
+    int m_lang = 1;
+    QList<QPair<QString, int>> m_saveDirs;
+    QLabel *m_dropLabel = nullptr;
+    QLabel *m_engineLabel = nullptr;
+    QLabel *m_optTitle = nullptr;
+    QLabel *m_saveTitle = nullptr;
+    QLabel *m_note = nullptr;
+    QLabel *m_moduleTitle = nullptr;
+    QPointer<QLabel> m_saveHint;   // 未选游戏时存档卡片的说明（选游戏后被扫描结果替换并删除）
+    QLabel *m_deployName[4] = {};  // 部署项名称：窄窗口折行让位
+    QLabel *m_deployState[4] = {}; // 部署状态：短文案，始终完整显示
+    QString m_statusText[2];       // m_status 当前文案 [English, 中文]
+    const char *m_statusTone = "secondary";
+    QCheckBox *m_chkBepInEx = nullptr;
+    QCheckBox *m_chkXUAT = nullptr;
+    QCheckBox *m_chkDemosaic = nullptr;
+    QCheckBox *m_chkCheat = nullptr;
+    QWidget *m_prompt[2] = {};          // 已装不兼容版本的提示行（[0] BepInEx / [1] XUAT）：提示 + 「一键清理」
+    QLabel *m_promptText[2] = {};
+    QPushButton *m_cleanBtn[2] = {};
+    QWidget *m_restoreRow = nullptr;    // 「还原」行（卡片末行）：所选游戏有备份且未在部署/运行时可点
+    QLabel *m_restoreName = nullptr;
+    QPushButton *m_restoreBtn = nullptr;
+    QHash<QString, int> m_runningDirs; // 本工具启动、仍在运行的游戏目录（小写规范路径 → 进程数）：这些目录不可「还原」
+    QWidget *m_demosaicModules = nullptr;   // 「模块」行：当前运行时可选去马赛克模块（prepareGame 时重建）
+    QGridLayout *m_demosaicGrid = nullptr;
+    QPushButton *m_startBtn = nullptr;
+    QLabel *m_status = nullptr;
+    QWidget *m_saveGroup = nullptr;
+    QVBoxLayout *m_saveListLayout = nullptr;
+    QString m_exePath;
+    QString m_launchPath;
+    bool m_launchTranslationEnabled = false;
+    bool m_launchXuat = false; // 本次启动部署/启用 XUAT（勾选且不是其它版本）
+    AppConfig m_launchConfig;
+    QTimer m_pollTimer;   // 游戏进程存活轮询（startDetached 后游戏独立于本工具存活）
+    QTimer m_handshakeTimer;
+    enum class Phase { Deploy, InteropFirstRun, Playing }; // InteropFirstRun=IL2CPP 首启生成组件
+    Phase m_phase = Phase::Deploy;
+    int m_ticks = 0;      // 轮询计数（2s/tick）
+    qint64 m_pid = 0;
+    GameSession m_session;
+    QString m_translationToken;
+    QString m_handshakePath;
+    bool m_busy = false;
+    bool m_pollConnected = false;
+};
