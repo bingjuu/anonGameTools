@@ -18,7 +18,7 @@ function Check-AppFile([string]$relative) {
     $name = $parts[-1]
     if ($name -match '(?i)\.ini$|\.log$|\.pdb$' -or $parts[0] -match '(?i)^(vendor|glossary|logs|saves|config)$') { throw 'protected-user-file-in-package' }
     if ($parts.Length -eq 1) {
-        if ($name -eq 'anonGameTools.exe' -or $name -eq 'UpdateHelper.ps1' -or $name -eq 'MapleMono-NF-CN-Regular.ttf' -or $name -match '^(?i)(Qt6[A-Za-z0-9]+|msvcp[0-9_]+|vcruntime[0-9_]+|concrt[0-9_]+)\.dll$' -or $name -match '^(?i)(LICENSE|NOTICE\.md|MANIFEST\.txt|RELEASE-NOTES\.md|qt\.conf)$') { return }
+        if ($name -eq 'anonGameTools.exe' -or $name -eq 'UpdateHelper.ps1' -or $name -match '^(?i)(Qt6[A-Za-z0-9]+|msvcp[0-9_]+|vcruntime[0-9_]+|concrt[0-9_]+)\.dll$' -or $name -match '^(?i)(LICENSE|NOTICE\.md|MANIFEST\.txt|RELEASE-NOTES\.md|qt\.conf)$') { return }
     } else {
         if ($parts[0] -match '^(?i)(bridge|platforms|generic|imageformats|networkinformation|styles|tls)$' -and $name -match '(?i)\.dll$') { return }
         if ($parts[0] -eq 'fonts' -and $name -match '(?i)\.(ttf|otf)$') { return }
@@ -145,6 +145,8 @@ try {
     if ($success -or $restored) { Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue }
 }
 if ($success) {
+    # 1.0.0 shipped the font at the package root; fonts\ is its place now, so drop the stray root copy
+    if (Test-Path -LiteralPath (Join-Path $install 'fonts\MapleMono-NF-CN-Regular.ttf') -PathType Leaf) { Remove-Item -LiteralPath (Join-Path $install 'MapleMono-NF-CN-Regular.ttf') -Force -ErrorAction SilentlyContinue }
     Remove-Item -LiteralPath (Split-Path $PlanPath -Parent) -Recurse -Force -ErrorAction SilentlyContinue # downloaded package no longer needed
     exit 0
 }

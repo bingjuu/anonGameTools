@@ -820,7 +820,8 @@ QStringList demosaicLogLines(const QString &gameDir)
 // 被 ensureFont（部署时静默尝试）和 --install-font 提权模式（设置页按钮触发）共用
 bool installFontMachineWide()
 {
-    const QString fontSrc = findToolFile("fonts/MapleMono-NF-CN-Regular.ttf");
+    QString fontSrc = findToolFile("fonts/MapleMono-NF-CN-Regular.ttf");
+    if (fontSrc.isEmpty()) fontSrc = findToolFile("MapleMono-NF-CN-Regular.ttf"); // 1.0.0 包放在包根目录（在线更新前的旧布局）
     if (fontSrc.isEmpty()) return false;
     const QString machineFont = "C:/Windows/Fonts/MapleMono-NF-CN-Regular.ttf";
     if (!QFile::exists(machineFont) && !QFile::copy(fontSrc, machineFont)) return false;
@@ -850,41 +851,42 @@ QString pickMachineFontName(const QString &fontsDir)
 
 bool ensureFont(const QString &gameDir, const AppConfig &config, QString *err)
 {
-    const QString fontSrc = findToolFile("fonts/MapleMono-NF-CN-Regular.ttf");
-    if (fontSrc.isEmpty()) {
-        if (err) *err = text("内置字体文件不存在", "The built-in font file is missing");
-        return false;
-    }
-    const QString fontDst = gameDir + "/fonts/MapleMono-NF-CN-Regular.ttf";
-    if (!QFile::exists(fontDst)) {
-        if (!backupPaths(gameDir, {fontDst}, err)) return false;
-        QDir().mkpath(gameDir + "/fonts");
-        if (!QFile::copy(fontSrc, fontDst)) {
-            if (err) *err = text("字体复制失败", "Copying the font failed");
-            return false;
-        }
-    }
-
-    // 用户选的字体（默认内置 Maple）；部署时静默尝试机器级安装，失败也无妨
+    QString fontSrc = findToolFile("fonts/MapleMono-NF-CN-Regular.ttf");
+    if (fontSrc.isEmpty()) fontSrc = findToolFile("MapleMono-NF-CN-Regular.ttf"); // 1.0.0 包放在包根目录（在线更新前的旧布局）
+    // 用户选的字体（默认内置 Maple）
     const QString want = config.font_name.isEmpty() ? QStringLiteral("Maple Mono NF CN") : config.font_name;
-    if (want == QStringLiteral("Maple Mono NF CN"))
-        installFontMachineWide(); // 已装则幂等；无权限则跳过，走下面的兜底链
+    // 找不到内置 ttf 只跳过复制与安装，照样写下面的字体键（机器字体兜底）；否则两个键全空，TMP 中文全是 □
+    if (!fontSrc.isEmpty()) {
+        const QString fontDst = gameDir + "/fonts/MapleMono-NF-CN-Regular.ttf";
+        if (!QFile::exists(fontDst)) {
+            if (!backupPaths(gameDir, {fontDst}, err)) return false;
+            QDir().mkpath(gameDir + "/fonts");
+            if (!QFile::copy(fontSrc, fontDst)) {
+                if (err) *err = text("字体复制失败", "Copying the font failed");
+                return false;
+            }
+        }
 
-    // 用户级安装保留：GDI 应用可用（Unity 不枚举此层级）
-    const QString fontsDir = qEnvironmentVariable("LOCALAPPDATA") + "/Microsoft/Windows/Fonts";
-    if (!fontsDir.isEmpty()) {
-        QDir().mkpath(fontsDir);
-        const QString userFont = fontsDir + "/MapleMono-NF-CN-Regular.ttf";
-        if (!QFile::exists(userFont))
-            QFile::copy(fontSrc, userFont);
-        QSettings reg(R"(HKEY_CURRENT_USER\Software\Microsoft\Windows NT\CurrentVersion\Fonts)",
-                      QSettings::NativeFormat);
-        const QString native = QDir::toNativeSeparators(userFont);
-        if (reg.value("Maple Mono NF CN (TrueType)").toString() != native)
-            reg.setValue("Maple Mono NF CN (TrueType)", native);
+        // 部署时静默尝试机器级安装，失败也无妨
+        if (want == QStringLiteral("Maple Mono NF CN"))
+            installFontMachineWide(); // 已装则幂等；无权限则跳过，走下面的兜底链
+
+        // 用户级安装保留：GDI 应用可用（Unity 不枚举此层级）
+        const QString fontsDir = qEnvironmentVariable("LOCALAPPDATA") + "/Microsoft/Windows/Fonts";
+        if (!fontsDir.isEmpty()) {
+            QDir().mkpath(fontsDir);
+            const QString userFont = fontsDir + "/MapleMono-NF-CN-Regular.ttf";
+            if (!QFile::exists(userFont))
+                QFile::copy(fontSrc, userFont);
+            QSettings reg(R"(HKEY_CURRENT_USER\Software\Microsoft\Windows NT\CurrentVersion\Fonts)",
+                          QSettings::NativeFormat);
+            const QString native = QDir::toNativeSeparators(userFont);
+            if (reg.value("Maple Mono NF CN (TrueType)").toString() != native)
+                reg.setValue("Maple Mono NF CN (TrueType)", native);
 #ifdef Q_OS_WIN
-        AddFontResourceW(reinterpret_cast<const wchar_t *>(userFont.utf16()));
+            AddFontResourceW(reinterpret_cast<const wchar_t *>(userFont.utf16()));
 #endif
+        }
     }
 
     // 字体名必须取 Unity 能枚举到的（机器级）：
