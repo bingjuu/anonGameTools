@@ -160,6 +160,10 @@ anonGameTools 的想法来自 [Moil's XUnity-LLMTranslateGUI](https://github.com
 
 程序本身用到了 [Qt](https://www.qt.io)、[cpp-httplib](https://github.com/yhirose/cpp-httplib)、[nlohmann/json](https://github.com/nlohmann/json)、[SimpleJSON](https://github.com/Bunny83/SimpleJSON)，以及 [Maple Mono](https://github.com/subframe7536/maple-font) 字体。
 
+## 友情链接
+
+- [LINUX DO](https://linux.do)
+
 ## 许可
 
 [Apache-2.0](LICENSE)。第三方组件见 [NOTICE](NOTICE.md)。

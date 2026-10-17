@@ -160,6 +160,10 @@ Everything deployed into games comes from these projects; this tool would not ex
 
 The program itself uses [Qt](https://www.qt.io), [cpp-httplib](https://github.com/yhirose/cpp-httplib), [nlohmann/json](https://github.com/nlohmann/json), [SimpleJSON](https://github.com/Bunny83/SimpleJSON) and the [Maple Mono](https://github.com/subframe7536/maple-font) font.
 
+## Community
+
+- [LINUX DO](https://linux.do)
+
 ## License
 
 [Apache-2.0](LICENSE). Third-party notices: [NOTICE](NOTICE.md).
