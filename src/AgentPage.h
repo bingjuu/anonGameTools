@@ -37,6 +37,7 @@ private:
     QPointer<CheatBridgeClient> m_client; // bindGame 绑定的控制台客户端；未绑定 = 没有游戏
     ChatView *m_agentLog = nullptr;
     QPlainTextEdit *m_agentInput = nullptr;
+    QString m_agentPlaceholder; // 当前语言的输入框占位；输入法组字期间暂撤
     QPushButton *m_agentRun = nullptr;
     QWidget *m_compactionRow = nullptr;      // 自动整理停止后才出现的一行：说明 +「清空上下文」
     QLabel *m_compactionText = nullptr;

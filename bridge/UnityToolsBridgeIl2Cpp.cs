@@ -52,6 +52,8 @@ namespace UnityTools
                 return;
             }
             AddComponent<BridgeDispatcher>();
+            // 失焦时 Unity 按 runInBackground=false 暂停 player loop，排队的桥接请求会一直等到超时
+            Application.runInBackground = true;
             access = new Il2CppObjectAccess();
             entries = new GameEntries { IsAlive = Il2CppObjectAccess.Alive, ResolveObject = access.ResolveForBridge, SameObject = Il2CppObjectAccess.Same, RegisterObject = access.RegisterForBridge, CaptureOutput = CaptureOutput };
             access.ObjectObserved = entries.RegisterProvider;
@@ -76,6 +78,7 @@ namespace UnityTools
                 File.WriteAllText(temporary, node.ToString(), new UTF8Encoding(false));
                 File.Move(temporary, handshake, true);
             }
+            FocusGuard.PatchGameHandlers(AppDomain.CurrentDomain.GetAssemblies(), typeof(MonoBehaviour), Log.LogWarning);
             Log.LogInfo("anonGameTools session bridge listening on loopback port " + host.Port);
             TranslationSuppressor.Log = Log.LogWarning;
             TranslationSuppressor.EnsurePatched(); // 启动即装开关补丁：默认关闭启动时首个翻译任务前就挡住
@@ -186,6 +189,7 @@ namespace UnityTools
             var sw = Stopwatch.StartNew();
             while (sw.ElapsedMilliseconds < 4 && UnityToolsBridgeIl2Cpp.Queue.TryDequeue(out action)) action();
             if (UnityToolsBridgeIl2Cpp.Speed.Active) UnityToolsBridgeIl2Cpp.ApplySpeed();
+            if (!Application.runInBackground) Application.runInBackground = true; // 游戏自己改回 false 时写回：失焦不暂停主线程
         }
         private void OnApplicationQuit() { UnityToolsBridgeIl2Cpp.Stop(); }
     }

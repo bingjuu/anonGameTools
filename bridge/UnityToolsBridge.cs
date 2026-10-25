@@ -38,6 +38,7 @@ namespace UnityTools
         private void Update()
         {
             if (_speed.Active) ApplySpeed();
+            if (_host != null && !Application.runInBackground) Application.runInBackground = true; // 游戏自己改回 false 时写回：失焦不暂停主线程
         }
 
         private static void ApplySpeed()
@@ -104,6 +105,9 @@ namespace UnityTools
                 _protocol.FrameRoute = FrameRoute;
                 _protocol.OnSessionClosed = () => SpeedNode(new JSONObject { ["multiplier"] = 1f });
                 WriteHandshake();
+                // 失焦时 Unity 按 runInBackground=false 暂停 player loop，排队的桥接请求会一直等到超时
+                Application.runInBackground = true;
+                FocusGuard.PatchGameHandlers(AppDomain.CurrentDomain.GetAssemblies(), typeof(MonoBehaviour), _log.LogWarning);
                 if (!_quittingHooked)
                 {
                     _quittingHooked = true;

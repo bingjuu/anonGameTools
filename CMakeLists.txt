@@ -103,9 +103,10 @@ if(CSC_EXE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bridge/refs/BepInEx.dll")
                 ${CMAKE_CURRENT_SOURCE_DIR}/bridge/DemosaicBridge.cs
                 ${CMAKE_CURRENT_SOURCE_DIR}/bridge/GameSpeed.cs
                 ${CMAKE_CURRENT_SOURCE_DIR}/bridge/MethodHooks.cs
+                ${CMAKE_CURRENT_SOURCE_DIR}/bridge/FocusGuard.cs
                 ${CMAKE_CURRENT_SOURCE_DIR}/bridge/vendor/SimpleJson.cs
-        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/bridge/UnityToolsBridge.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/BridgeProtocol.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/ObjectAccess.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/NumericValue.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/TranslationState.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/TranslationSuppressor.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/GameEntries.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/MosaicNames.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/DemosaicBridge.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/GameSpeed.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/MethodHooks.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/vendor/SimpleJson.cs
-        SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/bridge/UnityToolsBridge.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/BridgeProtocol.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/ObjectAccess.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/GameEntries.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/MosaicNames.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/DemosaicBridge.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/GameSpeed.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/MethodHooks.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/vendor/SimpleJson.cs
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/bridge/UnityToolsBridge.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/BridgeProtocol.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/ObjectAccess.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/NumericValue.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/TranslationState.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/TranslationSuppressor.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/GameEntries.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/MosaicNames.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/DemosaicBridge.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/GameSpeed.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/MethodHooks.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/FocusGuard.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/vendor/SimpleJson.cs
+        SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/bridge/UnityToolsBridge.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/BridgeProtocol.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/ObjectAccess.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/GameEntries.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/MosaicNames.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/DemosaicBridge.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/GameSpeed.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/MethodHooks.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/FocusGuard.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/vendor/SimpleJson.cs
         COMMENT "Building UnityToolsBridge.dll")
     add_dependencies(anonGameTools bridge)
 else()
@@ -137,7 +138,7 @@ set(IL2CPP_CORE "${IL2CPP_BEPINEX}/core" CACHE PATH "BepInEx 6 IL2CPP core direc
 if(DOTNET_EXE AND EXISTS "${IL2CPP_CORE}/BepInEx.Unity.IL2CPP.dll" AND EXISTS "${IL2CPP_INTEROP}/UnityEngine.CoreModule.dll")
     add_custom_target(unityToolsBridgeIl2cpp ALL
         COMMAND ${DOTNET_EXE} build ${CMAKE_CURRENT_SOURCE_DIR}/bridge/UnityToolsBridge.IL2CPP.csproj -c Release -o ${CMAKE_CURRENT_BINARY_DIR}/bridge -p:BaseIntermediateOutputPath=${CMAKE_CURRENT_BINARY_DIR}/bridge/obj/ -p:IL2CPP_INTEROP=${IL2CPP_INTEROP} -p:IL2CPP_CORE=${IL2CPP_CORE}
-        DEPENDS bridge/UnityToolsBridgeIl2Cpp.cs bridge/Il2CppObjectAccess.cs bridge/NumericValue.cs bridge/GameEntries.cs bridge/TranslationState.cs bridge/TranslationSuppressor.cs bridge/BridgeProtocol.cs bridge/HttpListenerHost.cs bridge/MosaicNames.cs bridge/DemosaicBridge.cs bridge/GameSpeed.cs bridge/MethodHooks.cs bridge/vendor/SimpleJson.cs
+        DEPENDS bridge/UnityToolsBridgeIl2Cpp.cs bridge/Il2CppObjectAccess.cs bridge/NumericValue.cs bridge/GameEntries.cs bridge/TranslationState.cs bridge/TranslationSuppressor.cs bridge/BridgeProtocol.cs bridge/HttpListenerHost.cs bridge/MosaicNames.cs bridge/DemosaicBridge.cs bridge/GameSpeed.cs bridge/MethodHooks.cs bridge/FocusGuard.cs bridge/vendor/SimpleJson.cs
         COMMENT "Building UnityToolsBridge-il2cpp.dll (BepInEx 6)")
     add_dependencies(anonGameTools unityToolsBridgeIl2cpp)
 endif()

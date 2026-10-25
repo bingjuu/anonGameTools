@@ -5,6 +5,7 @@
 #include <QEvent>
 #include <QFrame>
 #include <QHBoxLayout>
+#include <QInputMethodEvent>
 #include <QJsonDocument>
 #include <QKeyEvent>
 #include <QLabel>
@@ -103,6 +104,9 @@ bool AgentPage::eventFilter(QObject *watched, QEvent *event)
         composer->style()->unpolish(composer); composer->style()->polish(composer);
     }
     if (watched == m_agentInput && event->type() == QEvent::Resize) fitAgentInput();
+    // QPlainTextEdit 只按 document()->isEmpty() 画占位，不看输入法预编辑（QTBUG-61210）：组字期间撤掉占位，结束/取消后恢复
+    if (watched == m_agentInput && event->type() == QEvent::InputMethod)
+        m_agentInput->setPlaceholderText(static_cast<QInputMethodEvent *>(event)->preeditString().isEmpty() ? m_agentPlaceholder : QString());
     if (watched == m_agentInput && event->type() == QEvent::KeyPress) {
         auto *key = static_cast<QKeyEvent *>(event);
         if ((key->key() == Qt::Key_Return || key->key() == Qt::Key_Enter)
@@ -162,7 +166,8 @@ void AgentPage::updateLanguage(int lang)
 {
     m_lang = lang;
     m_agentLog->setLanguage(lang); m_agent.setLanguage(lang);
-    m_agentInput->setPlaceholderText(lang == 1 ? QStringLiteral("问点什么，比如：我现在有多少金币？") : QStringLiteral("Ask anything, e.g. how much gold do I have?"));
+    m_agentPlaceholder = lang == 1 ? QStringLiteral("问点什么，比如：我现在有多少金币？") : QStringLiteral("Ask anything, e.g. how much gold do I have?");
+    m_agentInput->setPlaceholderText(m_agentPlaceholder);
     m_compactionText->setText(consoleui::text(lang, "上下文整理连续失败，已停止自动整理。", "Context compaction failed 3 times in a row; auto-compaction is off."));
     m_clearContext->setText(consoleui::text(lang, "清空上下文", "Clear context"));
     updateRunButton();

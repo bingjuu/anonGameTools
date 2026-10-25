@@ -21,6 +21,7 @@
     <Compile Include="DemosaicBridge.cs" />
     <Compile Include="GameSpeed.cs" />
     <Compile Include="MethodHooks.cs" />
+    <Compile Include="FocusGuard.cs" />
     <Compile Include="vendor/SimpleJson.cs" />
     <Reference Include="BepInEx.Unity.IL2CPP">
       <HintPath>$(IL2CPP_CORE)/BepInEx.Unity.IL2CPP.dll</HintPath>

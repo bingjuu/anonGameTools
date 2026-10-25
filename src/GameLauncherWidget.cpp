@@ -432,7 +432,8 @@ bool GameLauncherWidget::startGameProcess(const QString &program, const QString 
     environment.insert("UNITYTOOLS_TRANSLATION_DEFAULT", m_launchTranslationEnabled ? "1" : "0");
     QProcess process;
     process.setProgram(program);
-    process.setArguments(QStringList());
+    // 独占全屏失焦必定最小化：全屏改用无边框窗口（Unity 命令行参数，仅全屏时生效，窗口化不受影响）
+    process.setArguments({QStringLiteral("-window-mode"), QStringLiteral("borderless")});
     process.setWorkingDirectory(workDir);
     process.setProcessEnvironment(environment);
     process.setStandardInputFile(QProcess::nullDevice());
