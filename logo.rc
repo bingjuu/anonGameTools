@@ -2,8 +2,8 @@ IDI_ICON1   ICON DISCARDABLE "unityTools.ico"
 
 // File version info. Bump together with kAppVersion in src/AppVersion.h on release (AGENTS.md release checklist).
 1 VERSIONINFO
-FILEVERSION     1,0,1,0
-PRODUCTVERSION  1,0,1,0
+FILEVERSION     1,0,2,0
+PRODUCTVERSION  1,0,2,0
 FILEFLAGSMASK   0x3fL
 FILEFLAGS       0x0L
 FILEOS          0x40004L
@@ -16,11 +16,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "bingjuu"
             VALUE "FileDescription",  "anonGameTools"
-            VALUE "FileVersion",      "1.0.1.0"
+            VALUE "FileVersion",      "1.0.2.0"
             VALUE "LegalCopyright",   "Copyright 2026 the anonGameTools authors"
             VALUE "OriginalFilename", "anonGameTools.exe"
             VALUE "ProductName",      "anonGameTools"
-            VALUE "ProductVersion",   "1.0.1.0"
+            VALUE "ProductVersion",   "1.0.2.0"
         END
     END
     BLOCK "VarFileInfo"
