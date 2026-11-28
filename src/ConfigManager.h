@@ -68,6 +68,7 @@ struct AppConfig
     double agent_temperature = 0.2;
     int agent_timeout_ms = 120000;
     bool agent_send_temperature = false;
+    bool agent_vision = false;
 
     // [Network] 出站请求的代理（同 Telegram）：none / system / custom；未知模式按 system
     QString proxy_mode = "system";

@@ -270,7 +270,7 @@ void MainWindow::buildWindow()
             {"Network/proxy_type", m_lblProxyType}, {"Network/proxy_address", m_lblProxyAddress},
             {"Agent/api_address", m_agentLabels[0]}, {"Agent/api_key", m_agentLabels[1]}, {"Agent/model", m_agentLabels[2]},
             {"Agent/context_window", m_agentLabels[3]}, {"Agent/temperature", m_agentLabels[4]}, {"Agent/timeout_ms", m_agentLabels[5]},
-            {"Agent/api_format", m_agentLabels[6]}, {"Agent/send_temperature", m_agentSendTemperature}};
+            {"Agent/api_format", m_agentLabels[6]}, {"Agent/send_temperature", m_agentSendTemperature}, {"Agent/vision", m_agentVision}};
         const QWidget *row = rows.value(key);
         const QString label = row ? row->property("text").toString() : QString();
         return label.isEmpty() || !key.startsWith("Agent/") ? label : QStringLiteral("Unity Agent · ") + label;
@@ -350,7 +350,7 @@ void MainWindow::applyAgentConfig(const AppConfig &config)
 {
     m_agentPage->setAgentConfiguration(config.agent_api_address, config.agent_api_key, config.agent_model,
         config.agent_context_window, config.agent_temperature, config.agent_timeout_ms, config.agent_send_temperature,
-        llm::formatFromKey(config.agent_api_format), config.stream_enabled);
+        llm::formatFromKey(config.agent_api_format), config.stream_enabled, config.agent_vision);
 }
 
 void MainWindow::wireLiveConfigPush()
@@ -383,6 +383,7 @@ void MainWindow::wireLiveConfigPush()
     connect(m_agentTemperature, &QDoubleSpinBox::valueChanged, m_livePush, qOverload<>(&QTimer::start));
     connect(m_agentTimeout, &QSpinBox::valueChanged, m_livePush, qOverload<>(&QTimer::start));
     connect(m_agentSendTemperature, &QCheckBox::toggled, m_livePush, qOverload<>(&QTimer::start));
+    connect(m_agentVision, &QCheckBox::toggled, m_livePush, qOverload<>(&QTimer::start));
 }
 
 void MainWindow::wireSessionSignals()
@@ -709,6 +710,7 @@ AppConfig MainWindow::getUiConfig() const
     config.agent_temperature = m_agentTemperature->value();
     config.agent_timeout_ms = m_agentTimeout->value();
     config.agent_send_temperature = m_agentSendTemperature->isChecked();
+    config.agent_vision = m_agentVision->isChecked();
     // 界面与网络
     config.language = m_currentLang;
     config.is_dark = m_isDarkTheme;
@@ -784,6 +786,7 @@ void MainWindow::showConfig(const AppConfig &config)
     m_agentTemperature->setValue(config.agent_temperature);
     m_agentTimeout->setValue(config.agent_timeout_ms);
     m_agentSendTemperature->setChecked(config.agent_send_temperature);
+    m_agentVision->setChecked(config.agent_vision);
     {
         const QSignalBlocker modeQuiet(m_proxyMode), typeQuiet(m_proxyType); // 三项填完只应用一次
         const int mode = m_proxyMode->findData(config.proxy_mode);

@@ -89,6 +89,7 @@ void forEachPersisted(Config &c, Visit &&visit)
     visit("Agent/temperature", c.agent_temperature);
     visit("Agent/timeout_ms", c.agent_timeout_ms);
     visit("Agent/send_temperature", c.agent_send_temperature);
+    visit("Agent/vision", c.agent_vision);
     visit("Agent/api_format", c.agent_api_format);
     visit("UI/is_dark", c.is_dark);
     visit("Hijack/from_lang", c.hijack_from_lang);

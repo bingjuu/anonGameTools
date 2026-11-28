@@ -240,6 +240,7 @@ private:
     QDoubleSpinBox *m_agentTemperature = nullptr;
     QSpinBox *m_agentTimeout = nullptr;
     QCheckBox *m_agentSendTemperature = nullptr;
+    SwitchCheckBox *m_agentVision = nullptr;
     QComboBox *m_agentFormatCombo = nullptr; // data = llm::formatKey
 
     // —— 通用（外观 / 关于）/ 底部操作行 ——

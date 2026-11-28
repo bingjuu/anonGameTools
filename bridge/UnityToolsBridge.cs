@@ -5,6 +5,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -12,6 +13,7 @@ using System.Reflection;
 using System.Text;
 using System.Threading;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 using BepInEx;
 using BepInEx.Logging;
 using SimpleJSON;
@@ -33,11 +35,22 @@ namespace UnityTools
         private static string _handshakePath;
         private static bool _quittingHooked;
         private static readonly GameSpeed _speed = new GameSpeed();
+        private static readonly ValueFreeze _valueFreeze = new ValueFreeze();
+        private static readonly NoclipController _noclip = new NoclipController();
+        private static readonly TeleportController _teleport = new TeleportController();
+        private static MosaicHost _mosaicHost;
+        private static readonly StatFinder _statFinder = new StatFinder();
+        private static StatHost _statHost;
+        private static WorldHost _worldHost;
+        private static ProgressionHost _progressionHost;
+        private static readonly CodeInspector _codeInspector = new CodeInspector();
+        private static Material _transparentMaterial;
 
-        // Ruling 25：每帧重新套用变速（游戏自己改 timeScale 时以它为新基准）
+        // Ruling 25：每帧重新套用变速（游戏自己改 timeScale 时以它为新基准）并执行激活的数值冻结
         private void Update()
         {
             if (_speed.Active) ApplySpeed();
+            if (_valueFreeze.Active) _valueFreeze.Tick();
             if (_host != null && !Application.runInBackground) Application.runInBackground = true; // 游戏自己改回 false 时写回：失焦不暂停主线程
         }
 
@@ -62,6 +75,7 @@ namespace UnityTools
         private void Awake()
         {
             _log = Logger;
+            FontFallback.Install(_log.LogInfo);
             _mainCtx = SynchronizationContext.Current;
             if (_objectAccess == null)
             {
@@ -103,7 +117,13 @@ namespace UnityTools
                         context.Post(_ => action(), null);
                     }, Route);
                 _protocol.FrameRoute = FrameRoute;
-                _protocol.OnSessionClosed = () => SpeedNode(new JSONObject { ["multiplier"] = 1f });
+                _protocol.OnSessionClosed = () => {
+                    try { SpeedNode(new JSONObject { ["multiplier"] = 1f }); } catch { }
+                    try { _valueFreeze.ClearAll(); } catch { }
+                    try { _noclip.ClearAll(_worldHost); } catch { }
+                    try { _teleport.ClearAll(); } catch { }
+                    try { _codeInspector.Dispose(); } catch { }
+                };
                 WriteHandshake();
                 // 失焦时 Unity 按 runInBackground=false 暂停 player loop，排队的桥接请求会一直等到超时
                 Application.runInBackground = true;
@@ -123,6 +143,16 @@ namespace UnityTools
                     PluginInfo info;
                     return BepInEx.Bootstrap.Chainloader.PluginInfos.TryGetValue(guid, out info) && info.Instance != null ? info.Instance.Config : null;
                 };
+                _mosaicHost = BuildMosaicHost();
+                _statHost = BuildStatHost();
+                _statFinder.Clear();
+                _valueFreeze.IsAlive = IsAlive;
+                _valueFreeze.SameObject = (a, b) => ReferenceEquals(a, b);
+                _valueFreeze.ClearAll();
+                _noclip.ClearAll(_worldHost);
+                _teleport.ClearAll();
+                _worldHost = BuildWorldHost();
+                _progressionHost = BuildProgressionHost();
             }
             else
             {
@@ -156,8 +186,10 @@ namespace UnityTools
         {
             try { _protocol?.Close(); } catch { }
             try { _host?.Stop(); } catch { }
+            try { _codeInspector.Dispose(); } catch { }
             _objectAccess?.Clear();
             _entries?.Clear();
+            _statFinder.Clear();
             RemoveHandshake();
         }
 
@@ -175,7 +207,7 @@ namespace UnityTools
             if (path == "/cmd") return _entries.SendCommand(args);
             if (path == "/objects/find") return FindObjectsNode(args);
             if (path == "/objects/release") {
-                if (args["all"].AsBool) _entries.Clear();
+                if (args["all"].AsBool) { _entries.Clear(); _statFinder.Clear(); }
                 return _objectAccess.ExecuteNode("release", args);
             }
             if (path == "/objects/inspect" || path == "/objects/read"
@@ -190,6 +222,10 @@ namespace UnityTools
             if (path == "/hooks/clear") return MethodHooks.Clear();
             if (path == "/demosaic/config") return DemosaicBridge.Config(args);
             if (path == "/demosaic/action") return DemosaicBridge.Action(args);
+            if (path == "/mosaic/apply") return LiveDemosaic.Apply(args, _mosaicHost);
+            if (path == "/mosaic/revert") return LiveDemosaic.RevertRequest(args, _mosaicHost);
+            if (path == "/cheats/apply") return CheatExecutor.Apply(args, _worldHost);
+            if (path == "/code/inspect") return _codeInspector.Inspect(args);
             return Unavailable("not-found");
         }
 
@@ -222,7 +258,10 @@ namespace UnityTools
             result["demosaic.actions"] = Capability(DemosaicBridge.ActionsAvailable ? "available" : "unavailable", DemosaicBridge.ActionsReason);
             result["timeScale"] = Capability("available", "game speed multiplier re-applied every frame; game pause preserved");
             result["values.search"] = Capability("available", "read-only field scan of live MonoBehaviours, ScriptableObjects and game statics, one level deep; no getters");
-            result["methods.hook"] = Capability("available", "Harmony skip prefix on inspected game methods; inlined callers may bypass it; cleared on session close");
+            result["methods.hook"] = Capability("available", "Harmony skip prefix and constant return value on inspected game methods; inlined callers may bypass it; cleared on session close");
+            result["cheats"] = Capability("available", "player/world inspection, value freeze, noclip, safe teleport, and constant-return-value method hooks; cleared on session close");
+            result["progression"] = Capability("available", "read-only progression/story/achievement/condition state, ScriptableObject and TextAsset inspection");
+            result["code"] = Capability("available", "Mono.Cecil in-memory cross-reference and compact pseudo-IL reader; no disk locks");
             return result;
         }
 
@@ -246,7 +285,11 @@ namespace UnityTools
             if (path == "/objects/find") return FindObjectsFrames(args);
             if (path == "/objects/inspect") return _objectAccess.ExecuteFrames("inspect", args);
             if (path == "/mosaic/candidates") return MosaicFrames();
+            if (path == "/mosaic/inspect") return MosaicInspector.InspectFrames(args, _mosaicHost);
             if (path == "/values/search") return _objectAccess.SearchValues(args, ValueRoots());
+            if (path == "/stats/find") return _statFinder.FindFrames(args, _statHost);
+            if (path == "/world/inspect") return WorldInspector.InspectFrames(args, _worldHost);
+            if (path == "/progression/inspect") return ProgressionInspector.InspectFrames(args, _progressionHost);
             return SingleFrame(Unavailable("not-frame-capable"));
         }
 
@@ -260,7 +303,7 @@ namespace UnityTools
             foreach (var type in ValueSearch.StaticRoots()) yield return type;
         }
 
-        // 只读列出疑似马赛克：渲染器/UI 图形按物体、材质、着色器名匹配，相机上的脚本按类型名匹配；每 32 个对象让出一帧
+        // 只读列出疑似马赛克：渲染器/UI 图形按物体、材质、着色器名匹配，相机上的脚本按类型名匹配；每满 4 ms 让出一帧
         private static IEnumerable<JSONNode> MosaicFrames()
         {
             var candidates = new JSONArray();
@@ -270,9 +313,10 @@ namespace UnityTools
             if (graphic != null) items.AddRange(Resources.FindObjectsOfTypeAll(graphic));
             items.AddRange(Resources.FindObjectsOfTypeAll<Camera>());
             var graphicMaterial = graphic == null ? null : graphic.GetProperty("material");
+            var clock = Stopwatch.StartNew();
             for (var i = 0; i < items.Count; ++i)
             {
-                if (i > 0 && i % 32 == 0) yield return MosaicResult(candidates, unsupported);
+                if (clock.ElapsedMilliseconds >= 4) { yield return MosaicResult(candidates, unsupported); clock.Reset(); clock.Start(); }
                 try { ScanMosaic(items[i] as Component, graphicMaterial, candidates); }
                 catch (Exception error) { unsupported.Add(new JSONObject { ["type"] = items[i] == null ? "" : items[i].GetType().FullName, ["reason"] = error.Message }); }
             }
@@ -325,6 +369,191 @@ namespace UnityTools
             return result;
         }
 
+        private static MosaicHost BuildMosaicHost()
+        {
+            return new MosaicHost
+            {
+                Runtime = "mono",
+                Resolve = id => _objectAccess.ResolveForBridge(id),
+                Register = obj => _objectAccess.Register(obj),
+                IsAlive = IsAlive,
+                SameObject = (a, b) => ReferenceEquals(a, b),
+                FindRenderers = () => FindLoadedComponents<Renderer>(),
+                FindGraphics = FindLoadedGraphics,
+                FindCameras = () => FindLoadedComponents<Camera>(),
+                FindMonoBehaviours = () => FindLoadedComponents<MonoBehaviour>(),
+                GetCameraEffects = cam => {
+                    var list = new List<object>();
+                    var component = cam as Component;
+                    if (component != null)
+                        foreach (var mb in component.GetComponents<MonoBehaviour>()) if (mb != null) list.Add(mb);
+                    return list;
+                },
+                SceneSummary = BuildSceneSummary,
+                CreateTransparentMaterial = GetOrCreateTransparentMaterial
+            };
+        }
+
+        private static StatHost BuildStatHost()
+        {
+            return new StatHost
+            {
+                Register = obj => _objectAccess.Register(obj),
+                RegisterType = type => _objectAccess.RegisterType(type),
+                IsAlive = IsAlive,
+                NameOf = value => value is UnityEngine.Object ? ((UnityEngine.Object)value).name : (value is Type ? ((Type)value).Name : null),
+                FindMonoBehaviours = () => FindLoadedComponents<MonoBehaviour>(),
+                FindScriptableObjects = FindLoadedScriptableObjects
+            };
+        }
+
+        private static WorldHost BuildWorldHost()
+        {
+            return new WorldHost
+            {
+                Runtime = "mono",
+                Resolve = id => _objectAccess.ResolveForBridge(id),
+                Register = obj => _objectAccess.Register(obj),
+                RegisterMethod = (objId, method) => _objectAccess.RegisterMethodForBridge(objId, method),
+                ResolveHookTarget = _objectAccess.HookTarget,
+                IsAlive = IsAlive,
+                SameObject = (a, b) => ReferenceEquals(a, b),
+                FindGameObjects = FindLoadedGameObjects,
+                FindMonoBehaviours = () => FindLoadedComponents<MonoBehaviour>(),
+                FindObjectsByTag = tag => {
+                    var list = new List<object>();
+                    try
+                    {
+                        foreach (var go in GameObject.FindGameObjectsWithTag(tag))
+                            if (go != null && go.scene.isLoaded) list.Add(go);
+                    }
+                    catch { }
+                    return list;
+                },
+                GetComponents = (goObj, compType, includeChildren) => {
+                    var list = new List<object>();
+                    var go = goObj as GameObject;
+                    if (go == null || compType == null || !IsAlive(go)) return list;
+                    var comps = includeChildren ? go.GetComponentsInChildren(compType, true) : go.GetComponents(compType);
+                    if (comps != null)
+                        foreach (var c in comps)
+                            if (IsAlive(c)) list.Add(c);
+                    return list;
+                },
+                GetAllComponents = goObj => {
+                    var list = new List<object>();
+                    var go = goObj as GameObject;
+                    if (go == null || !IsAlive(go)) return list;
+                    foreach (var c in go.GetComponents<Component>())
+                        if (IsAlive(c)) list.Add(c);
+                    return list;
+                },
+                ExecuteWrite = writeArgs => {
+                    var readArgs = new JSONObject { ["objectId"] = writeArgs["objectId"] };
+                    if (writeArgs["path"] != null) readArgs["path"] = writeArgs["path"];
+                    else readArgs["member"] = writeArgs["member"];
+                    var readRes = _objectAccess.ExecuteNode("read", readArgs);
+                    if (readRes["state"].Value == "not-executed" || !String.IsNullOrEmpty(readRes["error"].Value))
+                        return readRes;
+                    writeArgs["snapshotId"] = readRes["snapshotId"].Value ?? "";
+                    return _objectAccess.ExecuteNode("write", writeArgs);
+                },
+                SceneSummary = BuildSceneSummary,
+                Freezer = _valueFreeze,
+                Noclip = _noclip,
+                Teleport = _teleport
+            };
+        }
+
+        private static ProgressionHost BuildProgressionHost()
+        {
+            return new ProgressionHost
+            {
+                Runtime = "mono",
+                Register = obj => _objectAccess.Register(obj),
+                RegisterType = type => _objectAccess.RegisterType(type),
+                IsAlive = IsAlive,
+                SameObject = (a, b) => ReferenceEquals(a, b),
+                NameOf = value => value is UnityEngine.Object ? ((UnityEngine.Object)value).name : (value is Type ? ((Type)value).Name : null),
+                FindMonoBehaviours = () => FindLoadedComponents<MonoBehaviour>(),
+                FindScriptableObjects = FindLoadedScriptableObjects,
+                FindTextAssets = FindLoadedTextAssets,
+                Entries = _entries,
+                SceneSummary = BuildSceneSummary
+            };
+        }
+
+        private static IEnumerable<object> FindLoadedTextAssets()
+        {
+            foreach (var item in Resources.FindObjectsOfTypeAll<TextAsset>())
+                if (item != null) yield return item;
+        }
+
+        private static IEnumerable<object> FindLoadedGameObjects()
+        {
+            foreach (var go in Resources.FindObjectsOfTypeAll<GameObject>())
+                if (go != null && go.scene.isLoaded) yield return go;
+        }
+
+        private static IEnumerable<object> FindLoadedScriptableObjects()
+        {
+            foreach (var item in Resources.FindObjectsOfTypeAll<ScriptableObject>())
+                if (item != null) yield return item;
+        }
+
+        private static IEnumerable<object> FindLoadedComponents<T>() where T : Component
+        {
+            foreach (var item in Resources.FindObjectsOfTypeAll<T>())
+                if (item != null && item.gameObject != null && item.gameObject.scene.isLoaded) yield return item;
+        }
+
+        private static IEnumerable<object> FindLoadedGraphics()
+        {
+            var graphic = Type.GetType("UnityEngine.UI.Graphic, UnityEngine.UI");
+            if (graphic == null) yield break;
+            foreach (var item in Resources.FindObjectsOfTypeAll(graphic))
+            {
+                var comp = item as Component;
+                if (comp != null && comp.gameObject != null && comp.gameObject.scene.isLoaded) yield return comp;
+            }
+        }
+
+        private static JSONObject BuildSceneSummary()
+        {
+            var scenes = new JSONArray();
+            var active = SceneManager.GetActiveScene();
+            for (int i = 0; i < SceneManager.sceneCount; ++i)
+            {
+                var s = SceneManager.GetSceneAt(i);
+                if (s.isLoaded) scenes.Add(String.IsNullOrEmpty(s.path) ? s.name : s.path);
+            }
+            return new JSONObject { ["activeScene"] = active.name ?? "", ["loadedScenes"] = scenes };
+        }
+
+        private static object GetOrCreateTransparentMaterial(object originalObj)
+        {
+            if (_transparentMaterial != null) return _transparentMaterial;
+            var shader = Shader.Find("Hidden/Internal-Colored")
+                ?? Shader.Find("Sprites/Default")
+                ?? Shader.Find("UI/Default")
+                ?? Shader.Find("Unlit/Transparent")
+                ?? Shader.Find("Standard");
+            if (shader == null)
+            {
+                var orig = originalObj as Material;
+                if (orig != null) shader = orig.shader;
+            }
+            if (shader == null) return null;
+            var mat = new Material(shader);
+            mat.name = "UnityTools_Transparent";
+            mat.hideFlags = HideFlags.HideAndDontSave;
+            if (mat.HasProperty("_Color")) mat.SetColor("_Color", new Color(0f, 0f, 0f, 0f));
+            if (mat.HasProperty("_BaseColor")) mat.SetColor("_BaseColor", new Color(0f, 0f, 0f, 0f));
+            mat.renderQueue = 3000;
+            _transparentMaterial = mat;
+            return mat;
+        }
+
         private static IEnumerable<JSONNode> SingleFrame(JSONNode value)
         {
             yield return value;
@@ -336,7 +565,7 @@ namespace UnityTools
             var name = args["name"].Value;
             var candidates = new JSONArray();
             var unsupported = new JSONArray();
-            var scanned = 0;
+            var clock = Stopwatch.StartNew();
 
             if (String.IsNullOrEmpty(query))
             {
@@ -345,7 +574,7 @@ namespace UnityTools
                 catch (Exception error) { unsupported.Add(new JSONObject { ["type"] = "UnityEngine.GameObject", ["reason"] = error.Message }); }
                 foreach (var gameObject in gameObjects)
                 {
-                    if (++scanned % 32 == 0) yield return FindResult(candidates, unsupported);
+                    if (clock.ElapsedMilliseconds >= 4) { yield return FindResult(candidates, unsupported); clock.Reset(); clock.Start(); }
                     if (gameObject == null || !gameObject.scene.isLoaded || (!String.IsNullOrEmpty(name) && gameObject.name.IndexOf(name, StringComparison.OrdinalIgnoreCase) < 0)) continue;
                     try
                     {
@@ -369,6 +598,7 @@ namespace UnityTools
                 try { types = asm.GetTypes(); } catch { continue; }
                 foreach (var type in types)
                 {
+                    if (clock.ElapsedMilliseconds >= 4) { yield return FindResult(candidates, unsupported); clock.Reset(); clock.Start(); }
                     var exact = String.Equals(type.FullName, query, StringComparison.Ordinal)
                         || String.Equals(type.Name, query, StringComparison.Ordinal)
                         || String.Equals(type.AssemblyQualifiedName, query, StringComparison.Ordinal);
@@ -384,7 +614,7 @@ namespace UnityTools
                         catch (Exception error) { unsupported.Add(new JSONObject { ["type"] = type.FullName, ["reason"] = error.Message }); }
                         foreach (var item in items)
                         {
-                            if (++scanned % 32 == 0) yield return FindResult(candidates, unsupported);
+                            if (clock.ElapsedMilliseconds >= 4) { yield return FindResult(candidates, unsupported); clock.Reset(); clock.Start(); }
                             try
                             {
                                 var component = item as Component;
@@ -423,7 +653,7 @@ namespace UnityTools
                             candidates.Add(row);
                         }
                         catch (Exception error) { unsupported.Add(new JSONObject { ["type"] = type.FullName, ["reason"] = error.Message }); }
-                        yield return FindResult(candidates, unsupported);
+                        if (clock.ElapsedMilliseconds >= 4) { yield return FindResult(candidates, unsupported); clock.Reset(); clock.Start(); }
                     }
                 }
             }

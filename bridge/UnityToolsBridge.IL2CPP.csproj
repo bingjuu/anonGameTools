@@ -18,10 +18,16 @@
     <Compile Include="GameEntries.cs" />
     <Compile Include="HttpListenerHost.cs" />
     <Compile Include="MosaicNames.cs" />
+    <Compile Include="MosaicTools.cs" />
+    <Compile Include="StatFinder.cs" />
+    <Compile Include="ValueFreeze.cs" />
+    <Compile Include="WorldCheats.cs" />
+    <Compile Include="ProgressionInspector.cs" />
     <Compile Include="DemosaicBridge.cs" />
     <Compile Include="GameSpeed.cs" />
     <Compile Include="MethodHooks.cs" />
     <Compile Include="FocusGuard.cs" />
+    <Compile Include="FontFallback.cs" />
     <Compile Include="vendor/SimpleJson.cs" />
     <Reference Include="BepInEx.Unity.IL2CPP">
       <HintPath>$(IL2CPP_CORE)/BepInEx.Unity.IL2CPP.dll</HintPath>

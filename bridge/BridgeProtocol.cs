@@ -37,8 +37,9 @@ namespace UnityTools
                     if (type == null || type.IsInterface || type.IsPointer || type.IsByRef) continue;
                     var fullName = type.FullName ?? "";
                     if (fullName.Length == 0) continue;
-                    var members = MatchingMembers(type, needle);
-                    if (members.Count == 0 && !fullName.ToLowerInvariant().Contains(needle)) continue;
+                    JSONArray members, methods;
+                    MatchingMembersAndMethods(type, needle, out members, out methods);
+                    if (members.Count == 0 && methods.Count == 0 && !fullName.ToLowerInvariant().Contains(needle)) continue;
                     ++total;
                     if (total <= offset || included >= PageSize) continue;
                     ++included;
@@ -46,6 +47,7 @@ namespace UnityTools
                     row["fullName"] = fullName;
                     row["assembly"] = assemblyName;
                     row["members"] = members;
+                    row["methods"] = methods;
                     row["hints"] = Hints(type);
                     types.Add(row);
                 }
@@ -58,24 +60,81 @@ namespace UnityTools
             return result;
         }
 
-        // 静态入口提示：静态字段/属性（含继承来的公开静态，如 Singleton<T>.Instance）类型等于本类型 → "singleton:<名>"；
+        internal static bool IsHierarchyStop(Type type)
+        {
+            if (type == null || type == typeof(object)) return true;
+            var fullName = type.FullName ?? "";
+            return fullName == "UnityEngine.Object"
+                || fullName == "Il2CppSystem.Object"
+                || fullName == "Il2CppInterop.Runtime.InteropTypes.Il2CppObjectBase";
+        }
+
+        // 沿基类链收集成员（DeclaredOnly，包含基类 private），字段/属性按名以派生类优先去重，方法按基定义去重；
+        // 遇到 System.Object / UnityEngine.Object / Il2Cpp 基类即停。供 inspect_object 及后续扫描器复用。
+        public static List<MemberInfo> CollectHierarchyMembers(Type type, bool staticOnly = false)
+        {
+            var result = new List<MemberInfo>();
+            if (type == null) return result;
+            var seenMembers = new HashSet<string>(StringComparer.Ordinal);
+            var seenMethods = new HashSet<MethodInfo>();
+            var flags = (staticOnly ? BindingFlags.Static : BindingFlags.Instance | BindingFlags.Static)
+                | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+            for (var current = type; current != null && !IsHierarchyStop(current); current = current.BaseType)
+            {
+                MemberInfo[] declared;
+                try { declared = current.GetMembers(flags); }
+                catch { break; }
+                foreach (var member in declared)
+                {
+                    var field = member as FieldInfo;
+                    var property = member as PropertyInfo;
+                    if (field != null)
+                    {
+                        if (seenMembers.Add(field.Name)) result.Add(field);
+                    }
+                    else if (property != null)
+                    {
+                        if (property.GetIndexParameters().Length == 0 && seenMembers.Add(property.Name)) result.Add(property);
+                    }
+                    else
+                    {
+                        var method = member as MethodInfo;
+                        if (method != null)
+                        {
+                            MethodInfo baseDef;
+                            try { baseDef = method.GetBaseDefinition(); } catch { baseDef = method; }
+                            if (seenMethods.Add(baseDef)) result.Add(method);
+                        }
+                    }
+                }
+            }
+            return result;
+        }
+
+        // 静态入口提示：沿 BaseType (DeclaredOnly) 扫描静态字段/属性（含基类 private static 单例，如 Singleton<T>._instance）类型等于本类型 → "singleton:<名>"；
         // 本类型自己声明了非 const 静态字段或静态属性（IL2CPP 投影把静态字段变成属性）→ "static-members"。只看元数据，不调用 getter。
         public static JSONArray Hints(Type type)
         {
             var hints = new JSONArray();
             var staticMembers = false;
-            MemberInfo[] members;
-            try { members = type.GetMembers(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.FlattenHierarchy); }
-            catch { return hints; }
-            foreach (var member in members)
+            var seenSingletons = new HashSet<string>(StringComparer.Ordinal);
+            const BindingFlags staticFlags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.DeclaredOnly;
+            for (var current = type; current != null && !IsHierarchyStop(current); current = current.BaseType)
             {
-                var field = member as FieldInfo;
-                var property = member as PropertyInfo;
-                var name = member.Name ?? "";
-                if (field == null && property == null || name.IndexOf('<') >= 0 || name.StartsWith("Native", StringComparison.Ordinal) && name.Contains("Ptr")) continue;
-                if (property != null && property.GetIndexParameters().Length > 0) continue;
-                if ((field != null ? field.FieldType : property.PropertyType) == type && (field == null || !field.IsLiteral)) hints.Add("singleton:" + name);
-                if (member.DeclaringType == type && (field == null || !field.IsLiteral)) staticMembers = true;
+                MemberInfo[] members;
+                try { members = current.GetMembers(staticFlags); }
+                catch { break; }
+                foreach (var member in members)
+                {
+                    var field = member as FieldInfo;
+                    var property = member as PropertyInfo;
+                    var name = member.Name ?? "";
+                    if (field == null && property == null || name.IndexOf('<') >= 0 || name.StartsWith("Native", StringComparison.Ordinal) && name.Contains("Ptr")) continue;
+                    if (property != null && property.GetIndexParameters().Length > 0) continue;
+                    var memberType = field != null ? field.FieldType : property.PropertyType;
+                    if (memberType == type && (field == null || !field.IsLiteral) && seenSingletons.Add(name)) hints.Add("singleton:" + name);
+                    if (current == type && (field == null || !field.IsLiteral)) staticMembers = true;
+                }
             }
             if (staticMembers) hints.Add("static-members");
             return hints;
@@ -91,24 +150,35 @@ namespace UnityTools
             return false;
         }
 
-        private static JSONArray MatchingMembers(Type type, string needle)
+        private static void MatchingMembersAndMethods(Type type, string needle, out JSONArray members, out JSONArray methods)
         {
-            var result = new JSONArray();
-            MemberInfo[] members;
-            try { members = type.GetMembers(Flags); } catch { return result; }
-            foreach (var member in members)
+            members = new JSONArray();
+            methods = new JSONArray();
+            MemberInfo[] declared;
+            try { declared = type.GetMembers(Flags); } catch { return; }
+            HashSet<string> seenMethods = null;
+            foreach (var member in declared)
             {
+                var name = member.Name ?? "";
                 var field = member as FieldInfo;
                 var property = member as PropertyInfo;
-                if (field == null && property == null) continue;
-                if (property != null && property.GetIndexParameters().Length > 0) continue;
-                if ((member.Name ?? "").ToLowerInvariant().Contains(needle))
+                if (field != null || (property != null && property.GetIndexParameters().Length == 0))
                 {
-                    result.Add(member.Name);
-                    if (result.Count >= 12) return result;
+                    if (members.Count < 12 && name.ToLowerInvariant().Contains(needle))
+                        members.Add(name);
                 }
+                else
+                {
+                    var method = member as MethodInfo;
+                    if (method != null && !method.IsSpecialName && methods.Count < 8
+                        && name.IndexOf('<') < 0 && name.ToLowerInvariant().Contains(needle))
+                    {
+                        if (seenMethods == null) seenMethods = new HashSet<string>(StringComparer.Ordinal);
+                        if (seenMethods.Add(name)) methods.Add(name);
+                    }
+                }
+                if (members.Count >= 12 && methods.Count >= 8) return;
             }
-            return result;
         }
     }
 
@@ -299,7 +369,7 @@ namespace UnityTools
                 return Envelope(requestId, "not-executed", null, "unauthorized");
 
             var control = path == "/requests/cancel" || path == "/requests/status" || path == "/requests/ack";
-            var readOnly = path == "/capabilities" || path == "/playdata" || path == "/translation/state" || path == "/types/search" || path == "/mosaic/candidates" || path == "/time/scale" || path == "/hooks";
+            var readOnly = path == "/capabilities" || path == "/playdata" || path == "/translation/state" || path == "/types/search" || path == "/mosaic/candidates" || path == "/mosaic/inspect" || path == "/world/inspect" || path == "/progression/inspect" || path == "/time/scale" || path == "/hooks";
             if ((control && method != "POST") || (!control && method != "POST" && !(readOnly && method == "GET")))
                 return Envelope(requestId, "not-executed", null, "method-not-allowed");
             long deadline;
@@ -392,7 +462,7 @@ namespace UnityTools
                 lock (gate) { record.executing = false; record.outcome = response; if (record.response == null) Finish(record, response, "not-executed"); }
                 return;
             }
-            if (FrameRoute != null && (path == "/objects/find" || path == "/objects/inspect" || path == "/mosaic/candidates" || path == "/values/search"))
+            if (FrameRoute != null && (path == "/objects/find" || path == "/objects/inspect" || path == "/mosaic/candidates" || path == "/mosaic/inspect" || path == "/values/search" || path == "/stats/find" || path == "/world/inspect" || path == "/progression/inspect"))
             {
                 try { ContinueFrames(requestId, record, FrameRoute(path, args).GetEnumerator(), null); }
                 catch (Exception error) { CompleteFrames(requestId, record, null, error); }
@@ -515,6 +585,7 @@ namespace UnityTools
             }
             try { OnSessionClosed?.Invoke(); } catch { }
             try { MethodHooks.ClearAll(); } catch { }   // Ruling 27：会话关闭/游戏退出即撤销全部钩子
+            try { LiveDemosaic.ClearUndoHistory(); } catch { }   // 释放会话 Undo 栈，不复原用户已生效的实时去码
         }
 
         private void Finish(RequestRecord record, string response, string state)

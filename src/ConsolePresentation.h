@@ -82,9 +82,13 @@ inline QString toolDisplayName(const QString &tool, int language = 1)
         {"read_member", {"Read value", QStringLiteral("读取数值")}}, {"write_member", {"Change value", QStringLiteral("修改数值")}},
         {"invoke_method", {"Call method", QStringLiteral("调用方法")}}, {"read_playdata", {"Read game data", QStringLiteral("读取游戏数据")}},
         {"send_game_command", {"Send game command", QStringLiteral("发送游戏命令")}}, {"find_mosaic_candidates", {"Find mosaics", QStringLiteral("查找马赛克")}},
+        {"inspect_demosaic_scene", {"Inspect mosaic scene", QStringLiteral("诊断马赛克场景")}}, {"apply_demosaic_live", {"Apply live demosaic", QStringLiteral("实时去马赛克")}},
         {"set_demosaic_modules", {"Set demosaic modules", QStringLiteral("设置去马赛克模块")}}, {"set_game_speed", {"Set game speed", QStringLiteral("设置游戏速度")}},
-        {"search_values", {"Search by value", QStringLiteral("按数值搜索")}}, {"set_method_hook", {"Hook method", QStringLiteral("拦截方法")}},
-        {"list_hooks", {"List hooks", QStringLiteral("查看拦截")}},
+        {"search_values", {"Search by value", QStringLiteral("按数值搜索")}}, {"find_game_stat", {"Find game stats", QStringLiteral("定位游戏数值")}},
+        {"set_method_hook", {"Hook method", QStringLiteral("拦截方法")}}, {"list_hooks", {"List hooks", QStringLiteral("查看拦截")}},
+        {"inspect_player_and_world", {"Inspect player & world", QStringLiteral("查看玩家与世界")}}, {"apply_game_cheats", {"Apply game cheats", QStringLiteral("应用游戏修改")}},
+        {"inspect_game_progression", {"Inspect game progression", QStringLiteral("读取游戏进度与条件")}}, {"inspect_game_code", {"Inspect game code", QStringLiteral("分析游戏逻辑代码")}},
+        {"capture_game_screenshot", {"Capture game screenshot", QStringLiteral("截取游戏画面")}},
         {"get_demosaic_config", {"Read demosaic settings", QStringLiteral("读取去马赛克设置")}}, {"set_demosaic_config", {"Change demosaic settings", QStringLiteral("修改去马赛克设置")}},
         {"run_demosaic_action", {"Run demosaic scan", QStringLiteral("运行去马赛克诊断")}},
         {"get_app_state", {"Read app state", QStringLiteral("读取应用状态")}}, {"set_deploy_options", {"Set deploy options", QStringLiteral("设置部署选项")}},
@@ -99,6 +103,140 @@ inline QString confirmationText(const QJsonObject &summary, int language = 1)
     const auto tool = summary.value("tool").toString();
     const auto target = summary.value("targetType").toString();
     const auto typed = [](const QJsonObject &value) { return value.value("null").toBool() ? QStringLiteral("null") : value.value("text").toString(); };
+    const auto formatPath = [](const QJsonValue &pathVal, const QString &fallbackMember = {}) {
+        if (!pathVal.isArray()) return pathVal.isString() && !pathVal.toString().isEmpty() ? pathVal.toString() : fallbackMember;
+        QString out;
+        for (const auto &step : pathVal.toArray()) {
+            if (step.isString()) out += (out.isEmpty() ? QString() : QStringLiteral(".")) + step.toString();
+            else if (step.toObject().contains("index")) out += QStringLiteral("[%1]").arg(step.toObject().value("index").toInt());
+            else out += QStringLiteral("[%1]").arg(step.toObject().value("key").toString());
+        }
+        return out.isEmpty() ? fallbackMember : out;
+    };
+    const auto formatVal = [&](const QJsonValue &v) {
+        if (v.isObject()) {
+            const auto o = v.toObject();
+            if (o.contains("objectId")) return o.value("objectId").toString();
+            return typed(o);
+        }
+        if (v.isBool()) return v.toBool() ? QStringLiteral("true") : QStringLiteral("false");
+        if (v.isDouble()) return QString::number(v.toDouble());
+        if (v.isString()) return v.toString();
+        if (v.isNull()) return QStringLiteral("null");
+        return QString();
+    };
+    const auto formatVec3 = [](const QJsonValue &v) {
+        if (v.isObject()) {
+            const auto o = v.toObject();
+            return QStringLiteral("(%1, %2, %3)").arg(o.value("x").toDouble()).arg(o.value("y").toDouble()).arg(o.value("z").toDouble());
+        }
+        if (v.isArray() && v.toArray().size() >= 3) {
+            const auto a = v.toArray();
+            return QStringLiteral("(%1, %2, %3)").arg(a.at(0).toDouble()).arg(a.at(1).toDouble()).arg(a.at(2).toDouble());
+        }
+        return QString();
+    };
+    if (tool == "apply_demosaic_live") {
+        if (summary.value("revert").toBool()) {
+            if (summary.value("all").toBool())
+                return text(language, "撤销本次会话的全部实时去马赛克修改", "Revert all live demosaic changes from this session");
+            const auto batchId = summary.value("batchId").toString();
+            if (!batchId.isEmpty())
+                return text(language, "撤销实时去马赛克批次：%1", "Revert live demosaic batch: %1").arg(batchId);
+            return text(language, "撤销最近一次实时去马赛克修改", "Revert the latest live demosaic batch");
+        }
+        const auto actions = summary.value("actions").toArray();
+        QStringList lines{text(language, "批量执行 %1 项实时去马赛克操作：", "Apply %1 live demosaic action(s):").arg(actions.size())};
+        for (const auto &item : actions) {
+            const auto a = item.toObject();
+            const auto mode = a.value("mode").toString().trimmed().toLower();
+            const auto id = a.value("objectId").toString();
+            if (mode == "disable-renderer")
+                lines << text(language, "• 禁用渲染器（%1）", "• Disable renderer (%1)").arg(id);
+            else if (mode == "disable-object")
+                lines << text(language, "• 隐藏对象（%1）", "• Hide object (%1)").arg(id);
+            else if (mode == "transparent-slot") {
+                const int idx = a.contains("materialIndex") ? a.value("materialIndex").toInt() : a.value("slotIndex").toInt();
+                lines << text(language, "• 透明化材质槽 #%1（%2）", "• Make material slot #%1 transparent (%2)").arg(idx).arg(id);
+            } else if (mode == "zero-shader-prop") {
+                const auto prop = a.value("property").toString(a.value("propertyName").toString());
+                const auto val = a.contains("value") ? formatVal(a.value("value")) : QStringLiteral("0");
+                lines << text(language, "• 归零 Shader 属性 %1 = %2（%3）", "• Set shader property %1 = %2 (%3)").arg(prop, val, id);
+            } else if (mode == "disable-keyword")
+                lines << text(language, "• 关闭 Shader 关键字 %1（%2）", "• Disable shader keyword %1 (%2)").arg(a.value("keyword").toString(), id);
+            else if (mode == "set-switch") {
+                const auto member = a.value("member").toString();
+                const auto val = a.contains("value") ? formatVal(a.value("value")) : QStringLiteral("false");
+                lines << text(language, "• 设置开关 %1 = %2（%3）", "• Set switch %1 = %2 (%3)").arg(member, val, id);
+            } else if (mode == "disable-camera-effect")
+                lines << text(language, "• 禁用相机后处理效果（%1）", "• Disable camera post-process effect (%1)").arg(id);
+            else
+                lines << text(language, "• %1（%2）", "• %1 (%2)").arg(mode, id);
+        }
+        return lines.join(QLatin1Char('\n'));
+    }
+    if (tool == "apply_game_cheats") {
+        const auto actions = summary.value("actions").toArray();
+        QStringList lines{text(language, "批量执行 %1 项游戏修改：", "Apply %1 game cheat action(s):").arg(actions.size())};
+        for (const auto &item : actions) {
+            const auto a = item.toObject();
+            const auto type = a.value("type").toString(a.value("mode").toString()).trimmed().toLower();
+            const auto id = a.value("objectId").toString();
+            const auto targetPath = formatPath(a.value("path"), a.value("member").toString());
+            const auto qualified = id.isEmpty() ? targetPath : targetPath.isEmpty() ? id : id + QLatin1Char('.') + targetPath;
+            if (type == "batch-write") {
+                const bool add = a.value("operation").toString("set") == "add";
+                const auto val = formatVal(a.value("value"));
+                lines << (add ? text(language, "• 数值增加：%1 += %2", "• Add value: %1 += %2")
+                              : text(language, "• 数值修改：%1 = %2", "• Set value: %1 = %2")).arg(qualified, val);
+            } else if (type == "freeze") {
+                const auto mode = a.value("mode").toString("exact").trimmed().toLower();
+                const auto modeText = mode == "min" ? text(language, "下限", "min")
+                                    : mode == "max" ? text(language, "上限", "max")
+                                    : text(language, "锁定", "exact");
+                lines << text(language, "• 冻结数值（%1）：%2 = %3", "• Freeze (%1): %2 = %3").arg(modeText, qualified, formatVal(a.value("value")));
+            } else if (type == "unfreeze") {
+                if (a.value("all").toBool())
+                    lines << text(language, "• 解除全部数值冻结", "• Unfreeze all values");
+                else {
+                    const auto fid = a.value("freezeId").toString();
+                    lines << text(language, "• 解除数值冻结（%1）", "• Unfreeze (%1)").arg(fid.isEmpty() ? qualified : fid);
+                }
+            } else if (type == "hook") {
+                const bool enabled = !a.contains("enabled") || a.value("enabled").toBool(true);
+                const auto mid = a.value("methodId").toString();
+                const auto ret = a.value("returnValue").toString();
+                if (!enabled)
+                    lines << text(language, "• 取消拦截方法 %1", "• Unhook method %1").arg(mid);
+                else if (!ret.isEmpty())
+                    lines << text(language, "• 拦截方法 %1（固定返回 %2）", "• Hook method %1 (return %2)").arg(mid, ret);
+                else
+                    lines << text(language, "• 拦截方法 %1（跳过执行）", "• Hook method %1 (skip)").arg(mid);
+            } else if (type == "noclip") {
+                const bool enabled = !a.contains("enabled") || a.value("enabled").toBool(true);
+                const QString suffix = id.isEmpty() ? QString() : text(language, "（%1）", " (%1)").arg(id);
+                lines << (enabled ? text(language, "• 开启穿墙模式", "• Enable noclip")
+                                  : text(language, "• 关闭穿墙模式（恢复碰撞与重力）", "• Disable noclip (restore collisions & gravity)")) + suffix;
+            } else if (type == "teleport") {
+                const auto destId = a.value("targetObjectId").toString();
+                const auto pos = formatVec3(a.value("position"));
+                const auto offset = formatVec3(a.value("offset"));
+                if (!destId.isEmpty()) {
+                    const QString offSuffix = offset.isEmpty() ? QString() : text(language, "，偏移 %1", " + offset %1").arg(offset);
+                    lines << text(language, "• 传送至目标 %1", "• Teleport to target %1").arg(destId) + offSuffix;
+                } else if (!pos.isEmpty())
+                    lines << text(language, "• 传送至坐标 %1", "• Teleport to %1").arg(pos);
+                else
+                    lines << text(language, "• 执行玩家传送", "• Teleport player");
+            } else if (type == "teleport-back")
+                lines << text(language, "• 传送回上一次原位置", "• Teleport back to previous position");
+            else if (type == "clear-all")
+                lines << text(language, "• 清除全部修改器状态（冻结、穿墙、拦截与传送记录）", "• Clear all active cheats (freezes, noclip, hooks, teleport history)");
+            else
+                lines << QStringLiteral("• ") + type;
+        }
+        return lines.join(QLatin1Char('\n'));
+    }
     if (tool == "invoke_method") {
         QStringList args;
         for (const auto &item : summary.value("arguments").toArray()) {
@@ -157,15 +295,7 @@ inline QString confirmationText(const QJsonObject &summary, int language = 1)
     if (tool == "request_key_input")
         return text(language, "输入%1接口密钥：%2", "Enter the %1 endpoint key: %2")
             .arg(summary.value("target").toString() == "agent" ? text(language, " Agent ", "Agent") : text(language, "翻译", "translation"), summary.value("reason").toString());
-    QString member = summary.value("member").toString();
-    if (summary.value("member").isArray()) {
-        member.clear();
-        for (const auto &step : summary.value("member").toArray()) {
-            if (step.isString()) member += (member.isEmpty() ? QString() : QStringLiteral(".")) + step.toString();
-            else if (step.toObject().contains("index")) member += QStringLiteral("[%1]").arg(step.toObject().value("index").toInt());
-            else member += QStringLiteral("[%1]").arg(step.toObject().value("key").toString());
-        }
-    }
+    const QString member = formatPath(summary.value("member"));
     const bool add = summary.value("operation").toString() == "add";
     return (add ? text(language, "把 %1 的 %2 从 %3 增加 %4", "Add %4 to %1.%2 (now %3)")
                 : text(language, "把 %1 的 %2 从 %3 改为 %4", "Change %1.%2 from %3 to %4"))

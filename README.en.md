@@ -20,7 +20,7 @@ Want god mode, a puzzle answer or better drop rates? Just ask the Unity Agent.
 
 Get it from [Releases](https://github.com/bingjuu/anonGameTools/releases). Both packages contain the same program; pick one:
 
-| | Portable `anonGameTools-windows-x64-v1.0.2.zip` | Installer `anonGameTools-Setup-1.0.2.exe` |
+| | Portable `anonGameTools-windows-x64-v1.0.3.zip` | Installer `anonGameTools-Setup-1.0.3.exe` |
 |---|---|---|
 | How | Unzip to any writable folder and run `anonGameTools.exe` | Run it; no admin rights needed, installs to `%LOCALAPPDATA%\Programs\anonGameTools` by default |
 | Best for | A USB stick, a folder of your choice, no registry entries | A Start menu entry and uninstalling from Apps & features |
@@ -100,7 +100,7 @@ These components are not in the package: each is downloaded from its official re
 
 | Game | Components |
 |---|---|
-| Unity Mono | BepInEx 5.4.23.5 (LGPL-2.1), XUnity.AutoTranslator 5.6.2 + ResourceRedirector 2.1.0 (MIT), UniversalUnityDemosaics 1.7 (GPL-3.0), RuntimeUnityEditor 6.3.2 (GPL-3.0) |
+| Unity Mono | BepInEx 5.4.23.6 (LGPL-2.1), XUnity.AutoTranslator 5.6.2 + ResourceRedirector 2.1.0 (MIT), UniversalUnityDemosaics 1.7 (GPL-3.0), RuntimeUnityEditor 6.3.2 (GPL-3.0) |
 | Unity IL2CPP | BepInEx 6.0.0-be.788 (LGPL-2.1), XUnity.AutoTranslator 5.6.2 + ResourceRedirector 2.1.0 (MIT), UniversalUnityDemosaics 1.7 (GPL-3.0), Eikanya/UnityDemosaic v1.6.0 (MIT), RuntimeUnityEditor 6.3.2 (GPL-3.0) |
 
 Games that are not Unity (Unreal, RPG Maker and so on) are detected and reported; nothing is installed.

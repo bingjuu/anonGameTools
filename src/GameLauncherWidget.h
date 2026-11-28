@@ -1,5 +1,6 @@
 #pragma once
 #include <QWidget>
+#include <QDateTime>
 #include <QTimer>
 #include <QHash>
 #include <QCheckBox>
@@ -131,4 +132,7 @@ private:
     QString m_handshakePath;
     bool m_busy = false;
     bool m_pollConnected = false;
+    QDateTime m_launchStartedUtc;
+    bool m_injectionFailureReported = false;
+    bool m_chainloaderConfirmed = false;
 };

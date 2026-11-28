@@ -26,6 +26,8 @@ add_library(unityTools_core STATIC
     src/ChatView.h src/ChatView.cpp
     src/CheatBridgeClient.h src/CheatBridgeClient.cpp
     src/UnityAgentController.h src/UnityAgentController.cpp
+    src/GameHostInspector.h src/GameHostInspector.cpp
+    src/GameWindowCapture.h src/GameWindowCapture.cpp
     src/AppVersion.h
     src/LlmApi.h src/LlmApi.cpp
     src/AgentContext.h src/AgentContext.cpp
@@ -36,8 +38,8 @@ add_library(unityTools_core STATIC
 
 # src/ 同时提供本项目头文件与内置的 httplib.h / json.hpp
 target_include_directories(unityTools_core PUBLIC ${CMAKE_SOURCE_DIR}/src)
-# version/shell32/user32：Win32 文件版本、Shell 与窗口 API
-target_link_libraries(unityTools_core PUBLIC Qt6::Core Qt6::Widgets Qt6::Network Qt6::Concurrent version shell32 user32)
+# version/shell32/user32/gdi32/advapi32：Win32 文件版本、Shell、窗口、截屏与注册表 API
+target_link_libraries(unityTools_core PUBLIC Qt6::Core Qt6::Widgets Qt6::Network Qt6::Concurrent version shell32 user32 gdi32 advapi32)
 
 add_executable(anonGameTools src/main.cpp src/theme.qrc logo.rc src/unityTools.ico)
 target_link_libraries(anonGameTools PRIVATE unityTools_core)
@@ -90,6 +92,7 @@ if(CSC_EXE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bridge/refs/BepInEx.dll")
         COMMAND ${CSC_EXE} -nologo -target:library -out:${CMAKE_CURRENT_BINARY_DIR}/bridge/UnityToolsBridge.dll
                 -r:${CMAKE_CURRENT_SOURCE_DIR}/bridge/refs/BepInEx.dll
                 -r:${CMAKE_CURRENT_SOURCE_DIR}/bridge/refs/0Harmony.dll
+                -r:${CMAKE_CURRENT_SOURCE_DIR}/bridge/refs/Mono.Cecil.dll
                 -r:${GAME_MANAGED}/UnityEngine.dll
                 $<$<NOT:$<STREQUAL:"${GAME_MANAGED}","">>:-r:${GAME_MANAGED}/UnityEngine.CoreModule.dll>
                 ${CMAKE_CURRENT_SOURCE_DIR}/bridge/UnityToolsBridge.cs
@@ -100,13 +103,20 @@ if(CSC_EXE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bridge/refs/BepInEx.dll")
                 ${CMAKE_CURRENT_SOURCE_DIR}/bridge/TranslationSuppressor.cs
                 ${CMAKE_CURRENT_SOURCE_DIR}/bridge/GameEntries.cs
                 ${CMAKE_CURRENT_SOURCE_DIR}/bridge/MosaicNames.cs
+                ${CMAKE_CURRENT_SOURCE_DIR}/bridge/MosaicTools.cs
+                ${CMAKE_CURRENT_SOURCE_DIR}/bridge/StatFinder.cs
+                ${CMAKE_CURRENT_SOURCE_DIR}/bridge/ValueFreeze.cs
+                ${CMAKE_CURRENT_SOURCE_DIR}/bridge/WorldCheats.cs
+                ${CMAKE_CURRENT_SOURCE_DIR}/bridge/ProgressionInspector.cs
+                ${CMAKE_CURRENT_SOURCE_DIR}/bridge/CodeInspector.cs
                 ${CMAKE_CURRENT_SOURCE_DIR}/bridge/DemosaicBridge.cs
                 ${CMAKE_CURRENT_SOURCE_DIR}/bridge/GameSpeed.cs
                 ${CMAKE_CURRENT_SOURCE_DIR}/bridge/MethodHooks.cs
                 ${CMAKE_CURRENT_SOURCE_DIR}/bridge/FocusGuard.cs
+                ${CMAKE_CURRENT_SOURCE_DIR}/bridge/FontFallback.cs
                 ${CMAKE_CURRENT_SOURCE_DIR}/bridge/vendor/SimpleJson.cs
-        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/bridge/UnityToolsBridge.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/BridgeProtocol.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/ObjectAccess.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/NumericValue.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/TranslationState.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/TranslationSuppressor.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/GameEntries.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/MosaicNames.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/DemosaicBridge.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/GameSpeed.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/MethodHooks.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/FocusGuard.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/vendor/SimpleJson.cs
-        SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/bridge/UnityToolsBridge.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/BridgeProtocol.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/ObjectAccess.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/GameEntries.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/MosaicNames.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/DemosaicBridge.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/GameSpeed.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/MethodHooks.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/FocusGuard.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/vendor/SimpleJson.cs
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/bridge/UnityToolsBridge.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/BridgeProtocol.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/ObjectAccess.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/NumericValue.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/TranslationState.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/TranslationSuppressor.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/GameEntries.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/MosaicNames.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/MosaicTools.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/StatFinder.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/ValueFreeze.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/WorldCheats.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/ProgressionInspector.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/CodeInspector.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/DemosaicBridge.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/GameSpeed.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/MethodHooks.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/FocusGuard.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/FontFallback.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/vendor/SimpleJson.cs
+        SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/bridge/UnityToolsBridge.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/BridgeProtocol.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/ObjectAccess.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/GameEntries.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/MosaicNames.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/MosaicTools.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/StatFinder.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/ValueFreeze.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/WorldCheats.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/ProgressionInspector.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/CodeInspector.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/DemosaicBridge.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/GameSpeed.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/MethodHooks.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/FocusGuard.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/FontFallback.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/vendor/SimpleJson.cs
         COMMENT "Building UnityToolsBridge.dll")
     add_dependencies(anonGameTools bridge)
 else()
@@ -138,7 +148,7 @@ set(IL2CPP_CORE "${IL2CPP_BEPINEX}/core" CACHE PATH "BepInEx 6 IL2CPP core direc
 if(DOTNET_EXE AND EXISTS "${IL2CPP_CORE}/BepInEx.Unity.IL2CPP.dll" AND EXISTS "${IL2CPP_INTEROP}/UnityEngine.CoreModule.dll")
     add_custom_target(unityToolsBridgeIl2cpp ALL
         COMMAND ${DOTNET_EXE} build ${CMAKE_CURRENT_SOURCE_DIR}/bridge/UnityToolsBridge.IL2CPP.csproj -c Release -o ${CMAKE_CURRENT_BINARY_DIR}/bridge -p:BaseIntermediateOutputPath=${CMAKE_CURRENT_BINARY_DIR}/bridge/obj/ -p:IL2CPP_INTEROP=${IL2CPP_INTEROP} -p:IL2CPP_CORE=${IL2CPP_CORE}
-        DEPENDS bridge/UnityToolsBridgeIl2Cpp.cs bridge/Il2CppObjectAccess.cs bridge/NumericValue.cs bridge/GameEntries.cs bridge/TranslationState.cs bridge/TranslationSuppressor.cs bridge/BridgeProtocol.cs bridge/HttpListenerHost.cs bridge/MosaicNames.cs bridge/DemosaicBridge.cs bridge/GameSpeed.cs bridge/MethodHooks.cs bridge/FocusGuard.cs bridge/vendor/SimpleJson.cs
+        DEPENDS bridge/UnityToolsBridgeIl2Cpp.cs bridge/Il2CppObjectAccess.cs bridge/NumericValue.cs bridge/GameEntries.cs bridge/TranslationState.cs bridge/TranslationSuppressor.cs bridge/BridgeProtocol.cs bridge/HttpListenerHost.cs bridge/MosaicNames.cs bridge/MosaicTools.cs bridge/StatFinder.cs bridge/ValueFreeze.cs bridge/WorldCheats.cs bridge/ProgressionInspector.cs bridge/DemosaicBridge.cs bridge/GameSpeed.cs bridge/MethodHooks.cs bridge/FocusGuard.cs bridge/FontFallback.cs bridge/vendor/SimpleJson.cs
         COMMENT "Building UnityToolsBridge-il2cpp.dll (BepInEx 6)")
     add_dependencies(anonGameTools unityToolsBridgeIl2cpp)
 endif()

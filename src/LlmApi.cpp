@@ -70,11 +70,33 @@ QJsonObject buildBody(ApiFormat f, const QString &model, const QString &system, 
     if (f == ApiFormat::Chat) {
         QJsonArray all;
         if (!system.isEmpty()) all.append(QJsonObject{{"role", "system"}, {"content", system}});
+        QJsonArray pendingImages;
+        const auto flushImages = [&all, &pendingImages] {
+            if (pendingImages.isEmpty()) return;
+            QJsonArray parts{QJsonObject{{"type", "text"}, {"text", QStringLiteral("[Game screenshot attached from capture_game_screenshot]")}}};
+            for (const auto &imgVal : pendingImages) {
+                const QJsonObject img = imgVal.toObject();
+                const QString mime = img.value("mime").toString(QStringLiteral("image/jpeg"));
+                const QString b64 = img.value("base64").toString();
+                if (b64.isEmpty()) continue;
+                parts.append(QJsonObject{
+                    {"type", "image_url"},
+                    {"image_url", QJsonObject{{"url", QStringLiteral("data:%1;base64,%2").arg(mime, b64)}, {"detail", QStringLiteral("high")}}}
+                });
+            }
+            if (parts.size() > 1) all.append(QJsonObject{{"role", "user"}, {"content", parts}});
+            pendingImages = {};
+        };
         for (const auto &value : messages) {
             QJsonObject message = value.toObject();
+            const bool isTool = message.value("role").toString() == "tool";
+            if (!isTool) flushImages();
+            const QJsonObject img = message.take("_image").toObject();
+            if (isTool && !img.value("base64").toString().isEmpty()) pendingImages.append(img);
             message.remove("_native"); message.remove("is_error");
             all.append(message);
         }
+        flushImages();
         QJsonObject body{{"model", model}, {"messages", all}};
         if (!tools.isEmpty()) body["tools"] = tools;
         if (temperature) body["temperature"] = *temperature;
@@ -102,6 +124,10 @@ QJsonObject buildBody(ApiFormat f, const QString &model, const QString &system, 
         const QString role = message.value("role").toString();
         const QString content = message.value("content").toString();
         const QJsonArray calls = message.value("tool_calls").toArray();
+        const QJsonObject image = message.value("_image").toObject();
+        const QString imageMime = image.value("mime").toString(QStringLiteral("image/jpeg"));
+        const QString imageBase64 = image.value("base64").toString();
+        const bool hasImage = !imageBase64.isEmpty();
         const bool native = role == "assistant" && message.contains("_native");
         QJsonArray items;
         if (native) items = message.value("_native").toArray();
@@ -116,8 +142,18 @@ QJsonObject buildBody(ApiFormat f, const QString &model, const QString &system, 
             else items.append(QJsonObject{{"functionCall", QJsonObject{{"name", name}, {"args", jsonValue(arguments.toString()).toObject()}}}});
         }
         if (f == ApiFormat::Responses) {
-            if (role == "tool")
-                turns.append(QJsonObject{{"type", "function_call_output"}, {"call_id", message.value("tool_call_id")}, {"output", content}});
+            if (role == "tool") {
+                QJsonValue output = content;
+                if (hasImage) {
+                    output = QJsonArray{
+                        QJsonObject{{"type", "input_text"}, {"text", content}},
+                        QJsonObject{{"type", "input_image"},
+                                    {"image_url", QStringLiteral("data:%1;base64,%2").arg(imageMime, imageBase64)},
+                                    {"detail", QStringLiteral("auto")}}
+                    };
+                }
+                turns.append(QJsonObject{{"type", "function_call_output"}, {"call_id", message.value("tool_call_id")}, {"output", output}});
+            }
             else if (!native && (!content.isEmpty() || calls.isEmpty()))
                 turns.append(QJsonObject{{"role", role}, {"content", content}});
             for (const auto &item : items) turns.append(item);
@@ -125,7 +161,15 @@ QJsonObject buildBody(ApiFormat f, const QString &model, const QString &system, 
         }
         const bool error = message.value("is_error").toBool();
         if (role == "tool" && f == ApiFormat::Anthropic) {
-            QJsonObject result{{"type", "tool_result"}, {"tool_use_id", message.value("tool_call_id")}, {"content", content}};
+            QJsonValue resultContent = content;
+            if (hasImage) {
+                resultContent = QJsonArray{
+                    QJsonObject{{"type", "text"}, {"text", content}},
+                    QJsonObject{{"type", "image"},
+                                {"source", QJsonObject{{"type", "base64"}, {"media_type", imageMime}, {"data", imageBase64}}}}
+                };
+            }
+            QJsonObject result{{"type", "tool_result"}, {"tool_use_id", message.value("tool_call_id")}, {"content", resultContent}};
             if (error) result["is_error"] = true;
             items.append(result);
         } else if (role == "tool") {
@@ -133,6 +177,7 @@ QJsonObject buildBody(ApiFormat f, const QString &model, const QString &system, 
             QJsonObject functionResponse{{"name", callNames.value(id)}, {"response", QJsonObject{{error ? "error" : "result", jsonValue(content)}}}};
             if (!id.startsWith("gemini-")) functionResponse["id"] = id;   // 原调用带真实 id 时回带；合成 id 不发
             items.append(QJsonObject{{"functionResponse", functionResponse}});
+            if (hasImage) items.append(QJsonObject{{"inlineData", QJsonObject{{"mimeType", imageMime}, {"data", imageBase64}}}});
         } else if (!native && !content.isEmpty()) {
             items.prepend(f == ApiFormat::Anthropic ? QJsonObject{{"type", "text"}, {"text", content}} : QJsonObject{{"text", content}});
         }
@@ -262,6 +307,32 @@ bool isContextOverflow(int status, const QByteArray &body)
     const QByteArray lower = body.toLower();
     for (const char *needle : needles)
         if (lower.contains(needle)) return true;
+    return false;
+}
+
+bool isVisionUnsupported(int status, const QByteArray &body)
+{
+    if (status != 400 && status != 422) return false;
+    if (isContextOverflow(status, body)) return false;
+    const QByteArray lower = body.toLower();
+    if (lower.contains("expected a string") || lower.contains("must be a string")) return true;
+    static const char *const topics[] = {
+        "image_url", "input_image", "inlinedata", "inline_data",
+        "image", "vision", "multimodal", "modality"
+    };
+    static const char *const reasons[] = {
+        "not support", "unsupported", "doesn't support", "does not support",
+        "invalid", "cannot", "can't", "unknown variant", "unknown type",
+        "not allowed", "only supported", "not a multimodal", "not multimodal",
+        "no vision", "rejected", "unable to",
+        "no endpoints", "not enabled", "only accepts text"
+    };
+    bool hasTopic = false;
+    for (const char *topic : topics)
+        if (lower.contains(topic)) { hasTopic = true; break; }
+    if (!hasTopic) return false;
+    for (const char *reason : reasons)
+        if (lower.contains(reason)) return true;
     return false;
 }
 

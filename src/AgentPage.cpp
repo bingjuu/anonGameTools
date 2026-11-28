@@ -146,9 +146,9 @@ void AgentPage::updateRunButton()
 }
 void AgentPage::setAgentConfiguration(const QString &address, const QString &key, const QString &model,
                                       int contextWindow, double temperature, int timeoutMs, bool sendTemperature,
-                                      llm::ApiFormat format, bool stream)
+                                      llm::ApiFormat format, bool stream, bool vision)
 {
-    if (m_agent.configure(address, key, model, contextWindow, temperature, timeoutMs, sendTemperature, format, stream)) m_compactionRow->hide();
+    if (m_agent.configure(address, key, model, contextWindow, temperature, timeoutMs, sendTemperature, format, stream, vision)) m_compactionRow->hide();
 }
 void AgentPage::bindGame(CheatBridgeClient *client, const QJsonObject &capabilities)
 {

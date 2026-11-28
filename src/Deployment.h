@@ -1,7 +1,10 @@
 #pragma once
+#include <QDateTime>
 #include <QJsonArray>
+#include <QProcessEnvironment>
 #include <QString>
 #include <QStringList>
+#include <functional>
 
 struct AppConfig;
 
@@ -29,7 +32,22 @@ bool isIl2CppGame(const QString &gameDir); // *_Data 下存在 il2cpp_data
 enum class Injector { Mono, Il2Cpp };
 Injector detectInjector(const QString &gameDir);
 bool interopGenerated(const QString &gameDir);     // BepInEx/interop 含 dll（IL2CPP 首启完成标志）
-bool chainloaderSucceeded(const QString &gameDir); // 日志含 "Chainloader startup complete"
+bool chainloaderSucceeded(const QString &gameDir, const QDateTime &sinceUtc = {}); // 日志含 "Chainloader startup complete"
+enum class InjectionFailureKind {
+    None,
+    MonoPreloaderCrash,
+    Il2CppUnityLibs404,
+    Il2CppUnsupportedMetadata,
+    Il2CppInteropFailed,
+    Il2CppChainloaderFatal
+};
+struct InjectionFailure {
+    InjectionFailureKind kind = InjectionFailureKind::None;
+    QString detail;
+    QString logFile;
+};
+InjectionFailure inspectInjectionFailure(const QString &gameDir, const QDateTime &sinceUtc);
+void applyProxyEnvironment(QProcessEnvironment &env, const AppConfig &cfg);
 // 去马赛克状态：调用方持有 scan，从 offset 增量读 BepInEx/LogOutput.log（文件变短 = 新一次启动重写 → 重置）
 // inactive = 某模块自行停用（如 CombinedMesh 找不到替换着色器），不算加载错误
 struct DemosaicScan { qint64 offset = 0; bool loaded = false, error = false, inactive = false, notFound = false; int removed = 0; QStringList lastPaths; };
@@ -40,12 +58,34 @@ QString demosaicStatusText(const DemosaicScan &scan, bool deployed, int lang);
 // —— 启动辅助 ——
 bool isPureAscii(const QString &s);                      // 是否纯 ASCII（中文/日文/全角符号均 false）
 QString versionString(const QString &exePath, const QString &field);  // exe VERSIONINFO 字段
+// Unity 引擎版本 / IL2CPP Metadata 版本 / Mono 裁剪库只读探测（缺失或非法输入返回 !valid()/0/false）
+struct UnityVersion {
+    int major = 0;
+    int minor = 0;
+    int patch = 0;
+    QString raw;
+    bool valid() const { return major > 0; }
+    QString shortString() const { return valid() ? QStringLiteral("%1.%2.%3").arg(major).arg(minor).arg(patch) : QString(); }
+};
+UnityVersion detectUnityVersion(const QString &gameDir);
+int detectIl2CppMetadataVersion(const QString &gameDir);
+bool isMonoCorlibStripped(const QString &gameDir);
 QStringList locateSaveDirs(const QString &gameDir, const QString &exePath); // 常见存档目录定位
 QString asciiLaunchPath(const QString &exePath, QString *err); // 非 ASCII 路径 → junction 联接到卷根纯 ASCII 路径（保留 exe 名与数据目录）；失败返回空串
 QString findGameExe(const QString &gameDir);
 
 // —— 幂等部署入口 ——
+struct CorlibSources {
+    QString baseUrl = QStringLiteral("https://unity.bepinex.dev/corlibs");
+    QString cacheDir;
+};
 bool ensureBepInEx(const QString &gameDir, const QString &exePath, QString *err);
+bool ensureMonoUnstrippedCorlibs(const QString &gameDir, const UnityVersion &ver,
+                                 const std::function<void(const QString &)> &log = nullptr,
+                                 QString *err = nullptr,
+                                 const CorlibSources &sources = {});
+bool configureMonoBepInExCompat(const QString &gameDir, const UnityVersion &ver,
+                                bool enableHideManager, QString *err = nullptr);
 bool ensureXUAT(const QString &gameDir, const AppConfig &config, QString *err);
 // 去马赛克模块（按运行时可选）：Mono = UUD 6 个；IL2CPP = UUD DumbRenderer + Eikanya/UnityDemosaic（MIT，官方发布裸 DLL）
 QStringList demosaicModules(bool il2cpp);
@@ -102,6 +142,16 @@ bool restoreBackup(const QString &gameDir, QString *err, bool *earlier = nullptr
 int filesAddedSinceInjection(const QString &gameDir, int point = 0);
 
 // —— IL2CPP 链路（BepInEx 6 BE，与 Mono 链路严格分开）——
+struct UnityLibsSources {
+    QString primaryBase = QStringLiteral("https://unity.bepinex.dev/libraries");
+    QString melonBase = QStringLiteral("https://github.com/LavaGang/MelonLoader.UnityDependencies/releases/download");
+    QString cacheDir;
+};
+bool ensureIl2CppUnityLibs(const QString &gameDir, const UnityVersion &ver,
+                           const std::function<void(const QString &)> &log = nullptr,
+                           QString *err = nullptr,
+                           const UnityLibsSources &sources = {});
+QString parseBestMinorPatchFromIndex(const QByteArray &html, int major, int minor);
 bool ensureBepInExIl2Cpp(const QString &gameDir, const QString &exePath, QString *err);
 bool ensureXUATIl2Cpp(const QString &gameDir, const AppConfig &config, QString *err);
 bool ensureDemosaicIl2Cpp(const QString &gameDir, const QStringList &modules, QString *err);
@@ -124,5 +174,7 @@ QString pickMachineFontName(const QString &fontsDir);  // 机器级字体名选�
 bool installFontMachineWide(); // Maple 机器级安装（需管理员；--install-font 提权模式与部署时静默尝试共用）
 bool setXuatIniValue(const QString &gameDir, const QString &section, const QString &key,
                       const QString &value, QString *err); // AutoTranslatorConfig.ini 幂等键写入（文件存在也更新）
+bool setDoorstopIniValue(const QString &gameDir, const QString &section, const QString &key,
+                         const QString &value, QString *err); // doorstop_config.ini 幂等键写入（保留注释与 CRLF，写前备份）
 
 } // namespace deployment

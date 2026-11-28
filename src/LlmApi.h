@@ -32,6 +32,7 @@ QJsonObject buildBody(ApiFormat f, const QString &model, const QString &system, 
                       const QJsonArray &tools, std::optional<double> temperature, bool stream);
 Result parse(ApiFormat f, const QByteArray &body);
 bool isContextOverflow(int status, const QByteArray &body);   // HTTP 400/413 whose body says the prompt exceeds the context window
+bool isVisionUnsupported(int status, const QByteArray &body); // HTTP 400/422 whose body says image/vision input is unsupported
 QString visibleText(const QString &content);   // 去掉内联 <think>…</think>（与 parse 同规则）；思考未闭合返回空
 QStringList parseModelIds(ApiFormat f, const QByteArray &body);
 QString httpErrorText(int status, int lang);

@@ -430,6 +430,7 @@ bool GameLauncherWidget::startGameProcess(const QString &program, const QString 
     environment.insert("UNITYTOOLS_TRANSLATION_TOKEN", m_translationToken); // 独立于 UNITYTOOLS_TOKEN 的翻译身份
     // 当前会话翻译初始状态：Bridge/端点据此初始化实时闸门（默认启动翻译偏好）
     environment.insert("UNITYTOOLS_TRANSLATION_DEFAULT", m_launchTranslationEnabled ? "1" : "0");
+    deployment::applyProxyEnvironment(environment, m_launchConfig);
     QProcess process;
     process.setProgram(program);
     // 独占全屏失焦必定最小化：全屏改用无边框窗口（Unity 命令行参数，仅全屏时生效，窗口化不受影响）
@@ -686,6 +687,40 @@ void GameLauncherWidget::setDeployOption(const QString &component, bool on)
     if (QCheckBox *box = switches.value(component)) box->setChecked(on);
 }
 
+// 将实时日志失败诊断转为中英文可读提示
+static void formatInjectionFailure(const deployment::InjectionFailure &failure, QString *zhOut, QString *enOut)
+{
+    const QString logName = failure.logFile.isEmpty()
+                                ? QStringLiteral("BepInEx/LogOutput.log")
+                                : QFileInfo(failure.logFile).fileName();
+    const QString suffix = failure.detail.isEmpty() ? QString() : (QStringLiteral("：") + failure.detail);
+    const QString enSuffix = failure.detail.isEmpty() ? QString() : (QStringLiteral(": ") + failure.detail);
+    switch (failure.kind) {
+    case deployment::InjectionFailureKind::MonoPreloaderCrash:
+        *zhOut = QStringLiteral("BepInEx Mono 预加载崩溃（可能是游戏裁剪了 mscorlib 或运行时不兼容），详见 %1%2").arg(logName, suffix);
+        *enOut = QStringLiteral("BepInEx Mono preloader crashed (likely stripped mscorlib or runtime mismatch); see %1%2").arg(logName, enSuffix);
+        break;
+    case deployment::InjectionFailureKind::Il2CppUnityLibs404:
+        *zhOut = QStringLiteral("IL2CPP Unity 基础库下载失败（404），请检查网络/代理或等待社区发布对应 Unity 版本基础库，详见 %1%2").arg(logName, suffix);
+        *enOut = QStringLiteral("IL2CPP Unity libraries download failed (404); check network/proxy or wait for upstream support. See %1%2").arg(logName, enSuffix);
+        break;
+    case deployment::InjectionFailureKind::Il2CppUnsupportedMetadata:
+        *zhOut = QStringLiteral("BepInEx 6 / Cpp2IL 暂不支持该游戏的 IL2CPP Metadata 版本，详见 %1%2").arg(logName, suffix);
+        *enOut = QStringLiteral("BepInEx 6 / Cpp2IL does not yet support this game's IL2CPP metadata version. See %1%2").arg(logName, enSuffix);
+        break;
+    case deployment::InjectionFailureKind::Il2CppInteropFailed:
+        *zhOut = QStringLiteral("IL2CPP Interop 注入组件生成失败，详见 %1%2").arg(logName, suffix);
+        *enOut = QStringLiteral("IL2CPP interop generation failed. See %1%2").arg(logName, enSuffix);
+        break;
+    case deployment::InjectionFailureKind::Il2CppChainloaderFatal:
+        *zhOut = QStringLiteral("BepInEx IL2CPP 加载器发生致命错误，详见 %1%2").arg(logName, suffix);
+        *enOut = QStringLiteral("BepInEx IL2CPP chainloader encountered a fatal error. See %1%2").arg(logName, enSuffix);
+        break;
+    case deployment::InjectionFailureKind::None:
+        break;
+    }
+}
+
 void GameLauncherWidget::launchGame(const QString &exePath)
 {
     releasePolling();
@@ -722,6 +757,8 @@ void GameLauncherWidget::launchGame(const QString &exePath)
     QString launchPath = m_exePath;
     QString workDir; // 启动工作目录（goto fail 会跳过初始化，故声明前置）
     bool needInteropRun = false;
+    deployment::UnityVersion unityVer;
+    int metadataVer = 0;
     int step = 0, total = m_chkBepInEx->isChecked() + m_launchXuat
                         + m_chkDemosaic->isChecked() + m_chkCheat->isChecked();
     auto stepLabel = [&](const char *chinese, const char *english){
@@ -747,7 +784,28 @@ void GameLauncherWidget::launchGame(const QString &exePath)
         stepLabel("BepInEx", "BepInEx");
         if (injector == deployment::Injector::Mono) {
             if (!deployment::ensureBepInEx(gameDir, m_exePath, &err)) goto fail;
-        } else if (!deployment::ensureBepInExIl2Cpp(gameDir, m_exePath, &err)) goto fail;
+            unityVer = deployment::detectUnityVersion(gameDir);
+            deployment::ensureMonoUnstrippedCorlibs(gameDir, unityVer, [](const QString &msg) {
+                LogManager::instance().addLog(QStringLiteral("⚠ ") + msg);
+            });
+            QString compatErr;
+            if (!deployment::configureMonoBepInExCompat(gameDir, unityVer, true, &compatErr) && !compatErr.isEmpty())
+                LogManager::instance().addLog(QStringLiteral("⚠ ") + compatErr);
+        } else {
+            if (!deployment::ensureBepInExIl2Cpp(gameDir, m_exePath, &err)) goto fail;
+            unityVer = deployment::detectUnityVersion(gameDir);
+            metadataVer = deployment::detectIl2CppMetadataVersion(gameDir);
+            if (metadataVer >= 107) {
+                const QString zh = QStringLiteral("检测到 IL2CPP Metadata v%1（≥ 107），当前 BepInEx 6 / Cpp2IL 可能尚未完全支持此版本；将继续尝试启动，如失败请查看 BepInEx 日志").arg(metadataVer);
+                const QString en = QStringLiteral("Detected IL2CPP metadata v%1 (>= 107), which current BepInEx 6 / Cpp2IL may not fully support yet; continuing launch — check the BepInEx log if it fails").arg(metadataVer);
+                LogManager::instance().addLog(QStringLiteral("⚠ ") + (m_lang == 1 ? zh : en));
+                showStatus(zh, en, "secondary");
+                QApplication::processEvents();
+            }
+            deployment::ensureIl2CppUnityLibs(gameDir, unityVer, [](const QString &msg) {
+                LogManager::instance().addLog(QStringLiteral("⚠ ") + msg);
+            });
+        }
     }
     if (m_launchXuat) {
         stepLabel("XUAT 翻译插件", "XUAT translation");
@@ -773,9 +831,10 @@ void GameLauncherWidget::launchGame(const QString &exePath)
 
     showStatus("启动游戏...", "Starting the game...");
     QApplication::processEvents();
-    // 非 ASCII 路径 → 8.3 短路径 / junction 解析成纯英文启动路径（MTool 同款思路，原目录不动）
-    if (!deployment::isPureAscii(m_exePath)) {
-        showStatus("启动路径含非 ASCII 字符，正在解析纯英文启动路径...", "The path has non-ASCII characters; finding an ASCII-only path to launch from...");
+    // 非 ASCII 路径或超长路径（> 160 字符）→ junction 解析成短纯 ASCII 启动路径（原目录不动）
+    if (!deployment::isPureAscii(m_exePath) || gameDir.size() > 160) {
+        showStatus("启动路径含非 ASCII 字符或路径过长，正在解析短 ASCII 启动路径...",
+                   "The path has non-ASCII characters or is very long; finding a short ASCII path to launch from...");
         QApplication::processEvents();
         QString aerr;
         launchPath = deployment::asciiLaunchPath(m_exePath, &aerr);
@@ -799,6 +858,9 @@ void GameLauncherWidget::launchGame(const QString &exePath)
     m_launchPath = launchPath;
     m_launchTranslationEnabled = m_launchXuat && m_launchConfig.translation_enabled;
     newControlIdentity(injector == deployment::Injector::Il2Cpp);
+    m_launchStartedUtc = QDateTime::currentDateTimeUtc();
+    m_injectionFailureReported = false;
+    m_chainloaderConfirmed = false;
     if (!startGameProcess(launchPath, workDir, &m_pid)) {
         m_busy = false;
         m_startBtn->setEnabled(true);
@@ -817,10 +879,10 @@ void GameLauncherWidget::launchGame(const QString &exePath)
         m_pollConnected = true;
     connect(&m_pollTimer, &QTimer::timeout, this, [this](){
         const bool alive = isProcessAlive(m_pid);
+        const QString gameDir = QFileInfo(m_exePath).absolutePath();
 
         if (m_phase == Phase::InteropFirstRun) {
             ++m_ticks;
-            const QString gameDir = QFileInfo(m_exePath).absolutePath();
             if (deployment::interopGenerated(gameDir)) {
                 // 组件生成完成：结束第一次进程，自动二次启动（注入完整生效）
                 showStatus("注入组件生成完成，正在重启游戏...", "Injection files ready; restarting the game...");
@@ -834,6 +896,9 @@ void GameLauncherWidget::launchGame(const QString &exePath)
                 newControlIdentity(true);
                 qint64 newPid = 0;
                 const QString dir2 = QFileInfo(m_launchPath).absolutePath();
+                m_launchStartedUtc = QDateTime::currentDateTimeUtc();
+                m_injectionFailureReported = false;
+                m_chainloaderConfirmed = false;
                 if (!startGameProcess(m_launchPath, dir2, &newPid)) {
                     m_pollTimer.stop();
                     m_busy = false;
@@ -850,6 +915,20 @@ void GameLauncherWidget::launchGame(const QString &exePath)
                 m_ticks = 0;
                 showStatus("注入完成，进入游戏", "Injection done; entering the game");
                 LogManager::instance().addLog(t("IL2CPP 注入完成，游戏已重启进入正常游玩", "IL2CPP injection done; the game restarted for normal play"));
+            } else if (const deployment::InjectionFailure failure = deployment::inspectInjectionFailure(gameDir, m_launchStartedUtc);
+                       failure.kind != deployment::InjectionFailureKind::None) {
+                // 实时日志诊断：不强杀游戏进程，仅停止等待并给出明确原因
+                m_injectionFailureReported = true;
+                m_pollTimer.stop();
+                m_handshakeTimer.stop();
+                m_busy = false;
+                m_startBtn->setEnabled(true);
+                refreshDropLabel();
+                updateEngineLabel(m_exePath);
+                updateDeployStatus();
+                QString zh, en;
+                formatInjectionFailure(failure, &zh, &en);
+                reportFailure(zh, en);
             } else if (!alive) {
                 m_pollTimer.stop();
                 m_busy = false;
@@ -872,13 +951,33 @@ void GameLauncherWidget::launchGame(const QString &exePath)
             return;
         }
 
-        // Playing：存活轮询 + 前 60 秒顺带验证注入状态
-        if (alive && m_ticks <= 30 && !deployment::chainloaderSucceeded(QFileInfo(m_exePath).absolutePath())) {
-            ++m_ticks;
-            if (m_ticks == 30)
-                LogManager::instance().addLog(t("警告：未能从日志确认注入状态（游戏可能仍可玩），详见 BepInEx 日志",
-                                                "Warning: the log does not confirm the injection (the game may still work). See the BepInEx log"));
-            return;
+        // Playing：存活轮询 + 确认注入成功前（最多 60 秒）顺带验证注入状态与实时失败诊断
+        if (alive && !m_injectionFailureReported && !m_chainloaderConfirmed && m_ticks <= 30) {
+            if (deployment::chainloaderSucceeded(gameDir, m_launchStartedUtc)) {
+                m_chainloaderConfirmed = true;
+            } else {
+                const deployment::InjectionFailure failure = deployment::inspectInjectionFailure(gameDir, m_launchStartedUtc);
+                if (failure.kind != deployment::InjectionFailureKind::None) {
+                    // 非破坏性诊断：不杀游戏进程，停止等待并展示原因
+                    m_injectionFailureReported = true;
+                    m_pollTimer.stop();
+                    m_handshakeTimer.stop();
+                    m_busy = false;
+                    m_startBtn->setEnabled(true);
+                    refreshDropLabel();
+                    updateEngineLabel(m_exePath);
+                    updateDeployStatus();
+                    QString zh, en;
+                    formatInjectionFailure(failure, &zh, &en);
+                    reportFailure(zh, en);
+                    return;
+                }
+                ++m_ticks;
+                if (m_ticks == 30)
+                    LogManager::instance().addLog(t("警告：未能从日志确认注入状态（游戏可能仍可玩），详见 BepInEx 日志",
+                                                    "Warning: the log does not confirm the injection (the game may still work). See the BepInEx log"));
+                return;
+            }
         }
         if (!alive) {
             m_pollTimer.stop();
@@ -887,10 +986,21 @@ void GameLauncherWidget::launchGame(const QString &exePath)
             refreshDropLabel();
             updateEngineLabel(m_exePath);
             updateDeployStatus(); // 游戏退出：按磁盘重读部署状态
-            showStatus("游戏已退出", "The game has closed");
             m_handshakeTimer.stop();
             QFile::remove(m_handshakePath);
             m_session = GameSession{};
+            const bool confirmed = m_chainloaderConfirmed || deployment::chainloaderSucceeded(gameDir, m_launchStartedUtc);
+            const deployment::InjectionFailure failure = (m_injectionFailureReported || confirmed)
+                                                             ? deployment::InjectionFailure{}
+                                                             : deployment::inspectInjectionFailure(gameDir, m_launchStartedUtc);
+            if (failure.kind != deployment::InjectionFailureKind::None) {
+                m_injectionFailureReported = true;
+                QString zh, en;
+                formatInjectionFailure(failure, &zh, &en);
+                reportFailure(zh, en);
+            } else {
+                showStatus("游戏已退出", "The game has closed");
+            }
             emit gameFinished(0);
         }
     });

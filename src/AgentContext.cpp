@@ -41,13 +41,22 @@ Budget budget(int window)
     return {window, int(w * 8 / 10), int(w / 2), int(w / 4), int(std::max<qint64>(4096, w / 20))};
 }
 
+constexpr int kVisionImageTokens = 1000;
+
 int heur(const QString &text)
 {
     qint64 ascii = 0, other = 0;
     for (const QChar c : text) (c.unicode() < 128 ? ascii : other) += 1;
     return int((ascii + 3) / 4 + other);
 }
-int heur(const QJsonObject &message) { return heur(QString::fromUtf8(QJsonDocument(message).toJson(QJsonDocument::Compact))) + 4; }
+int heur(const QJsonObject &message)
+{
+    if (!message.contains(QStringLiteral("_image")))
+        return heur(QString::fromUtf8(QJsonDocument(message).toJson(QJsonDocument::Compact))) + 4;
+    QJsonObject withoutImage = message;
+    withoutImage.remove(QStringLiteral("_image"));
+    return heur(QString::fromUtf8(QJsonDocument(withoutImage).toJson(QJsonDocument::Compact))) + 4 + kVisionImageTokens;
+}
 int heur(const QJsonArray &messages)
 {
     int total = 0;
@@ -90,15 +99,43 @@ QString makeStub(const QJsonObject &assistantCall, const QJsonObject &toolMessag
     const QString args = pick(QJsonDocument::fromJson(function.value("arguments").toString().toUtf8()).object(),
                               {"query", "type", "name", "member", "path", "text", "cmd", "multiplier"}, 80, 8);
     const QString facts = pick(QJsonDocument::fromJson(content.toUtf8()).object(),
-                               {"name", "path", "type", "count", "total", "state", "error", "value", "text"}, 60, 6);
+                               {"name", "path", "type", "count", "total", "state", "error", "value", "text", "screenshotOmitted"}, 60, 6);
     const QString status = toolMessage.value("is_error").toBool() ? "error: " + content.section('\n', 0, 0).left(120) : QStringLiteral("ok");
     QString stub = kStubPrefix + QString("%1(%2) -> %3, %4 chars%5. objectIds from this call are expired; re-query if needed.")
         .arg(function.value("name").toString(), args, status, QString::number(content.size()), facts.isEmpty() ? QString() : "; " + facts);
     return stub.replace(id, QStringLiteral("…"));
 }
 
+int stripExcessImages(QJsonArray &messages, int keepLatest)
+{
+    if (keepLatest < 0) keepLatest = 0;
+    int seen = 0;
+    int reclaimed = 0;
+    for (int i = int(messages.size()) - 1; i >= 0; --i) {
+        QJsonObject msg = messages[i].toObject();
+        if (!msg.contains(QStringLiteral("_image"))) continue;
+        if (++seen <= keepLatest) continue;
+        const int before = heur(msg);
+        msg.remove(QStringLiteral("_image"));
+        const QString content = msg.value(QStringLiteral("content")).toString();
+        QJsonParseError err;
+        const QJsonDocument doc = QJsonDocument::fromJson(content.toUtf8(), &err);
+        if (err.error == QJsonParseError::NoError && doc.isObject()) {
+            QJsonObject obj = doc.object();
+            obj[QStringLiteral("screenshotOmitted")] = true;
+            msg[QStringLiteral("content")] = QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+        } else if (!content.contains(QStringLiteral("[earlier screenshot omitted]"))) {
+            msg[QStringLiteral("content")] = content + QStringLiteral("\n[earlier screenshot omitted]");
+        }
+        reclaimed += before - heur(msg);
+        messages[i] = msg;
+    }
+    return reclaimed;
+}
+
 int maskOld(QJsonArray &messages, int protectFrom, int minReclaim)
 {
+    const int imageReclaim = stripExcessImages(messages, 2);
     QHash<QString, QJsonObject> calls;
     QVector<QPair<int, QJsonObject>> masked;
     int reclaim = 0;
@@ -116,9 +153,9 @@ int maskOld(QJsonArray &messages, int protectFrom, int minReclaim)
         masked.append({i, stubbed});
         reclaim += delta;
     }
-    if (reclaim < minReclaim) return 0;   // 一次性批量：回收太少不值得让缓存失效
+    if (reclaim < minReclaim) return imageReclaim;   // 一次性批量：回收太少不值得让缓存失效（超额图片已剥离）
     for (const auto &entry : masked) messages[entry.first] = entry.second;
-    return reclaim;
+    return imageReclaim + reclaim;
 }
 
 int chooseCut(const QJsonArray &messages, int protectFrom, int excess)

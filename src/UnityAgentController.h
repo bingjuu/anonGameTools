@@ -9,6 +9,7 @@
 #include <QTimer>
 #include <functional>
 #include "CheatBridgeClient.h"
+#include "GameWindowCapture.h"
 #include "LlmApi.h"
 
 // Task 44（用户批准的上限）：命令输出与 get_capabilities 查询结果进模型前的唯一截断点。
@@ -30,7 +31,7 @@ public:
     // 返回是否换了地址 / 模型 / 格式（换了即重新开启自动整理）
     bool configure(const QString &address, const QString &key, const QString &model,
                    int contextWindow = 128000, double temperature = 0.2, int timeoutMs = 120000, bool sendTemperature = true,
-                   llm::ApiFormat format = llm::ApiFormat::Chat, bool stream = false);
+                   llm::ApiFormat format = llm::ApiFormat::Chat, bool stream = false, bool vision = false);
     void bindClient(CheatBridgeClient *client, const QJsonObject &capabilities);
     void setCapabilities(const QJsonObject &capabilities);
     QString start(const QString &request, const GameSession &session);
@@ -41,6 +42,9 @@ public:
     void rejectConfirmation();
     void submitKeyInput(const QString &key);   // 密钥输入卡的「确定」：密钥只交给 host，模型只得到 saved / cancelled
     void setAppHost(AgentAppHost host) { m_host = std::move(host); }
+    void setPlayerPrefsRootOverride(const QString &root) { m_playerPrefsRootOverride = root; }
+    using ScreenCapturer = std::function<CapturedFrame(qint64 pid, int maxWidth, int jpegQuality)>;
+    void setScreenCapturer(ScreenCapturer capturer) { m_screenCapturer = std::move(capturer); }
     void clearConversation();
     bool isActive() const { return active(); }
     QString state(const QString &requestId) const;
@@ -72,7 +76,7 @@ private:
     void compactThen(bool overflow, std::function<void()> next);   // spec §4 整理一遍后调用 next
     void compactionFailed();
     void nextTool();
-    void completeTool(const QJsonObject &result, bool isError = false);
+    void completeTool(const QJsonObject &result, bool isError = false, const QJsonObject &image = {});
     void sendBridge(const QString &path, const QJsonObject &args, const QString &stage);
     void handleBridge(const QString &id, const QString &path, const QJsonObject &envelope);
     void fail(const QString &reason, const QString &state = "failed");
@@ -109,13 +113,14 @@ private:
         bool sendTemperature = true;
         llm::ApiFormat format = llm::ApiFormat::Chat;
         bool stream = false;
+        bool vision = false;
     };
     ModelSettings m_settings, m_turnSettings;
     GameSession m_session;
     QJsonArray m_history; // 跨请求保留的完整消息历史
-    // 上下文整理（spec §4）：最近一次主回复的 usage 与当时的 heur（锚点，-1 = 无）；连续失败数；失败 3 次停自动整理；本请求是否已因溢出重发
+    // 上下文整理（spec §4）：最近一次主回复的 usage 与当时的 heur（锚点，-1 = 无）；连续失败数；失败 3 次停自动整理；本请求是否已因溢出/视觉不兼容重发
     int m_anchorUsage = -1, m_heurAtAnchor = 0, m_compactionFailures = 0;
-    bool m_autoCompaction = true, m_overflowRetried = false;
+    bool m_autoCompaction = true, m_overflowRetried = false, m_visionStripRetried = false;
     bool m_turnRetained = true;
     bool m_toolErrors = false;
     int m_retryDelay = 250;
@@ -154,5 +159,7 @@ private:
     QJsonObject m_demosaic;     // get/set_demosaic_config 进行中：读到的模块（get）或要改的模块与各项改动（set，确认卡与读回对照用）
     QJsonObject m_requestCaps;  // 请求快照：连着游戏时的能力，否则为空（中途连上/断开的游戏不改本请求的工具表）
     AgentAppHost m_host{[] { return QJsonObject{}; }, [](const QString &, const QJsonObject &) { return QJsonObject{}; }};
+    QString m_playerPrefsRootOverride;
+    ScreenCapturer m_screenCapturer;
     int m_lang = 1;
 };

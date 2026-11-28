@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using SimpleJSON;
 
 namespace UnityTools
@@ -57,6 +58,16 @@ namespace UnityTools
         private static bool DictionaryType(Type type)
         {
             return typeof(IDictionary).IsAssignableFrom(type) || (type.FullName ?? "").StartsWith("Il2CppSystem.Collections.Generic.Dictionary`", StringComparison.Ordinal);
+        }
+        private static bool ListType(Type type)
+        {
+            return typeof(IList).IsAssignableFrom(type) || (type.FullName ?? "").StartsWith("Il2CppSystem.Collections.Generic.List`", StringComparison.Ordinal);
+        }
+        private sealed class ReferenceComparer : IEqualityComparer<object>
+        {
+            public static readonly ReferenceComparer Instance = new ReferenceComparer();
+            bool IEqualityComparer<object>.Equals(object x, object y) { return ReferenceEquals(x, y); }
+            int IEqualityComparer<object>.GetHashCode(object obj) { return RuntimeHelpers.GetHashCode(obj); }
         }
         public JSONArray ProviderRows()
         {
@@ -132,6 +143,19 @@ namespace UnityTools
             var current = enumerator.GetType().GetProperty("Current");
             while ((bool)move.Invoke(enumerator, null)) yield return current.GetValue(enumerator, null);
         }
+        private static IEnumerable<KeyValuePair<object, object>> DictionaryEntries(object dictionary)
+        {
+            var managed = dictionary as IDictionary;
+            if (managed != null)
+            {
+                foreach (DictionaryEntry entry in managed) yield return new KeyValuePair<object, object>(entry.Key, entry.Value);
+                yield break;
+            }
+            var type = dictionary.GetType();
+            var indexer = type.GetProperties().First(p => p.Name == "Item" && p.GetIndexParameters().Length == 1);
+            foreach (var key in Items(type.GetProperty("Keys").GetValue(dictionary, null)))
+                yield return new KeyValuePair<object, object>(key, indexer.GetValue(dictionary, new[] { key }));
+        }
         public JSONNode ReadPlayData(JSONNode args)
         {
             var started = false;
@@ -143,33 +167,73 @@ namespace UnityTools
                 var target = provider.target.Target;
                 if (target == null || !IsAlive(target)) return Error("stale-reference", false);
                 if (!String.IsNullOrEmpty(provider.objectId) && (ResolveObject == null || !SameObject(ResolveObject(provider.objectId), target))) return Error("stale-reference", false);
+                var maxDepth = args["maxDepth"] != null ? Math.Max(0, args["maxDepth"].AsInt) : 3;
                 started = true;
                 var dictionary = provider.method.Invoke(target, null);
+                if (dictionary == null) return Error("playdata-is-not-dictionary", true);
+                var visited = new HashSet<object>(ReferenceComparer.Instance) { dictionary };
                 var rows = new JSONArray();
-                var managed = dictionary as IDictionary;
-                if (managed != null)
-                {
-                    foreach (DictionaryEntry entry in managed) rows.Add(Row(entry.Key, entry.Value));
-                }
-                else if (dictionary != null)
-                {
-                    var type = dictionary.GetType();
-                    var indexer = type.GetProperties().First(p => p.Name == "Item" && p.GetIndexParameters().Length == 1);
-                    foreach (var key in Items(type.GetProperty("Keys").GetValue(dictionary, null)))
-                        rows.Add(Row(key, indexer.GetValue(dictionary, new[] { key })));
-                }
-                else return Error("playdata-is-not-dictionary", true);
+                foreach (var entry in DictionaryEntries(dictionary))
+                    rows.Add(Row(entry.Key, entry.Value, maxDepth, visited));
                 return new JSONObject { ["rows"] = rows, ["providerId"] = id, ["snapshotOnly"] = true, ["state"] = "completed" };
             }
             catch (Exception error) { return Error((error.InnerException ?? error).Message, started); }
         }
-        private static JSONNode Row(object key, object value)
+        private JSONNode Row(object key, object value, int maxDepth, HashSet<object> visited)
         {
             var type = value == null ? null : value.GetType();
-            var text = type == null ? "" : type.IsPrimitive || type.IsEnum || value is string || value is decimal
-                ? Convert.ToString(value, CultureInfo.InvariantCulture) : type.FullName;
-            return new JSONObject { ["key"] = Convert.ToString(key, CultureInfo.InvariantCulture), ["value"] = text,
-                ["type"] = type == null ? "null" : type.AssemblyQualifiedName };
+            var row = new JSONObject
+            {
+                ["key"] = Convert.ToString(key, CultureInfo.InvariantCulture) ?? "",
+                ["value"] = ExpandValue(value, 1, maxDepth, visited),
+                ["type"] = type == null ? "null" : type.AssemblyQualifiedName
+            };
+            if (value != null && type != null && !type.IsValueType && !(value is string) && RegisterObject != null)
+            {
+                try
+                {
+                    var childId = RegisterObject(value);
+                    if (!String.IsNullOrEmpty(childId)) row["objectId"] = childId;
+                }
+                catch { }
+            }
+            return row;
+        }
+        private static JSONNode ExpandValue(object value, int depth, int maxDepth, HashSet<object> visited)
+        {
+            if (value == null) return new JSONString("");
+            var type = value.GetType();
+            if (type.IsPrimitive || type.IsEnum || value is string || value is decimal)
+                return new JSONString(Convert.ToString(value, CultureInfo.InvariantCulture) ?? "");
+            if (DictionaryType(type))
+            {
+                if (visited.Contains(value)) return new JSONString("[circular]");
+                if (depth > maxDepth) return new JSONString(type.FullName ?? "");
+                visited.Add(value);
+                try
+                {
+                    var obj = new JSONObject();
+                    foreach (var entry in DictionaryEntries(value))
+                        obj[Convert.ToString(entry.Key, CultureInfo.InvariantCulture) ?? ""] = ExpandValue(entry.Value, depth + 1, maxDepth, visited);
+                    return obj;
+                }
+                finally { visited.Remove(value); }
+            }
+            if (ListType(type))
+            {
+                if (visited.Contains(value)) return new JSONString("[circular]");
+                if (depth > maxDepth) return new JSONString(type.FullName ?? "");
+                visited.Add(value);
+                try
+                {
+                    var arr = new JSONArray();
+                    foreach (var item in Items(value))
+                        arr.Add(ExpandValue(item, depth + 1, maxDepth, visited));
+                    return arr;
+                }
+                finally { visited.Remove(value); }
+            }
+            return new JSONString(type.FullName ?? "");
         }
         public JSONNode SendCommand(JSONNode args)
         {

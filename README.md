@@ -20,7 +20,7 @@
 
 到 [Releases](https://github.com/bingjuu/anonGameTools/releases) 下载，两种包内容相同，选一个就好：
 
-| | 便携版 `anonGameTools-windows-x64-v1.0.2.zip` | 安装版 `anonGameTools-Setup-1.0.2.exe` |
+| | 便携版 `anonGameTools-windows-x64-v1.0.3.zip` | 安装版 `anonGameTools-Setup-1.0.3.exe` |
 |---|---|---|
 | 怎么用 | 解压到任意可写目录，运行 `anonGameTools.exe` | 双击安装，不需要管理员，默认装到 `%LOCALAPPDATA%\Programs\anonGameTools` |
 | 适合 | 想放 U 盘、想自己挑目录、不想留注册表项 | 想要开始菜单入口，在「应用和功能」里卸载 |
@@ -100,7 +100,7 @@
 
 | 游戏 | 组件 |
 |---|---|
-| Unity Mono | BepInEx 5.4.23.5（LGPL-2.1）、XUnity.AutoTranslator 5.6.2 + ResourceRedirector 2.1.0（MIT）、UniversalUnityDemosaics 1.7（GPL-3.0）、RuntimeUnityEditor 6.3.2（GPL-3.0） |
+| Unity Mono | BepInEx 5.4.23.6（LGPL-2.1）、XUnity.AutoTranslator 5.6.2 + ResourceRedirector 2.1.0（MIT）、UniversalUnityDemosaics 1.7（GPL-3.0）、RuntimeUnityEditor 6.3.2（GPL-3.0） |
 | Unity IL2CPP | BepInEx 6.0.0-be.788（LGPL-2.1）、XUnity.AutoTranslator 5.6.2 + ResourceRedirector 2.1.0（MIT）、UniversalUnityDemosaics 1.7（GPL-3.0）、Eikanya/UnityDemosaic v1.6.0（MIT）、RuntimeUnityEditor 6.3.2（GPL-3.0） |
 
 不是 Unity 的游戏（虚幻、RPG Maker 等）会被识别出来并提示「不是 Unity 游戏」，不会安装任何东西。

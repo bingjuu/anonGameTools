@@ -15,7 +15,7 @@ public:
     explicit AgentPage(QWidget *parent = nullptr);
     void setAgentConfiguration(const QString &address, const QString &key, const QString &model,
                                int contextWindow, double temperature, int timeoutMs, bool sendTemperature,
-                               llm::ApiFormat format = llm::ApiFormat::Chat, bool stream = false);
+                               llm::ApiFormat format = llm::ApiFormat::Chat, bool stream = false, bool vision = false);
     void bindGame(CheatBridgeClient *client, const QJsonObject &capabilities);
     void unbindGame();
     void updateLanguage(int lang);

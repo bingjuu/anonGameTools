@@ -72,6 +72,18 @@ namespace UnityTools
             return binding.method;
         }
 
+        // 供世界诊断登记候选游戏方法（与 HookTarget 共用同一登记表，拒绝引擎方法）
+        public string RegisterMethodForBridge(string objectId, MethodInfo method)
+        {
+            if (String.IsNullOrEmpty(objectId) || method == null || !IsGameType(method.DeclaringType)) return "";
+            foreach (var pair in methods)
+                if (pair.Value.objectId == objectId && pair.Value.method.MethodHandle == method.MethodHandle)
+                    return pair.Key;
+            var id = Guid.NewGuid().ToString("N");
+            methods[id] = new MethodBinding { objectId = objectId, method = method };
+            return id;
+        }
+
         public string Register(object value)
         {
             if (value == null) return null;
@@ -441,8 +453,8 @@ namespace UnityTools
             result["objectId"] = objectId;
             result["type"] = type.AssemblyQualifiedName;
             var work = 0;
-            // 静态入口也列继承来的公开/受保护静态（如 Singleton<T>.Instance）
-            foreach (var member in type.GetMembers(target is Type ? Flags | BindingFlags.FlattenHierarchy : Flags))
+            // 沿基类链收集成员（含继承来的 private 字段/属性及静态单例，同名子类覆盖去重）
+            foreach (var member in TypeSearch.CollectHierarchyMembers(type, target is Type))
             {
                 var field = member as FieldInfo;
                 var property = member as PropertyInfo;
@@ -456,6 +468,7 @@ namespace UnityTools
                     item["type"] = (field != null ? field.FieldType : property.PropertyType).AssemblyQualifiedName;
                     item["readable"] = field != null || property.CanRead;
                     item["writable"] = field != null ? !(field.IsLiteral || field.IsInitOnly) : property.CanWrite;
+                    if (member.DeclaringType != type) item["declaringType"] = member.DeclaringType.FullName ?? member.DeclaringType.Name;
                     members.Add(item);
                 }
                 var method = member as MethodInfo;

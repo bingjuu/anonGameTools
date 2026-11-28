@@ -391,6 +391,8 @@ void MainWindow::buildAgentSection(QVBoxLayout *contentLayout)
     m_agentTimeout = countSpin(agentCard, "agentTimeout");
     m_agentTimeout->setSpecialValueText(tr("不限"));
     m_agentSendTemperature = new SwitchCheckBox(tr("发送温度参数"), agentCard);
+    m_agentVision = new SwitchCheckBox(tr("视觉截屏"), agentCard);
+    m_agentVision->setObjectName("agentVision");
     // 接口格式：条目与宽度同翻译卡片的格式下拉
     m_agentFormatCombo = new QComboBox(agentCard);
     m_agentFormatCombo->setObjectName("agentApiFormat");
@@ -425,7 +427,7 @@ void MainWindow::buildAgentSection(QVBoxLayout *contentLayout)
                                             makeRow(m_agentLabels[1], m_agentKey), makeRow(m_agentLabels[2], modelRow)}, agentCard);
     cards::addGroup(groups, m_grpAgentParams, {makeRow(m_agentLabels[3], windowRow),
                                                pairRow(m_agentLabels[4], m_agentTemperature, nullptr, m_agentSendTemperature),
-                                               makeRow(m_agentLabels[5], m_agentTimeout)}, agentCard);
+                                               pairRow(m_agentLabels[5], m_agentTimeout, nullptr, m_agentVision)}, agentCard);
     contentLayout->addWidget(m_agentSettings);
 }
 
@@ -685,7 +687,7 @@ void MainWindow::applyLanguage()
         {m_agentLabels[0], "接口地址", "Endpoint URL"}, {m_agentLabels[1], "密钥", "API key"}, {m_agentLabels[2], "模型", "Model"},
         {m_agentLabels[3], "上下文窗口", "Context window"}, {m_agentLabels[4], "温度", "Temperature"},
         {m_agentLabels[5], "超时（毫秒）", "Timeout (ms)"}, {m_agentLabels[6], "接口格式", "API format"},
-        {m_agentSendTemperature, "发送温度参数", "Send temperature"}, {findChild<QPushButton *>("agentTest"), "测试", "Test"}, {findChild<QPushButton *>("agentFetch"), "拉取列表", "List models"},
+        {m_agentSendTemperature, "发送温度参数", "Send temperature"}, {m_agentVision, "视觉截屏", "Vision capture"}, {findChild<QPushButton *>("agentTest"), "测试", "Test"}, {findChild<QPushButton *>("agentFetch"), "拉取列表", "List models"},
         {m_lblTheme, "主题", "Theme"}, {m_lblLanguage, "语言", "Language"},
         {m_lblProxy, "网络代理", "Network proxy"}, {m_lblProxyType, "代理类型", "Proxy type"}, {m_lblProxyAddress, "代理地址", "Proxy address"},
         {m_checkUpdateButton, kCheckUpdate.zh, kCheckUpdate.en},
@@ -736,7 +738,9 @@ void MainWindow::applyLanguage()
         {m_lblProxy, "模型接口、拉取列表、检查更新与下载组件的请求走这里的代理，改完即生效。\n系统代理 = Windows 代理设置（Clash 等的「系统代理」写在这里）；本机地址始终直连。",
                      "Model requests, model lists, update checks and component downloads use this proxy; changes apply at once.\n"
                      "System proxy = the Windows proxy settings (where Clash and similar tools put theirs); local addresses always connect directly."},
-        {m_lblProxyAddress, "主机:端口，如 127.0.0.1:7890", "host:port, e.g. 127.0.0.1:7890"}};
+        {m_lblProxyAddress, "主机:端口，如 127.0.0.1:7890", "host:port, e.g. 127.0.0.1:7890"},
+        {m_agentVision, "开启后，游戏运行时 Agent 可截取游戏窗口画面辅助排查界面与马赛克（需要支持视觉的模型；若模型拒收图片会自动退回纯文本重试）。",
+                        "When on, the Agent can capture the running game window to inspect UI and mosaics (requires a vision-capable model; automatically falls back to text-only if rejected)."}};
     for (const Caption &c : tips) c.widget->setToolTip(t(c.zh, c.en));
     // 标签与对应输入框共用一条说明
     for (auto [label, field] : {std::pair<QWidget *, QWidget *>{lblPort, portEdit}, {lblTemp, tempSpin}, {lblCtx, contextSpin},

@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
 using System.Reflection;
@@ -56,6 +57,17 @@ namespace UnityTools
             if (!methods.TryGetValue(methodId ?? "", out binding) || binding.root != root) throw new InvalidOperationException("method-inspection-required");
             if (!GameType(binding.method.DeclaringType)) throw new InvalidOperationException("game-method-required");
             return binding.method;
+        }
+        // 供世界诊断登记候选游戏方法（与 HookTarget 共用同一登记表，拒绝引擎方法）
+        internal string RegisterMethodForBridge(string root, MethodInfo method)
+        {
+            if (String.IsNullOrEmpty(root) || method == null || !GameType(method.DeclaringType)) return "";
+            foreach (var pair in methods)
+                if (pair.Value.root == root && pair.Value.method.MethodHandle == method.MethodHandle)
+                    return pair.Key;
+            var id = Guid.NewGuid().ToString("N");
+            methods[id] = new MethodBinding { root = root, method = method };
+            return id;
         }
         public void Clear() { references.Clear(); roots.Clear(); observations.Clear(); methods.Clear(); StaleReasons.Clear(); values.Clear(); }
         private readonly ValueSearch values = new ValueSearch { IsField = FieldBacked, IsAlive = Alive, NameOf = value => (value as UnityEngine.Object)?.name };
@@ -317,18 +329,19 @@ namespace UnityTools
             var rows = new JSONArray();
             var unsupported = new JSONArray();
             var seen = new HashSet<IntPtr>();
-            var scanned = 0;
+            var clock = Stopwatch.StartNew();
             foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
             {
                 foreach (var type in Types(assembly, query))
                 {
+                    if (clock.ElapsedMilliseconds >= 4) { yield return FindResult(rows, unsupported); clock.Reset(); clock.Start(); }
                     if (!typeof(UnityEngine.Object).IsAssignableFrom(type))
                     {
                         if (GameType(type) && !String.IsNullOrEmpty(query)
                             && (type.FullName == query || type.Name == query || type.AssemblyQualifiedName == query))
                         {
                             AddStaticType(type, rows, unsupported);
-                            yield return FindResult(rows, unsupported);
+                            if (clock.ElapsedMilliseconds >= 4) { yield return FindResult(rows, unsupported); clock.Reset(); clock.Start(); }
                         }
                         continue;
                     }
@@ -344,7 +357,7 @@ namespace UnityTools
                     catch (Exception error) { unsupported.Add(new JSONObject { ["type"] = type.FullName, ["reason"] = (error.InnerException ?? error).Message }); }
                     foreach (var item in found)
                     {
-                        if (++scanned % 32 == 0) yield return FindResult(rows, unsupported);
+                        if (clock.ElapsedMilliseconds >= 4) { yield return FindResult(rows, unsupported); clock.Reset(); clock.Start(); }
                         try
                         {
                             if (!Alive(item)) continue;
@@ -381,7 +394,7 @@ namespace UnityTools
             catch (Exception error) { unsupported.Add(new JSONObject { ["type"] = type.FullName, ["reason"] = (error.InnerException ?? error).Message }); }
         }
 
-        // 只读列出疑似马赛克（同 Mono 桥）：渲染器/UI 图形按物体、材质、着色器名匹配，相机上的脚本按类型名匹配；每 32 个对象让出一帧
+        // 只读列出疑似马赛克（同 Mono 桥）：渲染器/UI 图形按物体、材质、着色器名匹配，相机上的脚本按类型名匹配；每满 4 ms 让出一帧
         internal IEnumerable<JSONNode> MosaicFrames()
         {
             var rows = new JSONArray();
@@ -395,9 +408,10 @@ namespace UnityTools
                 try { foreach (var item in Resources.FindObjectsOfTypeAll(Il2CppType.From(type))) items.Add(item); }
                 catch (Exception error) { unsupported.Add(new JSONObject { ["type"] = type.FullName, ["reason"] = (error.InnerException ?? error).Message }); }
             }
+            var clock = Stopwatch.StartNew();
             for (var i = 0; i < items.Count; ++i)
             {
-                if (i > 0 && i % 32 == 0) yield return MosaicResult(rows, unsupported);
+                if (clock.ElapsedMilliseconds >= 4) { yield return MosaicResult(rows, unsupported); clock.Reset(); clock.Start(); }
                 try { ScanMosaic(items[i], graphicMaterial, rows); }
                 catch (Exception error) { unsupported.Add(new JSONObject { ["type"] = "", ["reason"] = (error.InnerException ?? error).Message }); }
             }
@@ -465,20 +479,22 @@ namespace UnityTools
             var rows = new JSONArray(); var calls = new JSONArray();
             var result = new JSONObject { ["objectId"] = root, ["type"] = type.AssemblyQualifiedName, ["members"] = rows, ["methods"] = calls };
             var work = 0;
-            // 静态入口也列继承来的公开/受保护静态（如 Singleton<T>.Instance）
-            foreach (var member in type.GetMembers(target is Type ? Flags | BindingFlags.FlattenHierarchy : Flags))
+            // 沿基类链收集成员（含继承来的 private 字段/属性及静态单例，同名子类覆盖去重）
+            foreach (var member in TypeSearch.CollectHierarchyMembers(type, target is Type))
             {
                 if (++work >= 32) { work = 0; Target(root); yield return null; }
                 if (!SafeMember(member)) continue;
                 var field = member as FieldInfo; var property = member as PropertyInfo;
                 if (target is Type && (field != null ? !field.IsStatic : property != null ? !((property.GetGetMethod(true) ?? property.GetSetMethod(true)).IsStatic) : member is MethodInfo && !((MethodInfo)member).IsStatic)) continue;
-                if ((field != null && (field.IsPublic && GameType(field.DeclaringType) || type.IsValueType))
+                if ((field != null && (GameType(field.DeclaringType) || type.IsValueType))
                     || (property != null && property.GetIndexParameters().Length == 0 && (GameType(property.DeclaringType) || typeof(Il2CppObjectBase).IsAssignableFrom(property.DeclaringType))))
                 {
                     var declared = field != null ? field.FieldType : property.PropertyType;
-                    rows.Add(new JSONObject { ["name"] = member.Name, ["kind"] = field != null ? "field" : "property", ["type"] = declared.AssemblyQualifiedName,
+                    var row = new JSONObject { ["name"] = member.Name, ["kind"] = field != null ? "field" : "property", ["type"] = declared.AssemblyQualifiedName,
                         ["projection"] = typeof(Il2CppObjectBase).IsAssignableFrom(type) ? "Il2CppInterop" : "managed-data", ["readable"] = field != null || property.CanRead,
-                        ["writable"] = field != null ? !field.IsInitOnly && !field.IsLiteral : property.CanWrite });
+                        ["writable"] = field != null ? !field.IsInitOnly && !field.IsLiteral : property.CanWrite };
+                    if (member.DeclaringType != type) row["declaringType"] = member.DeclaringType.FullName ?? member.DeclaringType.Name;
+                    rows.Add(row);
                 }
                 var method = member as MethodInfo;
                 // UnityEngine 方法里只放行 GameObject.SetActive(bool)（Ruling 30）
