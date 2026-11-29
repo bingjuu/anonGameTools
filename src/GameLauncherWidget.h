@@ -7,6 +7,7 @@
 #include <QLineEdit>
 #include <QPointer>
 #include <QLabel>
+#include <functional>
 #include "CheatBridgeClient.h"
 #include "ConfigManager.h"
 class QLabel;
@@ -33,6 +34,9 @@ public:
     // 按钮点击与测试共用的唯一入口：校验 → 按勾选幂等部署 → 启动游戏
     void launchGame(const QString &exePath);
     void setLaunchConfig(const AppConfig &config) { m_launchConfig = config; } // 部署与启动用的配置（主窗口在 aboutToLaunch 中注入）
+    using BeforeLaunchProgress = std::function<void(const QString &zh, const QString &en)>;
+    using BeforeLaunchHook = std::function<bool(const AppConfig &launchConfig, QString *errZh, QString *errEn, const BeforeLaunchProgress &progress)>;
+    void setBeforeLaunchHook(BeforeLaunchHook hook) { m_beforeLaunchHook = std::move(hook); }
     bool isBusy() const { return m_busy; }   // 忙 = 「启动游戏」按钮禁用（部署 / 启动中或游戏运行中）
     bool isPlaying() const { return m_busy && m_phase == Phase::Playing; }   // 忙且游戏已进入正常游玩
     QString gameExePath() const { return m_exePath; } // 运行面板/语言写入定位游戏用
@@ -135,4 +139,5 @@ private:
     QDateTime m_launchStartedUtc;
     bool m_injectionFailureReported = false;
     bool m_chainloaderConfirmed = false;
+    BeforeLaunchHook m_beforeLaunchHook;
 };

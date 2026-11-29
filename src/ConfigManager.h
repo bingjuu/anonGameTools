@@ -9,12 +9,19 @@
 struct AppConfig
 {
     // [Settings] 翻译接口
+    QString translation_source = "api"; // api / local；未知值按 api
     QString api_address = "https://api.openai.com";
     QString api_key = "sk-xxxxxxxx"; // 逗号分隔可放多把，按请求轮换
     QString model_name = "gpt-3.5-turbo";
     QString api_format = "chat"; // chat / responses / anthropic / gemini；未知值按 chat
     bool stream_enabled = true;  // 翻译、Agent 与连通性测试共用
     QStringList custom_api_urls; // 用户收藏的接口地址
+
+    // [LocalModel] 内置本地翻译模型
+    QString local_model_path;         // 空 = 默认内置 4B 模型
+    int local_model_port = 8080;      // 本地 llama-server 监听端口
+    bool local_model_gpu = true;      // 是否启用 Vulkan GPU 加速
+    bool local_model_auto_start = true; // 启动游戏且启用翻译时自动拉起
 
     // [Settings] 本地代理与请求行为
     int port = 6800;

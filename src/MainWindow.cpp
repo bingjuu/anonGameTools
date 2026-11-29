@@ -74,6 +74,18 @@ int replyStatus(const QNetworkReply *reply)
     if (reply->error() == QNetworkReply::TimeoutError) return 999;
     return reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
 }
+
+QString formatByteSize(qint64 bytes)
+{
+    if (bytes < 0) return QStringLiteral("?");
+    const double gb = double(bytes) / (1024.0 * 1024.0 * 1024.0);
+    if (gb >= 1.0) return QStringLiteral("%1 GB").arg(gb, 0, 'f', 1);
+    const double mb = double(bytes) / (1024.0 * 1024.0);
+    if (mb >= 1.0) return QStringLiteral("%1 MB").arg(mb, 0, 'f', 1);
+    const double kb = double(bytes) / 1024.0;
+    if (kb >= 1.0) return QStringLiteral("%1 KB").arg(kb, 0, 'f', 0);
+    return QStringLiteral("%1 B").arg(bytes);
+}
 }
 
 MainWindow::MainWindow(QWidget *owner)
@@ -84,8 +96,32 @@ MainWindow::MainWindow(QWidget *owner)
 
     // 翻译服务由游戏会话驱动：有开启翻译的会话即启动，最后一个结束即停止
     m_sessions = new GameSessionCoordinator(server = new TranslationServer(this), this);
+    m_localModel = new LocalModelServer(this);
     connect(m_sessions, &GameSessionCoordinator::startServerRequested, this, &MainWindow::startService);
     connect(m_sessions, &GameSessionCoordinator::stopServerRequested, this, &MainWindow::stopService);
+    connect(m_localModel, &LocalModelServer::logLine, this, [](const QString &line) {
+        LogManager::instance().addLog(line.toHtmlEscaped());
+    });
+    connect(m_localModel, &LocalModelServer::stateChanged, this, [this](LocalModelServer::State state, const QString &detailZh, const QString &detailEn) {
+        m_localStatusDetailZh = detailZh;
+        m_localStatusDetailEn = detailEn;
+        if (state != LocalModelServer::State::Downloading) {
+            m_localDownloadStage.clear();
+            m_localDownloadReceived = 0;
+            m_localDownloadTotal = -1;
+        }
+        if (state == LocalModelServer::State::Starting || state == LocalModelServer::State::Running
+            || state == LocalModelServer::State::Error) {
+            refreshLocalModelList();
+        }
+        refreshLocalModelUi();
+    });
+    connect(m_localModel, &LocalModelServer::downloadProgress, this, [this](const QString &stage, qint64 received, qint64 total) {
+        m_localDownloadStage = stage;
+        m_localDownloadReceived = received;
+        m_localDownloadTotal = total;
+        refreshLocalModelUi();
+    });
 
     buildWindow();
     wireAddressMemory();
@@ -115,7 +151,11 @@ MainWindow::MainWindow(QWidget *owner)
     shutdownDiagnostic("MainWindow ready; UI heartbeat active");
 }
 
-MainWindow::~MainWindow() { server->stopServer(); } // 先停服务线程池，再随 QObject 树析构控件
+MainWindow::~MainWindow()
+{
+    if (server) server->stopServer(); // 先停翻译代理线程池，排空在途请求后再停本地推理进程，最后随 QObject 树析构控件
+    if (m_localModel) m_localModel->stopSync(3000);
+}
 
 // —— 按接口地址记忆密钥与模型 ——
 // 换地址（下拉选中或手填完）时切换记忆；密钥 / 模型改完就记到当前地址下
@@ -256,9 +296,13 @@ void MainWindow::buildWindow()
         if (key == "Settings/timeout_ms") value = value.toDouble() / 1000;
         if (key == "Settings/language") value = value.toVariant().toInt() == 1 ? QStringLiteral("中文") : QStringLiteral("English"); // AppConfig::language：1 = 中文
         if (key == "UI/is_dark") value = value.toVariant().toBool() ? t("深色", "Dark") : t("浅色", "Light");
-        for (auto [name, combo] : {std::pair{"Network/proxy_mode", m_proxyMode}, std::pair{"Network/proxy_type", m_proxyType}}) // 存值 → 下拉上的写法
+        for (auto [name, combo] : {std::pair{"Settings/translation_source", m_translationSourceCombo},
+                                   std::pair{"Network/proxy_mode", m_proxyMode}, std::pair{"Network/proxy_type", m_proxyType}}) // 存值 → 下拉上的写法
             if (const int row = combo->findData(value.toString()); key == name && row >= 0) value = combo->itemText(row);
         const QHash<QString, QWidget *> rows{
+            {"Settings/translation_source", m_lblTranslationSource},
+            {"LocalModel/model_path", m_lblLocalModelFile}, {"LocalModel/port", m_lblLocalPort},
+            {"LocalModel/gpu_enabled", m_localGpuSwitch}, {"LocalModel/auto_start_on_launch", m_localAutoStartSwitch},
             {"Settings/api_address", lblApiAddr}, {"Settings/api_key", lblApiKey}, {"Settings/model_name", lblModel}, {"Settings/api_format", lblApiFormat},
             {"Settings/port", lblPort}, {"Settings/temperature", lblTemp}, {"Settings/context_num", lblCtx}, {"Settings/max_retries", lblRetry},
             {"Settings/max_concurrency", lblConcurrency}, {"Settings/max_batch_lines", lblBatchLines}, {"Settings/stream", m_streamSwitch},
@@ -291,7 +335,9 @@ void MainWindow::buildWindow()
     buildLogTab(m_tabs);
 
     // 拉取模型 / 测试连接期间按钮上转圈
-    for (auto [overlay, button] : {std::pair{&fetchLoadingOverlay, fetchModelBtn}, std::pair{&testLoadingOverlay, testBtn}})
+    for (auto [overlay, button] : {std::pair{&fetchLoadingOverlay, fetchModelBtn},
+                                   std::pair{&testLoadingOverlay, testBtn},
+                                   std::pair{&m_localTestOverlay, m_localTestBtn}})
         *overlay = new LoadingOverlay(button);
     connect(glossaryCombo, &QComboBox::activated, this, &MainWindow::useChosenGlossary);
     // 换选历史项后光标回到行首：长路径先看到盘符与目录
@@ -364,6 +410,10 @@ void MainWindow::wireLiveConfigPush()
         if (m_isServerRunning && server) server->updateConfig(config);
         applyAgentConfig(config); // Agent 同样即时生效，无需保存（历史按需在下次 start 清空）
     });
+    connect(m_translationSourceCombo, &QComboBox::currentIndexChanged, m_livePush, qOverload<>(&QTimer::start));
+    connect(m_localPortSpin, &QSpinBox::valueChanged, m_livePush, qOverload<>(&QTimer::start));
+    connect(m_localGpuSwitch, &QCheckBox::toggled, m_livePush, qOverload<>(&QTimer::start));
+    connect(m_localAutoStartSwitch, &QCheckBox::toggled, m_livePush, qOverload<>(&QTimer::start));
     connect(apiAddressCombo, &QComboBox::currentTextChanged, m_livePush, qOverload<>(&QTimer::start));
     connect(m_apiFormatCombo, &QComboBox::currentIndexChanged, m_livePush, qOverload<>(&QTimer::start));
     connect(apiKeyEdit, &QLineEdit::textChanged, m_livePush, qOverload<>(&QTimer::start));
@@ -394,9 +444,16 @@ void MainWindow::wireSessionSignals()
         const AppConfig uiCfg = getUiConfig();
         ConfigManager::saveConfig(uiCfg);
         m_launcher->setLaunchConfig(uiCfg);
-        // 语言双写 + 术语表编译：写入游戏侧 ini（XUAT 请求构造用）；本次没勾 XUAT、不兼容的 BepInEx / 其它版本的 XUAT 原样不动（启动页提示一键清理）
+        // 语言双写 + 术语表编译：写入游戏侧 ini（XUAT 请求构造用）；本次没勾 XUAT、不兼容的 BepInEx / 其它版本的 XUAT、或内置本地模型尚未就绪将被前置钩子中止时原样不动
+        const bool localModelNotReady = xuat && uiCfg.translation_enabled
+            && uiCfg.translation_source.trimmed().compare(QStringLiteral("local"), Qt::CaseInsensitive) == 0
+            && uiCfg.local_model_auto_start
+            && m_localModel && !m_localModel->isRunning()
+            && (m_localModel->state() == LocalModelServer::State::Downloading
+                || m_localModel->state() == LocalModelServer::State::Stopping
+                || !m_localModel->isReadyToStart(uiCfg));
         const QString gd = QFileInfo(m_launcher->gameExePath()).absolutePath();
-        if (xuat && !m_launcher->gameExePath().isEmpty() && deployment::bepinexInstall(gd) != deployment::Install::Incompatible
+        if (xuat && !localModelNotReady && !m_launcher->gameExePath().isEmpty() && deployment::bepinexInstall(gd) != deployment::Install::Incompatible
             && deployment::xuatInstall(gd) != deployment::Install::Incompatible) {
             QString lerr;
             deployment::setXuatIniValue(gd, "General", "FromLanguage", xuatLanguageCode(uiCfg.hijack_from_lang, false), &lerr);
@@ -411,6 +468,64 @@ void MainWindow::wireSessionSignals()
             // 词典开关关=只留用户条目
             glossarystore::compileToXuat(seed, gd, &lerr, uiCfg.enable_dictionary, uiCfg.dictionary_path);
         }
+    });
+
+    // 开游戏前内置本地模型兜底自动拉起（仅在 xuat && translation_enabled 时由 GameLauncherWidget 调用）
+    m_launcher->setBeforeLaunchHook([self = QPointer<MainWindow>(this)](const AppConfig &launchConfig, QString *errZh, QString *errEn,
+                                           const GameLauncherWidget::BeforeLaunchProgress &progress) -> bool {
+        if (!self || self->m_isClosing)
+            return false;
+        if (launchConfig.translation_source.trimmed().compare(QStringLiteral("local"), Qt::CaseInsensitive) != 0
+            || !launchConfig.local_model_auto_start) {
+            return true;
+        }
+        if (!self->m_localModel)
+            return false;
+        if (self->m_localModel->isRunning())
+            return true;
+        if (self->m_localModel->state() == LocalModelServer::State::Downloading) {
+            if (errZh)
+                *errZh = QStringLiteral("本地模型正在下载中，请等待完成或取消后再启动游戏");
+            if (errEn)
+                *errEn = QStringLiteral("Local model is currently downloading; wait for it to finish or cancel before launching.");
+            return false;
+        }
+        if (self->m_localModel->state() == LocalModelServer::State::Stopping) {
+            if (errZh)
+                *errZh = QStringLiteral("本地模型正在停止中，请稍候再试");
+            if (errEn)
+                *errEn = QStringLiteral("Local model is stopping; please try again in a moment.");
+            return false;
+        }
+        if (!self->m_localModel->isReadyToStart(launchConfig)) {
+            if (errZh)
+                *errZh = QStringLiteral("本地模型尚未下载或未就绪，请先到「设置 → 翻译」下载模型或将 .gguf 放入 models 目录");
+            if (errEn)
+                *errEn = QStringLiteral("Local model is not downloaded or ready yet; download a preset in Settings -> Translation or place a .gguf into models/ first.");
+            return false;
+        }
+        if (progress)
+            progress(QStringLiteral("正在启动本地翻译模型…"), QStringLiteral("Starting local translation model…"));
+        if (!self || self->m_isClosing || !self->m_localModel)
+            return false;
+        if (self->m_localModel->state() != LocalModelServer::State::Starting)
+            self->m_localModel->startOnly(launchConfig);
+        if (!self || self->m_isClosing || !self->m_localModel)
+            return false;
+        if (!self->m_localModel->waitForReady()) {
+            if (!self || self->m_isClosing || !self->m_localModel)
+                return false;
+            const QString zh = self->m_localModel->lastErrorZh();
+            const QString en = self->m_localModel->lastErrorEn();
+            if (errZh)
+                *errZh = zh.isEmpty() ? QStringLiteral("本地模型启动失败") : zh;
+            if (errEn)
+                *errEn = en.isEmpty() ? QStringLiteral("Local model failed to start.") : en;
+            return false;
+        }
+        if (!self || self->m_isClosing)
+            return false;
+        return true;
     });
 
     // 服务生命周期：游戏注入成功 → 自动启动翻译服务；游戏退出 → 自动停止
@@ -533,6 +648,38 @@ void MainWindow::restoreSettingsAnchor()
     });
 }
 
+QJsonObject MainWindow::localModelStateJson(const AppConfig &config) const
+{
+    QString stateKey = QStringLiteral("stopped");
+    QString backendKey = QStringLiteral("none");
+    int activePort = 0;
+    bool ready = false;
+    bool running = false;
+    QString modelPath;
+    if (m_localModel) {
+        switch (m_localModel->state()) {
+        case LocalModelServer::State::Stopped: stateKey = QStringLiteral("stopped"); break;
+        case LocalModelServer::State::Downloading: stateKey = QStringLiteral("downloading"); break;
+        case LocalModelServer::State::Starting: stateKey = QStringLiteral("starting"); break;
+        case LocalModelServer::State::Running: stateKey = QStringLiteral("running"); break;
+        case LocalModelServer::State::Stopping: stateKey = QStringLiteral("stopping"); break;
+        case LocalModelServer::State::Error: stateKey = QStringLiteral("error"); break;
+        }
+        switch (m_localModel->activeBackend()) {
+        case LocalModelServer::Backend::None: backendKey = QStringLiteral("none"); break;
+        case LocalModelServer::Backend::Gpu: backendKey = QStringLiteral("gpu"); break;
+        case LocalModelServer::Backend::Cpu: backendKey = QStringLiteral("cpu"); break;
+        case LocalModelServer::Backend::CpuFallback: backendKey = QStringLiteral("cpu-fallback"); break;
+        }
+        activePort = m_localModel->activePort();
+        ready = m_localModel->isReadyToStart(config);
+        running = m_localModel->isRunning();
+        modelPath = m_localModel->effectiveModelPath(config);
+    }
+    return {{"state", stateKey}, {"port", activePort}, {"backend", backendKey},
+            {"ready", ready}, {"running", running}, {"modelPath", modelPath}};
+}
+
 // —— Agent 应用工具的宿主：状态与执行都走界面上已有的同一条路径 ——
 QJsonObject MainWindow::agentAppState() const
 {
@@ -550,7 +697,8 @@ QJsonObject MainWindow::agentAppState() const
     const QJsonValue currentGame = connected ? QJsonValue(m_cheatCenter->translationState().value("actual").toString("unknown")) : QJsonValue();
     return {{"game", game}, {"deploy", deploy}, {"saveFolders", saveFolders}, {"settings", settings},
             {"translation", QJsonObject{{"defaultOn", config.translation_enabled}, {"currentGame", currentGame},
-                                        {"serverRunning", m_isServerRunning}, {"port", config.port}}}};
+                                        {"serverRunning", m_isServerRunning}, {"port", config.port}}},
+            {"localModel", localModelStateJson(config)}};
 }
 
 QJsonObject MainWindow::applyAgentAppTool(const QString &tool, const QJsonObject &args)
@@ -670,10 +818,16 @@ AppConfig MainWindow::getUiConfig() const
     AppConfig config = ConfigManager::loadConfig();
     // 翻译接口
     config.translation_enabled = m_translationEnabled->isChecked();
+    config.translation_source = m_translationSourceCombo->currentData().toString();
     config.api_address = apiAddressCombo->currentText();
     config.api_format = m_apiFormatCombo->currentData().toString();
     config.api_key = apiKeyEdit->text();
     config.model_name = modelCombo->currentText();
+    config.local_model_path = LocalModelServer::normalizeModelFileName(
+        m_localModelCombo ? m_localModelCombo->currentData().toString() : QString());
+    config.local_model_port = m_localPortSpin->value();
+    config.local_model_gpu = m_localGpuSwitch->isChecked();
+    config.local_model_auto_start = m_localAutoStartSwitch->isChecked();
     config.stream_enabled = m_streamSwitch->isChecked();
     config.hijack_from_lang = m_srcLangCombo->currentData().toString(); // 条目显示随界面语言，存的值不变
     config.hijack_to_lang = m_dstLangCombo->currentData().toString();
@@ -754,6 +908,17 @@ void MainWindow::showConfig(const AppConfig &config)
         const QSignalBlocker quiet(m_translationEnabled); // 只同步显示，不触发「拨动即保存」
         m_translationEnabled->setChecked(config.translation_enabled);
     }
+    {
+        const QSignalBlocker sourceQuiet(m_translationSourceCombo), portQuiet(m_localPortSpin),
+                             gpuQuiet(m_localGpuSwitch), autoQuiet(m_localAutoStartSwitch);
+        const int srcIdx = m_translationSourceCombo->findData(config.translation_source.trimmed().toLower());
+        m_translationSourceCombo->setCurrentIndex(srcIdx >= 0 ? srcIdx : m_translationSourceCombo->findData(QStringLiteral("api")));
+        m_localPortSpin->setValue(qBound(m_localPortSpin->minimum(), config.local_model_port, m_localPortSpin->maximum()));
+        m_localGpuSwitch->setChecked(config.local_model_gpu);
+        m_localAutoStartSwitch->setChecked(config.local_model_auto_start);
+    }
+    refreshLocalModelList(LocalModelServer::normalizeModelFileName(config.local_model_path));
+    updateTranslationSourceUi();
     apiAddressCombo->setCurrentText(config.api_address);
     m_apiFormatCombo->setCurrentIndex(int(llm::formatFromKey(config.api_format))); // 条目顺序同 llm::ApiFormat
     apiKeyEdit->setText(config.api_key);
@@ -795,6 +960,7 @@ void MainWindow::showConfig(const AppConfig &config)
         m_proxyAddress->setText(config.proxy_address);
     }
     applyProxy();
+    if (!m_isClosing && m_isServerRunning && server) server->updateConfig(getUiConfig());
 }
 
 // 启动时：先定语言与主题，重放日志历史，同步地址下拉，再填字段、刷文案，最后把这份配置推给服务
@@ -836,6 +1002,218 @@ void MainWindow::restoreSettings()
     m_addressMemoryOn = true;
 }
 
+void MainWindow::updateTranslationSourceUi()
+{
+    if (!m_translationSourceCombo || !m_externalApiPane || !m_localModelPane) return;
+    const bool local = m_translationSourceCombo->currentData().toString().compare(QStringLiteral("local"), Qt::CaseInsensitive) == 0;
+    m_externalApiPane->setVisible(!local);
+    m_localModelPane->setVisible(local);
+    refreshLocalModelUi();
+}
+
+void MainWindow::refreshLocalModelList(const QString &preferredFileName)
+{
+    if (!m_localModel || !m_localModelCombo) return;
+
+    const QString wantedRaw = !preferredFileName.isEmpty()
+                                  ? preferredFileName
+                                  : m_localModelCombo->currentData().toString();
+    const QString wanted = LocalModelServer::normalizeModelFileName(wantedRaw);
+    const QList<LocalModelServer::ModelEntry> entries = m_localModel->listModels();
+
+    {
+        const QSignalBlocker quiet(m_localModelCombo);
+        m_localModelCombo->clear();
+        int targetIndex = 0;
+        for (int i = 0; i < entries.size(); ++i) {
+            const auto &entry = entries[i];
+            const QString label = (entry.isBuiltIn && !entry.installed)
+                                      ? entry.displayName + t("（未下载）", " (not downloaded)")
+                                      : entry.displayName;
+            m_localModelCombo->addItem(label, entry.fileName);
+            m_localModelCombo->setItemData(i, m_currentLang == 1 ? entry.descZh : entry.descEn, Qt::ToolTipRole);
+            if (entry.fileName.compare(wanted, Qt::CaseInsensitive) == 0)
+                targetIndex = i;
+        }
+        if (m_localModelCombo->count() > 0)
+            m_localModelCombo->setCurrentIndex(targetIndex);
+    }
+    m_localModelCombo->setToolTip(m_localModelCombo->currentData(Qt::ToolTipRole).toString());
+}
+
+void MainWindow::refreshLocalModelUi()
+{
+    if (!m_localModel || !m_localStatusLabel || !m_localActionBtn || !m_localTestBtn
+        || !m_localModelCombo || !m_localPortSpin)
+        return;
+
+    AppConfig cfg;
+    cfg.local_model_path = LocalModelServer::normalizeModelFileName(m_localModelCombo->currentData().toString());
+    cfg.local_model_port = m_localPortSpin->value();
+    cfg.local_model_gpu = m_localGpuSwitch ? m_localGpuSwitch->isChecked() : true;
+    cfg.local_model_auto_start = m_localAutoStartSwitch ? m_localAutoStartSwitch->isChecked() : true;
+
+    const bool isBuiltIn = LocalModelServer::findBuiltInModel(cfg.local_model_path) != nullptr;
+    const bool runtimeReady = m_localModel->isRuntimeReady();
+    const bool modelReady = m_localModel->isModelReady(cfg);
+    const bool readyToStart = runtimeReady && modelReady;
+
+    const LocalModelServer::State state = m_localModel->state();
+    const bool busyProcess = state == LocalModelServer::State::Starting
+                             || state == LocalModelServer::State::Running
+                             || state == LocalModelServer::State::Stopping;
+    m_localPortSpin->setEnabled(!busyProcess);
+    m_localTestBtn->setEnabled(state == LocalModelServer::State::Running);
+
+    QString statusText;
+    const char *tone = "secondary";
+    QString btnText;
+    bool btnEnabled = true;
+
+    switch (state) {
+    case LocalModelServer::State::Downloading: {
+        const bool isRuntime = m_localDownloadStage == QStringLiteral("runtime");
+        const QString stageText = isRuntime ? t("下载推理引擎中", "Downloading runtime")
+                                            : t("下载模型中", "Downloading model");
+        if (m_localDownloadTotal > 0) {
+            const int pct = qBound(0, int((m_localDownloadReceived * 100) / m_localDownloadTotal), 100);
+            statusText = QStringLiteral("%1 %2% (%3 / %4)")
+                             .arg(stageText)
+                             .arg(pct)
+                             .arg(formatByteSize(m_localDownloadReceived), formatByteSize(m_localDownloadTotal));
+        } else if (m_localDownloadReceived > 0) {
+            statusText = QStringLiteral("%1 (%2)").arg(stageText, formatByteSize(m_localDownloadReceived));
+        } else {
+            statusText = m_currentLang == 1
+                             ? (m_localStatusDetailZh.isEmpty() ? stageText + QStringLiteral("…") : m_localStatusDetailZh)
+                             : (m_localStatusDetailEn.isEmpty() ? stageText + QStringLiteral("…") : m_localStatusDetailEn);
+        }
+        tone = "secondary";
+        btnText = t("取消下载", "Cancel download");
+        break;
+    }
+    case LocalModelServer::State::Starting:
+        statusText = m_currentLang == 1
+                         ? (m_localStatusDetailZh.isEmpty() ? QStringLiteral("正在加载模型…") : m_localStatusDetailZh)
+                         : (m_localStatusDetailEn.isEmpty() ? QStringLiteral("Loading model…") : m_localStatusDetailEn);
+        tone = "secondary";
+        btnText = t("取消", "Cancel");
+        break;
+    case LocalModelServer::State::Running: {
+        QString backendTag;
+        switch (m_localModel->activeBackend()) {
+        case LocalModelServer::Backend::Gpu:
+            backendTag = QStringLiteral("GPU");
+            break;
+        case LocalModelServer::Backend::CpuFallback:
+            backendTag = t("CPU 回退", "CPU fallback");
+            break;
+        case LocalModelServer::Backend::Cpu:
+        case LocalModelServer::Backend::None:
+            backendTag = QStringLiteral("CPU");
+            break;
+        }
+        statusText = t("运行中 · 127.0.0.1:%1 (%2)", "Running · 127.0.0.1:%1 (%2)")
+                         .arg(m_localModel->activePort())
+                         .arg(backendTag);
+        tone = "success";
+        btnText = t("停止模型", "Stop model");
+        break;
+    }
+    case LocalModelServer::State::Stopping:
+        statusText = t("正在停止模型…", "Stopping model…");
+        tone = "secondary";
+        btnText = t("停止中…", "Stopping…");
+        btnEnabled = false;
+        break;
+    case LocalModelServer::State::Error: {
+        const QString detail = m_currentLang == 1 ? m_localModel->lastErrorZh() : m_localModel->lastErrorEn();
+        statusText = detail.isEmpty() ? t("本地模型出错", "Local model error") : detail;
+        tone = "danger";
+        btnText = (readyToStart || (!isBuiltIn && !modelReady)) ? t("启动模型", "Start model")
+                                                                : t("下载并启动", "Download & start");
+        break;
+    }
+    case LocalModelServer::State::Stopped:
+        if (!isBuiltIn && !modelReady) {
+            statusText = t("未在 models 目录找到模型文件", "Model file not found in models/");
+            tone = "danger";
+            btnText = t("启动模型", "Start model");
+        } else if (readyToStart) {
+            statusText = t("已就绪（未启动）", "Ready (stopped)");
+            tone = "secondary";
+            btnText = t("启动模型", "Start model");
+        } else {
+            statusText = t("未下载（首次启动将自动下载）", "Not downloaded (will download on first start)");
+            tone = "secondary";
+            btnText = t("下载并启动", "Download & start");
+        }
+        break;
+    }
+
+    m_localStatusLabel->setText(statusText);
+    if (m_localStatusLabel->property("tone").toString() != QLatin1String(tone))
+        Theme::setTone(m_localStatusLabel, tone);
+    m_localActionBtn->setText(btnText);
+    m_localActionBtn->setEnabled(btnEnabled);
+}
+
+void MainWindow::onLocalModelActionClicked()
+{
+    if (!m_localModel) return;
+    switch (m_localModel->state()) {
+    case LocalModelServer::State::Downloading:
+        m_localModel->cancelDownload();
+        return;
+    case LocalModelServer::State::Starting:
+    case LocalModelServer::State::Running:
+        m_localModel->stop();
+        return;
+    case LocalModelServer::State::Stopping:
+        return;
+    case LocalModelServer::State::Stopped:
+    case LocalModelServer::State::Error: {
+        const AppConfig cfg = getUiConfig();
+        ConfigManager::saveConfig(cfg);
+        m_localModel->startOrDownload(cfg);
+        return;
+    }
+    }
+}
+
+void MainWindow::onLocalModelSelected(int /*index*/)
+{
+    if (!m_localModelCombo) return;
+    m_localModelCombo->setToolTip(m_localModelCombo->currentData(Qt::ToolTipRole).toString());
+    if (m_localModel) m_localModel->clearErrorIfStopped();
+    const AppConfig cfg = getUiConfig();
+    ConfigManager::saveConfig(cfg);
+    if (m_isServerRunning && server) server->updateConfig(cfg);
+    refreshLocalModelUi();
+    if (m_localModel && m_localModel->isRunning()) {
+        const QString selected = LocalModelServer::normalizeModelFileName(m_localModelCombo->currentData().toString());
+        const QString active = m_localModel->activeModelFileName();
+        if (!active.isEmpty() && selected.compare(active, Qt::CaseInsensitive) != 0) {
+            showToast(this, t("已切换模型，重启模型后生效", "Model changed; restart the model to apply"));
+        }
+    }
+}
+
+void MainWindow::onLocalModelRefreshClicked()
+{
+    refreshLocalModelList();
+    if (m_localModel) m_localModel->clearErrorIfStopped();
+    refreshLocalModelUi();
+}
+
+void MainWindow::onLocalModelOpenDirClicked()
+{
+    if (!m_localModel) return;
+    const QString dir = m_localModel->modelsDir();
+    QDir().mkpath(dir);
+    QDesktopServices::openUrl(QUrl::fromLocalFile(dir));
+}
+
 // 关窗：只在第一次收到关闭时落盘并收尾游戏侧状态，之后直接放行
 void MainWindow::closeEvent(QCloseEvent *close)
 {
@@ -843,6 +1221,7 @@ void MainWindow::closeEvent(QCloseEvent *close)
     if (std::exchange(m_isClosing, true)) return; // 先置位再等回包：等待期间再来的关闭不会重复收尾
     ConfigManager::saveConfig(getUiConfig());
     setSpeedHotkeys(false);
+    if (m_localModel) m_localModel->stopSync(3000);
     // 桥每帧重套倍率：退出前必须把游戏恢复 1× 并撤销方法钩子。同步等这两条回包（共用上限 1500ms），发后不管的请求会随事件循环结束被丢弃
     if (m_cheatCenter && m_cheatCenter->isSessionConnected()) {
         auto *client = m_cheatCenter->client();
@@ -872,15 +1251,18 @@ void MainWindow::startService()
         server->startServer(); // 成功后 serverStarted → toggleControls(true)
         return;
     }
-    const QString previousModel = server->getConfig().model_name;
-    LogManager::instance().addLog(previousModel == config.model_name
-                                      ? t("模型保持 %1", "Model unchanged: %1").arg(config.model_name)
-                                      : t("🔄 模型 %1 → %2", "🔄 Model %1 → %2").arg(previousModel, config.model_name));
+    const auto prevEp = TranslationServer::effectiveEndpoint(server->getConfig());
+    const auto ep = TranslationServer::effectiveEndpoint(config);
+    LogManager::instance().addLog(prevEp.modelName == ep.modelName
+                                      ? t("模型保持 %1", "Model unchanged: %1").arg(ep.modelName)
+                                      : t("🔄 模型 %1 → %2", "🔄 Model %1 → %2").arg(prevEp.modelName, ep.modelName));
     server->updateConfig(config);
     LogManager::instance().addLog(t("♻️ 服务已换用新设置", "♻️ The service now uses the new settings"));
+    if (ep.isBuiltInLocal && (!m_localModel || !m_localModel->isRunning()))
+        return;
     LogManager::instance().addLog(t("顺带测试一次连接…", "Running a quick connection test…"));
-    testModelEndpoint(llm::formatFromKey(m_apiFormatCombo->currentData().toString()), apiAddressCombo->currentText(), apiKeyEdit->text(),
-                      modelCombo->currentText(), testLoadingOverlay, false); // 自动测试：不弹提示，结果只进运行日志
+    testModelEndpoint(ep.format, ep.apiAddress, ep.isBuiltInLocal ? QString() : apiKeyEdit->text(),
+                      ep.modelName, ep.isBuiltInLocal ? m_localTestOverlay : testLoadingOverlay, false); // 自动测试：不弹提示，结果只进运行日志
 }
 
 void MainWindow::stopService()
@@ -990,8 +1372,18 @@ void MainWindow::requestModelIds(llm::ApiFormat format, const QString &base, con
 // 翻译模型行的「测试」：用翻译分组当前的接口设置
 void MainWindow::testCurrentEndpoint()
 {
-    testModelEndpoint(llm::formatFromKey(m_apiFormatCombo->currentData().toString()), apiAddressCombo->currentText(), apiKeyEdit->text(),
-                      modelCombo->currentText(), testLoadingOverlay);
+    const AppConfig config = getUiConfig();
+    const auto ep = TranslationServer::effectiveEndpoint(config);
+    if (ep.isBuiltInLocal) {
+        if (!m_localModel || !m_localModel->isRunning()) {
+            showToast(this, t("本地模型尚未启动，请先点击「启动模型」",
+                              "Local model is not running; click Start model first"), true);
+            return;
+        }
+        testModelEndpoint(ep.format, ep.apiAddress, QString(), ep.modelName, m_localTestOverlay, true);
+        return;
+    }
+    testModelEndpoint(ep.format, ep.apiAddress, apiKeyEdit->text(), ep.modelName, testLoadingOverlay, true);
 }
 
 void MainWindow::testModelEndpoint(llm::ApiFormat format, const QString &address, const QString &keysCsv, const QString &model, LoadingOverlay *overlay, bool toast)

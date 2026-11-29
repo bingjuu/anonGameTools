@@ -1,5 +1,6 @@
 #pragma once
 #include <QDateTime>
+#include <QDir>
 #include <QJsonArray>
 #include <QProcessEnvironment>
 #include <QString>
@@ -164,7 +165,8 @@ bool ensureTranslatorPlugin(const QString &gameDir, const QString &sourceDllName
 bool configureTranslationLaunch(const QString &gameDir, const AppConfig &config, bool il2cpp, QString *err);
 
 // —— 以下供内部复用与单元测试 ——
-bool extractZip(const QString &zipPath, const QString &destDir, QString *err);
+QDir vendorDir();
+bool extractZip(const QString &zipPath, const QString &destDir, QString *err = nullptr);
 bool downloadFileSync(const QString &url, const QString &dest, QString *err);
 bool hasPluginDll(const QString &gameDir, const QString &nameContains); // BepInEx/plugins 递归查找
 QString findToolFile(const QString &relPath); // 从 applicationDirPath 向上找随包工具文件（如 bridge/UnityToolsBridge.dll）

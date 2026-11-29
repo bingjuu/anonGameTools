@@ -16,7 +16,7 @@ function Check-AppFile([string]$relative) {
     Check-RelativePath $relative
     $parts = $relative.Replace('\','/').Split('/')
     $name = $parts[-1]
-    if ($name -match '(?i)\.ini$|\.log$|\.pdb$' -or $parts[0] -match '(?i)^(vendor|glossary|logs|saves|config)$') { throw 'protected-user-file-in-package' }
+    if ($name -match '(?i)\.ini$|\.log$|\.pdb$' -or $parts[0] -match '(?i)^(vendor|models|glossary|logs|saves|config)$') { throw 'protected-user-file-in-package' }
     if ($parts.Length -eq 1) {
         if ($name -eq 'anonGameTools.exe' -or $name -eq 'UpdateHelper.ps1' -or $name -match '^(?i)(Qt6[A-Za-z0-9]+|msvcp[0-9_]+|vcruntime[0-9_]+|concrt[0-9_]+)\.dll$' -or $name -match '^(?i)(LICENSE|NOTICE\.md|MANIFEST\.txt|RELEASE-NOTES\.md|qt\.conf)$') { return }
     } else {

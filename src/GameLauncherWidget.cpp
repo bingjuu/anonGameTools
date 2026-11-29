@@ -753,6 +753,28 @@ void GameLauncherWidget::launchGame(const QString &exePath)
     m_busy = true;
     m_phase = Phase::Deploy;   // 上一局留下的 Playing 不代表本轮：部署 / 启动期间都是 Deploy
     m_startBtn->setEnabled(false);
+    if (m_launchXuat && m_launchConfig.translation_enabled && m_beforeLaunchHook) {
+        QPointer<GameLauncherWidget> self(this);
+        const BeforeLaunchHook hook = m_beforeLaunchHook; // 拷到栈上：嵌套事件循环期间若本控件被销毁，回调捕获物仍有效
+        const AppConfig hookConfig = m_launchConfig;
+        QString hookErrZh;
+        QString hookErrEn;
+        const bool ok = hook(hookConfig, &hookErrZh, &hookErrEn, [self](const QString &zh, const QString &en) {
+            if (!self) return;
+            self->showStatus(zh, en);
+            QApplication::processEvents();
+        });
+        if (!self)
+            return;
+        if (!ok) {
+            m_busy = false;
+            m_startBtn->setEnabled(true);
+            syncRepairButtons();
+            if (!hookErrZh.isEmpty() || !hookErrEn.isEmpty())
+                reportFailure(hookErrZh, hookErrEn);
+            return;
+        }
+    }
     QString err;
     QString launchPath = m_exePath;
     QString workDir; // 启动工作目录（goto fail 会跳过初始化，故声明前置）

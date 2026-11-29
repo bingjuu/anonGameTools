@@ -15,6 +15,7 @@ find_package(Qt6 REQUIRED COMPONENTS Widgets Network Core Concurrent)
 add_library(unityTools_core STATIC
     src/MainWindow.h src/MainWindow.cpp src/MainWindowGlossary.cpp src/MainWindowSettings.cpp
     src/TranslationServer.cpp src/TranslationServer.h src/ConfigManager.cpp src/ConfigManager.h
+    src/LocalModelServer.h src/LocalModelServer.cpp
     src/GameSessionCoordinator.h src/GameSessionCoordinator.cpp
     src/ThemeOverlays.h src/GlossaryHighlighter.h src/ClassicPresetDialog.h
     src/LoadingOverlay.h src/LogManager.h src/httplib.h src/json.hpp
@@ -38,8 +39,8 @@ add_library(unityTools_core STATIC
 
 # src/ 同时提供本项目头文件与内置的 httplib.h / json.hpp
 target_include_directories(unityTools_core PUBLIC ${CMAKE_SOURCE_DIR}/src)
-# version/shell32/user32/gdi32/advapi32：Win32 文件版本、Shell、窗口、截屏与注册表 API
-target_link_libraries(unityTools_core PUBLIC Qt6::Core Qt6::Widgets Qt6::Network Qt6::Concurrent version shell32 user32 gdi32 advapi32)
+# version/shell32/user32/gdi32/advapi32/ws2_32/iphlpapi：Win32 文件版本、Shell、窗口、截屏、注册表与网络 API
+target_link_libraries(unityTools_core PUBLIC Qt6::Core Qt6::Widgets Qt6::Network Qt6::Concurrent version shell32 user32 gdi32 advapi32 ws2_32 iphlpapi)
 
 add_executable(anonGameTools src/main.cpp src/theme.qrc logo.rc src/unityTools.ico)
 target_link_libraries(anonGameTools PRIVATE unityTools_core)
@@ -77,6 +78,10 @@ add_test(NAME update_checker COMMAND unityToolsUpdateTests)
 add_executable(unityToolsServerTests tests/test_server_concurrency.cpp)
 target_link_libraries(unityToolsServerTests PRIVATE unityTools_core Qt6::Test)
 add_test(NAME server_concurrency COMMAND unityToolsServerTests)
+
+add_executable(unityToolsLocalModelTests tests/test_local_model_server.cpp)
+target_link_libraries(unityToolsLocalModelTests PRIVATE unityTools_core Qt6::Test)
+add_test(NAME local_model_server COMMAND unityToolsLocalModelTests)
 endif()
 
 # ==========================================

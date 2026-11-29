@@ -51,6 +51,8 @@ constexpr ComboEntry kFonts[] = {{"Maple Mono NF CN", "Maple Mono NF CN（内置
 constexpr ComboEntry kProxyModes[] = {{"none", "不使用代理", "No proxy"}, {"system", "使用系统代理", "Use system proxy"},
                                       {"custom", "自定义代理", "Custom proxy"}};
 constexpr ComboEntry kProxyTypes[] = {{"http", "HTTP", "HTTP"}, {"socks5", "SOCKS5", "SOCKS5"}};
+constexpr ComboEntry kTranslationSources[] = {{"api", "外部接口", "External API"},
+                                              {"local", "本地模型", "Local model"}};
 // 右列按钮的文案（等宽计算要看两种语言）
 constexpr Bilingual kCheckUpdate{"检测更新", "Check for updates"};
 constexpr Bilingual kInstallFont{"管理员安装", "Install as admin"};
@@ -154,7 +156,8 @@ void MainWindow::buildTranslationSection(QVBoxLayout *contentLayout)
         return box;
     };
     // 所有行标签与文案都由 applyLanguage 填写，这里只建控件
-    for (QLabel **label : {&lblLang, &lblDstLang, &lblApiAddr, &lblApiFormat, &lblApiKey, &lblModel, &lblPort, &lblTemp, &lblCtx,
+    for (QLabel **label : {&lblLang, &lblDstLang, &m_lblTranslationSource, &lblApiAddr, &lblApiFormat, &lblApiKey, &lblModel,
+                           &m_lblLocalStatus, &m_lblLocalModelFile, &m_lblLocalPort, &lblPort, &lblTemp, &lblCtx,
                            &lblRetry, &lblTimeout, &lblConcurrency, &lblBatchLines, &lblSysPrompt, &lblGlossary, &lblGlossaryPrompt,
                            &lblDictionary, &lblGlossarySeed, &lblFontName})
         *label = new QLabel(this);
@@ -230,6 +233,63 @@ void MainWindow::buildTranslationSection(QVBoxLayout *contentLayout)
     modelCombo = new QComboBox(this);
     modelCombo->setEditable(true); modelCombo->setMinimumHeight(28); // 可手填，也可点「获取模型」填入列表；与地址栏同高
     for (auto [part, stretch] : {std::pair<QWidget *, int>{modelCombo, 1}, {fetchModelBtn, 0}, {testBtn, 0}}) modelLayout->addWidget(part, stretch); // 下拉吃掉剩余宽度
+
+    // 接口来源：外部接口 / 本地模型（无损切换，不清空外部接口字段）
+    m_translationSourceCombo = new QComboBox(this);
+    m_translationSourceCombo->setObjectName("translationSourceCombo");
+    fillCombo(m_translationSourceCombo, kTranslationSources);
+    connect(m_translationSourceCombo, &QComboBox::currentIndexChanged, this, &MainWindow::updateTranslationSourceUi);
+
+    // 本地模型行控件
+    m_localStatusLabel = new QLabel(this);
+    m_localStatusLabel->setObjectName("localModelStatusLabel");
+    m_localStatusLabel->setWordWrap(true);
+    m_localStatusLabel->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    m_localStatusLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    plainButton(m_localActionBtn)->setObjectName("localModelActionBtn");
+    connect(m_localActionBtn, &QPushButton::clicked, this, &MainWindow::onLocalModelActionClicked);
+    plainButton(m_localTestBtn)->setObjectName("localModelTestBtn");
+    m_localTestBtn->setProperty("flushRight", true);
+    m_localTestBtn->setEnabled(false);
+    connect(m_localTestBtn, &QPushButton::clicked, this, &MainWindow::testCurrentEndpoint);
+    auto *localStatusRow = new QWidget(this);
+    localStatusRow->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    auto *localStatusLayout = new QHBoxLayout(localStatusRow);
+    localStatusLayout->setContentsMargins(QMargins());
+    localStatusLayout->setSpacing(5);
+    localStatusLayout->addWidget(m_localStatusLabel, 1);
+    localStatusLayout->addWidget(m_localActionBtn, 0);
+    localStatusLayout->addWidget(m_localTestBtn, 0);
+
+    m_localModelCombo = new QComboBox(this);
+    m_localModelCombo->setObjectName("localModelCombo");
+    m_localModelCombo->setEditable(false);
+    m_localModelCombo->setMinimumHeight(28);
+    m_localModelCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_localModelCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    m_localModelCombo->setMinimumWidth(100);
+    connect(m_localModelCombo, &QComboBox::currentIndexChanged, this, &MainWindow::onLocalModelSelected);
+    plainButton(m_localRefreshBtn)->setObjectName("localModelRefreshBtn");
+    connect(m_localRefreshBtn, &QPushButton::clicked, this, &MainWindow::onLocalModelRefreshClicked);
+    plainButton(m_localOpenDirBtn)->setObjectName("localModelOpenDirBtn");
+    m_localOpenDirBtn->setProperty("flushRight", true);
+    connect(m_localOpenDirBtn, &QPushButton::clicked, this, &MainWindow::onLocalModelOpenDirClicked);
+    auto *localFileRow = new QWidget(this);
+    localFileRow->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    auto *localFileLayout = new QHBoxLayout(localFileRow);
+    localFileLayout->setContentsMargins(QMargins());
+    localFileLayout->setSpacing(5);
+    localFileLayout->addWidget(m_localModelCombo, 1);
+    localFileLayout->addWidget(m_localRefreshBtn, 0);
+    localFileLayout->addWidget(m_localOpenDirBtn, 0);
+
+    spin(m_localPortSpin, 1, 65535, 8080)->setObjectName("localModelPortSpin");
+    m_localGpuSwitch = new SwitchCheckBox(this);
+    m_localGpuSwitch->setObjectName("localModelGpuSwitch");
+    m_localGpuSwitch->setChecked(true);
+    m_localAutoStartSwitch = new SwitchCheckBox(this);
+    m_localAutoStartSwitch->setObjectName("localModelAutoStartSwitch");
+    m_localAutoStartSwitch->setChecked(true);
 
     // —— 请求参数 ——（数值框不设额外校验，范围只是控件本身的上下限）
     spin(portEdit, 1, 65535, 6800);
@@ -324,9 +384,30 @@ void MainWindow::buildTranslationSection(QVBoxLayout *contentLayout)
     fontAdminLayout->addWidget(fontInstallBtn);
     fontAdminLayout->setStretchFactor(chkAdminFont, 1);
 
+    auto *sourcePanel = new QWidget(this);
+    auto *sourcePanelLayout = new QVBoxLayout(sourcePanel);
+    sourcePanelLayout->setContentsMargins(0, 0, 0, 0);
+    sourcePanelLayout->setSpacing(0);
+
+    m_externalApiPane = new QWidget(sourcePanel);
+    auto *externalLayout = new QVBoxLayout(m_externalApiPane);
+    cards::addRows(externalLayout, {makeRow(lblApiAddr, apiAddressCombo), makeRow(lblApiFormat, m_apiFormatCombo),
+                                    makeRow(lblApiKey, apiKeyEdit), makeRow(lblModel, modelRow)});
+    externalLayout->setContentsMargins(0, 0, 0, 0);
+
+    m_localModelPane = new QWidget(sourcePanel);
+    auto *localLayout = new QVBoxLayout(m_localModelPane);
+    cards::addRows(localLayout, {makeRow(m_lblLocalStatus, localStatusRow), makeRow(m_lblLocalModelFile, localFileRow),
+                                 makeRow(m_lblLocalPort, m_localPortSpin), makeRow(nullptr, m_localGpuSwitch),
+                                 makeRow(nullptr, m_localAutoStartSwitch)});
+    localLayout->setContentsMargins(0, 0, 0, 0);
+    m_localModelPane->setVisible(false);
+
+    sourcePanelLayout->addWidget(m_externalApiPane);
+    sourcePanelLayout->addWidget(m_localModelPane);
+
     addGroup(m_grpApi, {makeRow(nullptr, m_translationEnabled), makeRow(lblLang, langRow),
-                        makeRow(lblApiAddr, apiAddressCombo), makeRow(lblApiFormat, m_apiFormatCombo), makeRow(lblApiKey, apiKeyEdit),
-                        makeRow(lblModel, modelRow)});
+                        makeRow(m_lblTranslationSource, m_translationSourceCombo), sourcePanel});
     addGroup(m_grpParams, {pairRow(lblPort, portEdit, lblTemp, tempSpin), pairRow(lblCtx, contextSpin, lblRetry, retrySpin),
                            pairRow(lblConcurrency, concSpin, lblBatchLines, batchSpin), pairRow(lblTimeout, timeoutSpin, nullptr, m_streamSwitch)});
     addGroup(m_grpPrompt, {promptRow, makeRow(nullptr, chkLockSysPrompt)});
@@ -671,8 +752,15 @@ void MainWindow::applyLanguage()
     const Caption captions[] = {
         {m_translationEnabled, "默认启动翻译", "Enable translation by default"},
         {lblLang, "游戏语言", "From"}, {lblDstLang, "翻译为", "to"},
+        {m_lblTranslationSource, "接口来源", "Endpoint source"},
         {lblApiAddr, "接口地址", "Endpoint URL"}, {lblApiFormat, "接口格式", "API format"}, {lblApiKey, "密钥", "API key"},
         {lblModel, "模型", "Model"}, {fetchModelBtn, "拉取列表", "List models"},
+        {m_lblLocalStatus, "模型状态", "Model status"}, {m_localTestBtn, "测试", "Test"},
+        {m_lblLocalModelFile, "模型", "Model"}, {m_localRefreshBtn, "刷新", "Refresh"},
+        {m_localOpenDirBtn, "打开目录", "Open folder"},
+        {m_lblLocalPort, "本地端口", "Local port"},
+        {m_localGpuSwitch, "GPU 加速", "GPU acceleration"},
+        {m_localAutoStartSwitch, "启动游戏时自动启动", "Auto-start on game launch"},
         {lblPort, "本地端口", "Local port"}, {lblTemp, "采样温度", "Temperature"}, {lblCtx, "历史轮数", "History turns"},
         {lblRetry, "重试次数", "Retries"}, {lblConcurrency, "并发数", "Concurrency"}, {lblBatchLines, "每批行数", "Lines per batch"},
         {lblTimeout, "超时（秒）", "Timeout (s)"}, {m_streamSwitch, "流式传输", "Streaming"},
@@ -702,6 +790,20 @@ void MainWindow::applyLanguage()
 
     // 设置页：悬停说明
     const Caption tips[] = {
+        {m_lblTranslationSource, "选择使用外部大模型接口，或使用本地翻译模型。切换时保留外部接口地址与密钥。",
+                                 "Choose between an external LLM API or a local translation model. Switching preserves your external URL and API key."},
+        {m_lblLocalModelFile, "选择内置预设模型，或将其他 .gguf 放入程序目录下的 models 文件夹后点「刷新」。",
+                              "Pick a built-in preset or drop another .gguf file into the models folder next to the app and click Refresh."},
+        {m_localRefreshBtn, "重新扫描 models 目录中的本地 .gguf 模型文件",
+                            "Rescan the models folder for local .gguf model files"},
+        {m_localOpenDirBtn, "打开程序目录下的 models 文件夹（可直接放入自定义 .gguf 模型）",
+                            "Open the models folder next to the app (drop custom .gguf models here)"},
+        {m_lblLocalPort, "本地模型（llama-server）在本机监听的端口。模型运行中不可修改。",
+                         "Local port that llama-server listens on. Disabled while the model is running."},
+        {m_localGpuSwitch, "使用 Vulkan 通用显卡加速（兼容 NVIDIA / AMD / Intel 显卡）；若显卡不可用或显存不足，将自动回退到 CPU 运行。",
+                           "Accelerate inference with Vulkan GPU support (NVIDIA / AMD / Intel); automatically falls back to CPU if unavailable or out of VRAM."},
+        {m_localAutoStartSwitch, "仅在本次启动勾选 XUAT、开启翻译且接口来源为本地模型时生效；模型已就绪但尚未运行时将在启动游戏前自动拉起。",
+                                 "Only applies when XUAT and translation are enabled and Local model is selected; automatically starts the ready model before launching the game."},
         {apiAddressCombo, "填写接口地址，或从列表里选一个常用服务商。\n地址没写版本号时，按接口格式补上 /v1（Gemini 补 /v1beta）。",
                           "Type an endpoint URL or pick a known provider.\nIf the URL has no version segment, /v1 is appended for the chosen format (/v1beta for Gemini)."},
         {lblPort, "本工具的翻译服务在本机监听的端口。\n启动游戏时写进游戏 AutoTranslatorConfig.ini 的 [Custom] Url，下次启动服务和游戏后生效。",
@@ -743,7 +845,9 @@ void MainWindow::applyLanguage()
                         "When on, the Agent can capture the running game window to inspect UI and mosaics (requires a vision-capable model; automatically falls back to text-only if rejected)."}};
     for (const Caption &c : tips) c.widget->setToolTip(t(c.zh, c.en));
     // 标签与对应输入框共用一条说明
-    for (auto [label, field] : {std::pair<QWidget *, QWidget *>{lblPort, portEdit}, {lblTemp, tempSpin}, {lblCtx, contextSpin},
+    for (auto [label, field] : {std::pair<QWidget *, QWidget *>{m_lblTranslationSource, m_translationSourceCombo},
+                                {m_lblLocalPort, m_localPortSpin},
+                                {lblPort, portEdit}, {lblTemp, tempSpin}, {lblCtx, contextSpin},
                                 {lblConcurrency, concSpin}, {lblBatchLines, batchSpin}, {chkGlossary, lblGlossary},
                                 {chkGlossary, glossaryCombo}, {chkDictionary, lblDictionary}, {chkDictionary, dictionaryCombo},
                                 {m_lblProxy, m_proxyMode}, {m_lblProxyAddress, m_proxyAddress}})
@@ -757,6 +861,7 @@ void MainWindow::applyLanguage()
     }
     relabelCombo(m_srcLangCombo, kSourceLanguages, m_currentLang);
     relabelCombo(m_dstLangCombo, kTargetLanguages, m_currentLang);
+    relabelCombo(m_translationSourceCombo, kTranslationSources, m_currentLang);
     relabelCombo(glossaryPromptCombo, kSeedLists, m_currentLang);
     relabelCombo(glossarySeedCombo, kSeedLists, m_currentLang);
     relabelCombo(fontNameCombo, kFonts, m_currentLang);
@@ -771,4 +876,6 @@ void MainWindow::applyLanguage()
         if (name.isEmpty()) name = ConfigManager::loadPresetNameForBaseUrl(url, "config.ini");
         apiAddressCombo->setItemData(i, name.isEmpty() ? t("自定义接口地址", "Custom endpoint") : name, Qt::ToolTipRole);
     }
+    refreshLocalModelList();
+    refreshLocalModelUi();
 }

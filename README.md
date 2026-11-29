@@ -20,7 +20,7 @@
 
 到 [Releases](https://github.com/bingjuu/anonGameTools/releases) 下载，两种包内容相同，选一个就好：
 
-| | 便携版 `anonGameTools-windows-x64-v1.0.3.zip` | 安装版 `anonGameTools-Setup-1.0.3.exe` |
+| | 便携版 `anonGameTools-windows-x64-v1.0.4.zip` | 安装版 `anonGameTools-Setup-1.0.4.exe` |
 |---|---|---|
 | 怎么用 | 解压到任意可写目录，运行 `anonGameTools.exe` | 双击安装，不需要管理员，默认装到 `%LOCALAPPDATA%\Programs\anonGameTools` |
 | 适合 | 想放 U 盘、想自己挑目录、不想留注册表项 | 想要开始菜单入口，在「应用和功能」里卸载 |

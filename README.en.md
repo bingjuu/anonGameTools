@@ -20,7 +20,7 @@ Want god mode, a puzzle answer or better drop rates? Just ask the Unity Agent.
 
 Get it from [Releases](https://github.com/bingjuu/anonGameTools/releases). Both packages contain the same program; pick one:
 
-| | Portable `anonGameTools-windows-x64-v1.0.3.zip` | Installer `anonGameTools-Setup-1.0.3.exe` |
+| | Portable `anonGameTools-windows-x64-v1.0.4.zip` | Installer `anonGameTools-Setup-1.0.4.exe` |
 |---|---|---|
 | How | Unzip to any writable folder and run `anonGameTools.exe` | Run it; no admin rights needed, installs to `%LOCALAPPDATA%\Programs\anonGameTools` by default |
 | Best for | A USB stick, a folder of your choice, no registry entries | A Start menu entry and uninstalling from Apps & features |

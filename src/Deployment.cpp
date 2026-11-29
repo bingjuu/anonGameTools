@@ -84,7 +84,7 @@ quint16 readPEMachineType(const QString &exePath)
 }
 
 // vendor 目录：UNITYTOOLS_VENDOR_DIR > applicationDirPath 向上 6 级已有的 vendor > applicationDirPath/vendor（下载缓存落点）
-static QDir vendorDir()
+QDir vendorDir()
 {
     const QString env = QString::fromLocal8Bit(qgetenv("UNITYTOOLS_VENDOR_DIR"));
     if (!env.isEmpty() && QDir(env).exists()) return QDir(env);

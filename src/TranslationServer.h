@@ -13,9 +13,8 @@
 #include <mutex>
 #include <thread>
 #include "ConfigManager.h"
+#include "LlmApi.h"
 #include "httplib.h"
-
-namespace llm { struct Result; }
 
 // 本地翻译代理：游戏内 anonGameToolsTranslate 端点 POST /batch → 大模型。
 // 每个 /batch 在 httplib 工作线程上同步跑完（含重试）；网络对象只活在单次请求的栈上。
@@ -45,6 +44,18 @@ public:
     bool setTranslationAdmission(const QString &sessionId, bool enabled);
     void removeTranslationSession(const QString &sessionId);
     QJsonObject translationSessionState(const QString &sessionId) const;
+
+    // 单一翻译端点解析（外部接口 vs 内置本地模型，及回环免密钥判定）
+    struct EffectiveEndpoint {
+        QString apiAddress;
+        llm::ApiFormat format = llm::ApiFormat::Chat;
+        QString modelName;
+        bool allowEmptyKey = false;
+        bool isBuiltInLocal = false;
+    };
+    static bool isLoopbackUrl(const QString &url);
+    static QString localModelAlias(const AppConfig &cfg);
+    static EffectiveEndpoint effectiveEndpoint(const AppConfig &cfg);
 
     // 纯函数（不出网）：批量规范消息——格式要求在 system（经 *system 返回），user 为 JSON 输入数组
     static QJsonArray buildMessages(const AppConfig &cfg, const QString &text, const QList<QPair<QString, QString>> &history,

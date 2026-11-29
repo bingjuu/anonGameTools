@@ -57,6 +57,7 @@ void assignFrom(const QVariant &v, bool &field) { field = v.toBool(); }
 template <typename Config, typename Visit>
 void forEachPersisted(Config &c, Visit &&visit)
 {
+    visit("Settings/translation_source", c.translation_source);
     visit("Settings/api_address", c.api_address);
     visit("Settings/api_key", c.api_key);
     visit("Settings/model_name", c.model_name);
@@ -97,6 +98,10 @@ void forEachPersisted(Config &c, Visit &&visit)
     visit("Network/proxy_mode", c.proxy_mode);
     visit("Network/proxy_type", c.proxy_type);
     visit("Network/proxy_address", c.proxy_address);
+    visit("LocalModel/model_path", c.local_model_path);
+    visit("LocalModel/port", c.local_model_port);
+    visit("LocalModel/gpu_enabled", c.local_model_gpu);
+    visit("LocalModel/auto_start_on_launch", c.local_model_auto_start);
 }
 
 } // namespace

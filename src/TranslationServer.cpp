@@ -1,4 +1,5 @@
 #include "TranslationServer.h"
+#include "LocalModelServer.h"
 #include "ShutdownDiagnostics.h"
 #include "json.hpp"
 #include "GlossaryStore.h"
@@ -8,11 +9,14 @@
 #include <QDateTime>
 #include <QElapsedTimer>
 #include <QEventLoop>
+#include <QFileInfo>
+#include <QHostAddress>
 #include <QJsonDocument>
 #include <QNetworkRequest>
 #include <QRegularExpression>
 #include <QScopeGuard>
 #include <QTimer>
+#include <QUrl>
 #include <algorithm>
 #include <chrono>
 
@@ -367,6 +371,54 @@ bool TranslationServer::parseBatch(const llm::Result &r, int batchCount, QString
     return true;
 }
 
+bool TranslationServer::isLoopbackUrl(const QString &url)
+{
+    const QString trimmed = url.trimmed();
+    if (trimmed.isEmpty())
+        return false;
+    const QUrl parsed = QUrl::fromUserInput(trimmed);
+    if (!parsed.isValid())
+        return false;
+    QString host = parsed.host().trimmed();
+    if (host.startsWith('[') && host.endsWith(']') && host.size() > 2)
+        host = host.mid(1, host.size() - 2);
+    if (host.isEmpty())
+        return false;
+    if (host.compare(QStringLiteral("localhost"), Qt::CaseInsensitive) == 0)
+        return true;
+    const QHostAddress addr(host);
+    return !addr.isNull() && addr.isLoopback();
+}
+
+QString TranslationServer::localModelAlias(const AppConfig &cfg)
+{
+    const QString fileName = LocalModelServer::normalizeModelFileName(cfg.local_model_path);
+    if (const auto *preset = LocalModelServer::findBuiltInModel(fileName))
+        return QString::fromUtf8(preset->alias);
+    const QString base = QFileInfo(fileName).completeBaseName();
+    return base.isEmpty() ? QStringLiteral("local-model") : base;
+}
+
+TranslationServer::EffectiveEndpoint TranslationServer::effectiveEndpoint(const AppConfig &cfg)
+{
+    if (cfg.translation_source.trimmed().compare(QStringLiteral("local"), Qt::CaseInsensitive) == 0) {
+        return {
+            QStringLiteral("http://127.0.0.1:%1").arg(cfg.local_model_port),
+            llm::ApiFormat::Chat,
+            localModelAlias(cfg),
+            true,
+            true
+        };
+    }
+    return {
+        cfg.api_address,
+        llm::formatFromKey(cfg.api_format),
+        cfg.model_name,
+        isLoopbackUrl(cfg.api_address),
+        false
+    };
+}
+
 // 一次模型调用：batch 是 JSON 字符串数组，成功返回等长 JSON 字符串数组，任何失败返回 null QString（由调用方决定是否重试）
 QString TranslationServer::askModelOnce(const QString &batch, const QString &client, int batchCount, quint64 requestId, int attempt)
 {
@@ -374,8 +426,9 @@ QString TranslationServer::askModelOnce(const QString &batch, const QString &cli
         return QString();
 
     const AppConfig cfg = getConfig();
-    const QString key = takeApiKey();
-    if (key.isEmpty()) {
+    const EffectiveEndpoint ep = effectiveEndpoint(cfg);
+    const QString key = ep.isBuiltInLocal ? QString() : takeApiKey();
+    if (key.isEmpty() && !ep.allowEmptyKey) {
         emit logMessage(statusLine(cfg.language, "#FF3B30", "No API key configured; enter one in Settings.",
                                                             "尚未填写 API 密钥，请在设置中填写。"));
         return QString();
@@ -391,20 +444,19 @@ QString TranslationServer::askModelOnce(const QString &batch, const QString &cli
     const QJsonArray messages = buildMessages(cfg, batch, history,
                                               cfg.enable_glossary ? glossarystore::promptTermsFor(batch) : QString(), &system);
 
-    const auto format = llm::formatFromKey(cfg.api_format);
-    QJsonObject body = llm::buildBody(format, cfg.model_name, system, messages, {}, cfg.temperature, cfg.stream_enabled);
-    // Sakura/GalTransl 窄域翻译模型：官方推荐采样 top_p=0.8，其余模型不受影响。
+    QJsonObject body = llm::buildBody(ep.format, ep.modelName, system, messages, {}, cfg.temperature, cfg.stream_enabled);
+    // Sakura/GalTransl 窄域翻译模型与内置本地模型：官方推荐采样 top_p=0.8，其余模型不受影响。
     // 只放 Chat/Responses 根级：Anthropic 同时带 temperature 与 top_p 会 400，Gemini 根级未知字段会 400
-    if ((format == llm::ApiFormat::Chat || format == llm::ApiFormat::Responses)
-        && (cfg.model_name.contains("galtransl", Qt::CaseInsensitive) || cfg.model_name.contains("sakura", Qt::CaseInsensitive)))
+    if ((ep.format == llm::ApiFormat::Chat || ep.format == llm::ApiFormat::Responses)
+        && (ep.isBuiltInLocal || ep.modelName.contains("galtransl", Qt::CaseInsensitive) || ep.modelName.contains("sakura", Qt::CaseInsensitive)))
         body["top_p"] = 0.8;
 
     // 网络对象全部是本函数的栈变量（禁止 thread_local：Windows 线程退出时在 loader 锁内析构
     // QNetworkAccessManager 会卡死）。析构顺序与声明相反：reply → manager → 累加器（reply 的回调引用累加器）
-    llm::SseAccumulator stream(format);
+    llm::SseAccumulator stream(ep.format);
     QNetworkAccessManager http;
-    QNetworkRequest request(llm::endpointUrl(format, cfg.api_address, cfg.model_name, cfg.stream_enabled));
-    llm::applyAuth(format, request, key);
+    QNetworkRequest request(llm::endpointUrl(ep.format, ep.apiAddress, ep.modelName, cfg.stream_enabled));
+    llm::applyAuth(ep.format, request, key);
     request.setTransferTimeout(std::chrono::milliseconds(cfg.timeout_ms));
     const std::unique_ptr<QNetworkReply> reply(http.post(request, QJsonDocument(body).toJson(QJsonDocument::Compact)));
     // 回复头先于正文到达：按 Content-Type 决定 SSE 累加或原样保留（Ruling 11：非 SSE 回复按非流式解析）
@@ -456,7 +508,7 @@ QString TranslationServer::askModelOnce(const QString &batch, const QString &cli
     trace(requestId, attempt, QString("HTTP %1 elapsed=%2ms").arg(status).arg(total.elapsed()));
 
     try {
-        const llm::Result result = llm::parse(format, stream.finish());
+        const llm::Result result = llm::parse(ep.format, stream.finish());
         const QJsonValue content = result.message.value("content");
         if (!content.isString()) {
             trace(requestId, attempt, "Response missing string choices[0].message.content");

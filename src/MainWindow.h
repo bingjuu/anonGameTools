@@ -4,6 +4,7 @@
 // MainWindowSettings.cpp（设置页各分区与中英文案）、MainWindowGlossary.cpp（术语表）
 #include "LlmApi.h"
 #include "LoadingOverlay.h"
+#include "LocalModelServer.h"
 #include "TranslationServer.h"
 #include <QCheckBox>
 #include <QComboBox>
@@ -44,6 +45,7 @@ public:
     ~MainWindow() override;
 
     [[nodiscard]] TranslationServer *getServer() const { return server; }
+    [[nodiscard]] LocalModelServer *localModelServer() const { return m_localModel; }
     void setUpdateBaseUrl(const QString &url); // 测试注入更新检查地址
     // 当前界面上的全部设置（界面没有的键取 config.ini 现值）
     AppConfig getUiConfig() const;
@@ -128,6 +130,7 @@ private:
     bool m_isClosing = false;     // closeEvent 收尾只做一次
     QTimer *m_livePush = nullptr; // 运行中设置改动防抖推送到服务
     TranslationServer *server = nullptr;
+    LocalModelServer *m_localModel = nullptr;
     GameSessionCoordinator *m_sessions = nullptr;
     QNetworkAccessManager m_network; // 拉取模型与测试连接共用
 
@@ -180,6 +183,36 @@ private:
     QLabel *lblModel = nullptr;
     QComboBox *modelCombo = nullptr;
     QPushButton *fetchModelBtn = nullptr;
+    QLabel *m_lblTranslationSource = nullptr;
+    QComboBox *m_translationSourceCombo = nullptr; // data = "api" / "local"
+    QWidget *m_externalApiPane = nullptr;
+    QWidget *m_localModelPane = nullptr;
+    QLabel *m_lblLocalStatus = nullptr;
+    QLabel *m_localStatusLabel = nullptr;
+    QPushButton *m_localActionBtn = nullptr;
+    QPushButton *m_localTestBtn = nullptr;
+    LoadingOverlay *m_localTestOverlay = nullptr;
+    QLabel *m_lblLocalModelFile = nullptr;
+    QComboBox *m_localModelCombo = nullptr;
+    QPushButton *m_localRefreshBtn = nullptr;
+    QPushButton *m_localOpenDirBtn = nullptr;
+    QLabel *m_lblLocalPort = nullptr;
+    QSpinBox *m_localPortSpin = nullptr;
+    SwitchCheckBox *m_localGpuSwitch = nullptr;
+    SwitchCheckBox *m_localAutoStartSwitch = nullptr;
+    QString m_localStatusDetailZh;
+    QString m_localStatusDetailEn;
+    QString m_localDownloadStage;
+    qint64 m_localDownloadReceived = 0;
+    qint64 m_localDownloadTotal = -1;
+    void updateTranslationSourceUi();
+    void refreshLocalModelList(const QString &preferredFileName = QString());
+    void refreshLocalModelUi();
+    void onLocalModelActionClicked();
+    void onLocalModelSelected(int index);
+    void onLocalModelRefreshClicked();
+    void onLocalModelOpenDirClicked();
+    QJsonObject localModelStateJson(const AppConfig &config) const;
 
     // —— 翻译分组：请求参数 ——
     QLabel *lblPort = nullptr;
