@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using SimpleJSON;
 
@@ -13,8 +14,59 @@ namespace UnityTools
     // 只读类型/成员元数据检索：不加载程序集、不实例化、不执行 getter，只扫描已加载程序集。
     public static class TypeSearch
     {
+        internal sealed class CachedAssembly
+        {
+            public string Name;
+            public Type[] Types;
+        }
+
         private const BindingFlags Flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;
         public const int PageSize = 20;   // 与 find 分页一致；inspect 的 children 也按此分页
+        private static readonly object AssemblyCacheGate = new object();
+        private static int CachedAssemblyCount = -1;
+        private static List<CachedAssembly> CachedGameAssemblies;
+
+        private static readonly string[] CoreExcludedPrefixes =
+        {
+            "System", "mscorlib", "netstandard", "Mono", "Unity", "UnityEditor",
+            "BepInEx", "XUnity", "Harmony", "0Harmony", "Il2CppInterop", "Il2Cpp",
+            "SimpleJson", "UnityTools"
+        };
+
+        // 纯渲染/序列化/补间/音频/异步第三方库程序集：不含玩家游戏状态（保留 Naninovel/Utage/Fungus/Yarn/PlayMaker/TkCommon 等游戏框架）
+        private static readonly string[] ThirdPartyLibraryPrefixes =
+        {
+            "MessagePack", "UniTask", "DOTween", "DG.Tweening", "Live2D", "ShapesRuntime", "ChocDino",
+            "Newtonsoft", "Cysharp", "Spine", "MemoryPack", "ZString", "VContainer", "FMOD",
+            "CriWare", "LitJson", "Google.Protobuf", "FlatBuffers", "Sirenix", "OdinSerializer"
+        };
+
+        internal static List<CachedAssembly> GetGameAssemblies()
+        {
+            var assemblies = AppDomain.CurrentDomain.GetAssemblies();
+            lock (AssemblyCacheGate)
+            {
+                if (CachedGameAssemblies != null && CachedAssemblyCount == assemblies.Length)
+                    return CachedGameAssemblies;
+                var list = new List<CachedAssembly>();
+                foreach (var assembly in assemblies)
+                {
+                    var assemblyName = assembly.GetName().Name ?? "";
+                    if (Excluded(assemblyName)) continue;
+                    Type[] types;
+                    try { types = assembly.GetTypes(); }
+                    catch (ReflectionTypeLoadException error)
+                    {
+                        types = error.Types != null ? error.Types.Where(t => t != null).ToArray() : new Type[0];
+                    }
+                    catch { continue; }
+                    list.Add(new CachedAssembly { Name = assemblyName, Types = types });
+                }
+                CachedAssemblyCount = assemblies.Length;
+                CachedGameAssemblies = list;
+                return list;
+            }
+        }
 
         public static JSONNode Search(JSONNode args)
         {
@@ -26,13 +78,10 @@ namespace UnityTools
             var types = new JSONArray();
             var total = 0;
             var included = 0;
-            foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
+            foreach (var entry in GetGameAssemblies())
             {
-                var assemblyName = assembly.GetName().Name ?? "";
-                if (Excluded(assemblyName)) continue;
-                Type[] candidates;
-                try { candidates = assembly.GetTypes(); } catch { continue; }
-                foreach (var type in candidates)
+                var assemblyName = entry.Name;
+                foreach (var type in entry.Types)
                 {
                     if (type == null || type.IsInterface || type.IsPointer || type.IsByRef) continue;
                     var fullName = type.FullName ?? "";
@@ -142,12 +191,26 @@ namespace UnityTools
 
         internal static bool Excluded(string name)
         {
-            if (name.Length == 0) return true;
-            foreach (var prefix in new[] { "System", "mscorlib", "netstandard", "Mono", "Unity", "UnityEditor",
-                                           "BepInEx", "XUnity", "Harmony", "0Harmony", "Il2CppInterop", "Il2Cpp",
-                                           "SimpleJson", "UnityTools" })
-                if (name.StartsWith(prefix, StringComparison.Ordinal)) return true;
+            if (String.IsNullOrEmpty(name)) return true;
+            for (int i = 0; i < CoreExcludedPrefixes.Length; ++i)
+                if (name.StartsWith(CoreExcludedPrefixes[i], StringComparison.Ordinal)) return true;
             return false;
+        }
+
+        internal static bool IsThirdPartyLibraryAssembly(string name)
+        {
+            if (String.IsNullOrEmpty(name)) return false;
+            if (String.Equals(name, "R3", StringComparison.OrdinalIgnoreCase)
+                || name.StartsWith("R3.", StringComparison.OrdinalIgnoreCase))
+                return true;
+            for (int i = 0; i < ThirdPartyLibraryPrefixes.Length; ++i)
+                if (name.StartsWith(ThirdPartyLibraryPrefixes[i], StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+
+        internal static bool ExcludedFromValueScan(string name)
+        {
+            return Excluded(name) || IsThirdPartyLibraryAssembly(name);
         }
 
         private static void MatchingMembersAndMethods(Type type, string needle, out JSONArray members, out JSONArray methods)
@@ -182,38 +245,50 @@ namespace UnityTools
         }
     }
 
-    // 数值搜索（Ruling 29）：只读根对象的基元/字符串/枚举/decimal 字段，以及字段所指游戏对象的同类字段（深一层），不调用 getter。
+    // 数值搜索（Ruling 29）：只读根对象的基元/字符串/枚举/decimal/Nullable 字段，以及字段所指游戏对象的同类字段（最深两层，带环保护），不调用 getter。
     // 带已知 searchId 只复查那次的命中；每满 4 ms 让出一帧（Task 25 帧预算）。两个运行时共用：IL2CPP 用 IsField 只认字段投影属性。
     public sealed class ValueSearch
     {
         private sealed class Hit { public object root; public MemberInfo[] path; }
+        private sealed class ReferenceEqualityComparer : IEqualityComparer<object>
+        {
+            public static readonly ReferenceEqualityComparer Instance = new ReferenceEqualityComparer();
+            public new bool Equals(object x, object y) { return ReferenceEquals(x, y); }
+            public int GetHashCode(object obj) { return obj == null ? 0 : RuntimeHelpers.GetHashCode(obj); }
+        }
         private const BindingFlags Declared = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
         private readonly Dictionary<string, List<Hit>> searches = new Dictionary<string, List<Hit>>();
         private readonly Dictionary<Type, List<MemberInfo>> instanceMembers = new Dictionary<Type, List<MemberInfo>>();
+        private readonly Dictionary<Type, List<MemberInfo>> staticMembers = new Dictionary<Type, List<MemberInfo>>();
         public Func<MemberInfo, bool> IsField = member => member is FieldInfo && !((FieldInfo)member).IsLiteral;
         public Func<object, object> Project = value => value;
         public Func<object, bool> IsAlive = value => value != null;
         public Func<object, string> NameOf = value => null;
         public Func<object, string> Register;
+        public Func<Type, bool> StaticReady;
 
         private string lastFresh;
         public void Clear() { searches.Clear(); lastFresh = null; }
 
-        // 静态根：已加载的游戏程序集里的非泛型定义类型（程序集排除规则同 search_types）。
+        // 静态根：已加载的游戏程序集里的非泛型、非枚举定义类型（排除系统/引擎/纯第三方库程序集）。
         // 跳过编译器生成的 <PrivateImplementationDetails>：其静态字段是 RVA 常量块，IL2CPP 投影读取会使游戏崩溃（be.788 实测）
         public static IEnumerable<object> StaticRoots()
         {
-            foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
+            foreach (var entry in TypeSearch.GetGameAssemblies())
             {
-                if (TypeSearch.Excluded(assembly.GetName().Name ?? "")) continue;
-                Type[] types;
-                try { types = assembly.GetTypes(); } catch { continue; }
-                foreach (var type in types)
-                    if (type != null && !type.IsInterface && !type.ContainsGenericParameters && !type.Name.Contains("PrivateImplementationDetails")) yield return type;
+                if (TypeSearch.IsThirdPartyLibraryAssembly(entry.Name)) continue;
+                foreach (var type in entry.Types)
+                    if (type != null && !type.IsInterface && !type.IsEnum && !type.ContainsGenericParameters && !type.Name.Contains("PrivateImplementationDetails"))
+                        yield return type;
             }
         }
 
         public IEnumerable<JSONNode> Search(JSONNode args, IEnumerable<object> roots)
+        {
+            return Search(args, roots, null);
+        }
+
+        public IEnumerable<JSONNode> Search(JSONNode args, IEnumerable<object> roots, Func<bool> nearDeadline)
         {
             var text = args["text"].Value ?? "";
             var searchId = args["searchId"].Value;
@@ -227,40 +302,64 @@ namespace UnityTools
             }
             var hits = new List<Hit>();
             var rows = new JSONArray();
+            var checkDeadline = nearDeadline ?? (() => BridgeProtocol.IsNearActiveDeadline(1000));
+            var truncated = false;
             var clock = Stopwatch.StartNew();
             foreach (var item in narrowing ? (IEnumerable<object>)previous : roots)
             {
+                if (!narrowing && checkDeadline()) { truncated = true; break; }
                 if (narrowing) Recheck((Hit)item, text, hits, rows); else Scan(item, text, hits, rows);
                 if (clock.ElapsedMilliseconds >= 4) { yield return null; clock = Stopwatch.StartNew(); }
             }
             searches[searchId] = hits;
-            yield return new JSONObject { ["searchId"] = searchId, ["candidates"] = rows, ["total"] = rows.Count, ["narrowed"] = narrowing };
+            var result = new JSONObject { ["searchId"] = searchId, ["candidates"] = rows, ["total"] = rows.Count, ["narrowed"] = narrowing };
+            if (truncated) result["truncated"] = true;
+            yield return result;
         }
 
         private void Scan(object root, string text, List<Hit> hits, JSONArray rows)
         {
             List<MemberInfo> members;
+            var staticRoot = root as Type;
             try
             {
-                root = Project(root);
-                if (!IsAlive(root)) return;
-                members = root is Type ? ((Type)root).GetMembers(BindingFlags.Static | Declared).Where(IsField).ToList() : Members(root.GetType());
+                if (staticRoot != null)
+                {
+                    if (staticRoot.IsEnum || staticRoot.IsInterface || staticRoot.ContainsGenericParameters) return;
+                    if (StaticReady != null && !StaticReady(staticRoot)) return;
+                    members = StaticMembers(staticRoot);
+                }
+                else
+                {
+                    root = Project(root);
+                    if (!IsAlive(root)) return;
+                    members = Members(root.GetType());
+                }
             }
             catch { return; }
-            var owner = root is Type ? null : root;
-            foreach (var member in members)
+            var visited = new HashSet<object>(ReferenceEqualityComparer.Instance);
+            if (staticRoot == null && !root.GetType().IsValueType) visited.Add(root);
+            ScanMembers(root, staticRoot != null ? null : root, members, new List<MemberInfo>(3), 0, visited, text, hits, rows);
+        }
+
+        private void ScanMembers(object root, object owner, List<MemberInfo> members, List<MemberInfo> path, int depth, HashSet<object> visited, string text, List<Hit> hits, JSONArray rows)
+        {
+            for (int i = 0; i < members.Count; ++i)
             {
+                var member = members[i];
+                path.Add(member);
                 try
                 {
                     var declared = MemberType(member);
-                    if (Plain(declared)) { Match(root, new[] { member }, Read(member, owner), text, hits, rows); continue; }
-                    if (!Nested(declared)) continue;
+                    if (Plain(declared)) { Match(root, path, Read(member, owner), declared, text, hits, rows); continue; }
+                    if (depth >= 2 || !Nested(declared)) continue;
                     var child = Project(Read(member, owner));
                     if (!IsAlive(child) || !Nested(child.GetType())) continue;
-                    foreach (var inner in Members(child.GetType()))
-                        if (Plain(MemberType(inner))) Match(root, new[] { member, inner }, Read(inner, child), text, hits, rows);
+                    if (!child.GetType().IsValueType && !visited.Add(child)) continue;
+                    ScanMembers(root, child, Members(child.GetType()), path, depth + 1, visited, text, hits, rows);
                 }
                 catch { }
+                finally { path.RemoveAt(path.Count - 1); }
             }
         }
 
@@ -269,23 +368,43 @@ namespace UnityTools
             try
             {
                 if (!IsAlive(hit.root)) return;
-                var value = Read(hit.path[0], hit.root is Type ? null : hit.root);
-                if (hit.path.Length > 1) { value = Project(value); if (!IsAlive(value)) return; value = Read(hit.path[1], value); }
-                Match(hit.root, hit.path, value, text, hits, rows);
+                var current = hit.root is Type ? null : hit.root;
+                object value = null;
+                for (int i = 0; i < hit.path.Length; ++i)
+                {
+                    value = Read(hit.path[i], current);
+                    if (i < hit.path.Length - 1)
+                    {
+                        value = Project(value);
+                        if (!IsAlive(value)) return;
+                        current = value;
+                    }
+                }
+                Match(hit.root, hit.path, value, MemberType(hit.path[hit.path.Length - 1]), text, hits, rows);
             }
             catch { }
         }
 
-        private void Match(object root, MemberInfo[] path, object value, string text, List<Hit> hits, JSONArray rows)
+        private void Match(object root, IList<MemberInfo> path, object value, Type declaredType, string text, List<Hit> hits, JSONArray rows)
         {
-            if (value == null || Convert.ToString(value, CultureInfo.InvariantCulture) != text) return;
+            if (value == null) return;
+            object unwrapped;
+            Type unwrappedType;
+            bool hasNullable;
+            if (NullableValue.TryUnwrap(value, declaredType, out unwrapped, out unwrappedType, out hasNullable))
+            {
+                if (!hasNullable || unwrapped == null) return;
+                value = unwrapped;
+            }
+            if (Convert.ToString(value, CultureInfo.InvariantCulture) != text) return;
             var type = root as Type ?? root.GetType();
+            var pathArray = new MemberInfo[path.Count];
             var member = new JSONArray();
-            foreach (var step in path) member.Add(step.Name);
+            for (int i = 0; i < path.Count; ++i) { pathArray[i] = path[i]; member.Add(path[i].Name); }
             var row = new JSONObject { ["objectId"] = Register(root), ["type"] = type.AssemblyQualifiedName,
                 ["name"] = NameOf(root) ?? type.Name, ["member"] = member, ["value"] = text };
             if (root is Type) row["source"] = "static-type";
-            hits.Add(new Hit { root = root, path = path });
+            hits.Add(new Hit { root = root, path = pathArray });
             rows.Add(row);
         }
 
@@ -300,11 +419,26 @@ namespace UnityTools
             return instanceMembers[type] = members;
         }
 
+        // 静态字段：按类型缓存，避免每次扫描重复反射 4,000+ 类型与数万 NativeFieldInfoPtr_*
+        private List<MemberInfo> StaticMembers(Type type)
+        {
+            List<MemberInfo> members;
+            if (staticMembers.TryGetValue(type, out members)) return members;
+            members = type.GetMembers(BindingFlags.Static | Declared).Where(IsField).ToList();
+            return staticMembers[type] = members;
+        }
+
         private static Type MemberType(MemberInfo member) { return member is FieldInfo ? ((FieldInfo)member).FieldType : ((PropertyInfo)member).PropertyType; }
         private static object Read(MemberInfo member, object owner) { return member is FieldInfo ? ((FieldInfo)member).GetValue(owner) : ((PropertyInfo)member).GetValue(owner, null); }
-        private static bool Plain(Type type) { return type.IsPrimitive && type != typeof(IntPtr) && type != typeof(UIntPtr) || type.IsEnum || type == typeof(string) || type == typeof(decimal); }
+        private static bool Plain(Type type)
+        {
+            if (type == null) return false;
+            var underlying = NullableValue.UnderlyingType(type);
+            if (underlying != null) type = underlying;
+            return NullableValue.IsPlainScalar(type);
+        }
 
-        // 只下钻到普通游戏对象/结构体：不进集合、不进 UnityEngine.Object（它们本身就是根）、不进系统/引擎类型
+        // 只下钻到普通游戏对象/结构体：不进集合、不进 UnityEngine.Object（它们本身就是根）、不进系统/引擎/第三方库类型
         private static bool Nested(Type type)
         {
             if (Plain(type) || !GameType(type) || typeof(IEnumerable).IsAssignableFrom(type)) return false;
@@ -315,10 +449,22 @@ namespace UnityTools
 
         private static bool GameType(Type type)
         {
+            if (type == null) return false;
             var name = type.FullName ?? "";
-            return !(name.StartsWith("System.", StringComparison.Ordinal) || name.StartsWith("Il2CppSystem.", StringComparison.Ordinal)
-                || name.StartsWith("UnityEngine.", StringComparison.Ordinal) || name.StartsWith("Il2CppInterop.", StringComparison.Ordinal)
-                || name.StartsWith("BepInEx.", StringComparison.Ordinal));
+            if (name.Length == 0) return false;
+            if (name.StartsWith("System.", StringComparison.Ordinal)
+                || name.StartsWith("Microsoft.", StringComparison.Ordinal)
+                || name.StartsWith("Il2CppSystem.", StringComparison.Ordinal)
+                || name.StartsWith("UnityEngine.", StringComparison.Ordinal)
+                || name.StartsWith("Unity.", StringComparison.Ordinal)
+                || name.StartsWith("TMPro.", StringComparison.Ordinal)
+                || name.StartsWith("Il2CppInterop.", StringComparison.Ordinal)
+                || name.StartsWith("BepInEx.", StringComparison.Ordinal)
+                || name.StartsWith("SimpleJSON.", StringComparison.Ordinal)
+                || name.StartsWith("UnityTools.", StringComparison.Ordinal))
+                return false;
+            var asmName = type.Assembly != null ? (type.Assembly.GetName().Name ?? "") : "";
+            return !TypeSearch.ExcludedFromValueScan(asmName);
         }
     }
 
@@ -345,6 +491,8 @@ namespace UnityTools
         private readonly Dictionary<string, string> acknowledgedFingerprints = new Dictionary<string, string>();
         private readonly HashSet<string> cancelledBeforeArrival = new HashSet<string>();
         private bool closed;
+        private int _pendingFrames;
+        public bool HasPendingFrames { get { return Thread.VolatileRead(ref _pendingFrames) > 0; } }
         public Func<string, JSONNode, IEnumerable<JSONNode>> FrameRoute;
         public Action OnSessionClosed;
 
@@ -360,6 +508,15 @@ namespace UnityTools
         }
 
         private static long Now { get { return (long)(DateTime.UtcNow - new DateTime(1970, 1, 1)).TotalMilliseconds; } }
+
+        [ThreadStatic]
+        internal static long ActiveDeadlineMs;
+
+        internal static bool IsNearActiveDeadline(long marginMs = 1000)
+        {
+            var deadline = ActiveDeadlineMs;
+            return deadline > 0 && Now >= deadline - marginMs;
+        }
 
         public string Handle(string method, string path, string body, IDictionary<string, string> headers)
         {
@@ -464,8 +621,9 @@ namespace UnityTools
             }
             if (FrameRoute != null && (path == "/objects/find" || path == "/objects/inspect" || path == "/mosaic/candidates" || path == "/mosaic/inspect" || path == "/values/search" || path == "/stats/find" || path == "/world/inspect" || path == "/progression/inspect"))
             {
+                Interlocked.Increment(ref _pendingFrames);
                 try { ContinueFrames(requestId, record, FrameRoute(path, args).GetEnumerator(), null); }
-                catch (Exception error) { CompleteFrames(requestId, record, null, error); }
+                catch (Exception error) { Interlocked.Decrement(ref _pendingFrames); CompleteFrames(requestId, record, null, error); }
                 return;
             }
             try
@@ -492,24 +650,57 @@ namespace UnityTools
 
         private void ContinueFrames(string id, RequestRecord record, IEnumerator<JSONNode> iterator, JSONNode snapshot)
         {
+            bool cancelled = false;
             lock (gate)
             {
                 if (record.response != null || closed || Now >= record.deadline)
                 {
                     record.executing = false;
                     if (record.response == null) Finish(record, Envelope(id, "cancelled", null, "discovery-cancelled"), "cancelled");
-                    iterator.Dispose();
-                    return;
+                    cancelled = true;
                 }
             }
+            if (cancelled)
+            {
+                Interlocked.Decrement(ref _pendingFrames);
+                DisposeQuietly(iterator);
+                return;
+            }
+            bool done = false;
+            Exception failure = null;
+            var previousDeadline = ActiveDeadlineMs;
+            ActiveDeadlineMs = record.deadline;
             try
             {
-                if (!iterator.MoveNext()) { iterator.Dispose(); CompleteFrames(id, record, snapshot ?? new JSONObject(), null); return; }
-                if (iterator.Current != null) snapshot = iterator.Current;
-                var nextSnapshot = snapshot;
-                enqueue(() => ContinueFrames(id, record, iterator, nextSnapshot));
+                if (!iterator.MoveNext())
+                {
+                    done = true;
+                }
+                else
+                {
+                    if (iterator.Current != null) snapshot = iterator.Current;
+                    var nextSnapshot = snapshot;
+                    enqueue(() => ContinueFrames(id, record, iterator, nextSnapshot));
+                }
             }
-            catch (Exception error) { iterator.Dispose(); CompleteFrames(id, record, null, error); }
+            catch (Exception error)
+            {
+                failure = error;
+                done = true;
+            }
+            finally { ActiveDeadlineMs = previousDeadline; }
+            if (done)
+            {
+                Interlocked.Decrement(ref _pendingFrames);
+                DisposeQuietly(iterator);
+                CompleteFrames(id, record, failure == null ? (snapshot ?? new JSONObject()) : null, failure);
+            }
+        }
+
+        private static void DisposeQuietly(IEnumerator<JSONNode> iterator)
+        {
+            if (iterator == null) return;
+            try { iterator.Dispose(); } catch { }
         }
 
         private void CompleteFrames(string id, RequestRecord record, JSONNode snapshot, Exception error)

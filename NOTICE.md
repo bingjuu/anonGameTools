@@ -16,6 +16,9 @@ This product includes the third-party software listed below. Full licence texts 
 - **nlohmann/json** 3.12.0 — Copyright (c) 2013-2025 Niels Lohmann, MIT.
 - **cpp-httplib** 0.27.0 — Copyright (c) 2025 Yuji Hirose, MIT.
 - **SimpleJSON** — Copyright (c) 2012-2017 Markus Göbel (Bunny83), MIT.
+- **Zydis** 4.1.1 — Copyright (c) 2014-2024 Florian Bernd, Copyright (c) 2014-2024 Joel Höner, MIT ([`third_party/zydis/LICENSE`](third_party/zydis/LICENSE)).
+- **AsmJit** 1.21.0 — Copyright (c) 2008-2025 Petr Kobalicek, Zlib ([`third_party/asmjit/LICENSE.md`](third_party/asmjit/LICENSE.md)).
+- **AsmTK** — Copyright (c) 2016 Petr Kobalicek, Zlib ([`third_party/asmtk/LICENSE.md`](third_party/asmtk/LICENSE.md)).
 
 ## Build references in this repository (`bridge/refs/`, not shipped)
 
@@ -49,4 +52,26 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+```
+
+## Zlib License
+
+Applies to AsmJit and AsmTK above, each with its own copyright line:
+
+```
+This software is provided 'as-is', without any express or implied
+warranty. In no event will the authors be held liable for any damages
+arising from the use of this software.
+
+Permission is granted to anyone to use this software for any purpose,
+including commercial applications, and to alter it and redistribute it
+freely, subject to the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not
+   claim that you wrote the original software. If you use this software
+   in a product, an acknowledgment in the product documentation would be
+   appreciated but is not required.
+2. Altered source versions must be plainly marked as such, and must not be
+   misrepresented as being the original software.
+3. This notice may not be removed or altered from any source distribution.
 ```

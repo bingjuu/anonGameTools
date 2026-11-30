@@ -7,10 +7,12 @@
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <Nullable>disable</Nullable>
     <ImplicitUsings>disable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="UnityToolsBridgeIl2Cpp.cs" />
     <Compile Include="BridgeProtocol.cs" />
+    <Compile Include="Il2CppNativeRuntime.cs" />
     <Compile Include="Il2CppObjectAccess.cs" />
     <Compile Include="NumericValue.cs" />
     <Compile Include="TranslationState.cs" />
@@ -28,6 +30,7 @@
     <Compile Include="MethodHooks.cs" />
     <Compile Include="FocusGuard.cs" />
     <Compile Include="FontFallback.cs" />
+    <Compile Include="SafeRendererDemosaic.cs" />
     <Compile Include="vendor/SimpleJson.cs" />
     <Reference Include="BepInEx.Unity.IL2CPP">
       <HintPath>$(IL2CPP_CORE)/BepInEx.Unity.IL2CPP.dll</HintPath>

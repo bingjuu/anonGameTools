@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(anonGameTools LANGUAGES CXX)
+project(anonGameTools LANGUAGES C CXX)
 
 # Qt 位置只从命令行 -DQt6_DIR=... 传入（构建命令见 AGENTS.md），这里不写死任何本机路径。
 set(CMAKE_CXX_STANDARD 17)
@@ -11,8 +11,119 @@ set(CMAKE_AUTOUIC ON)
 
 find_package(Qt6 REQUIRED COMPONENTS Widgets Network Core Concurrent)
 
+# 第三方静态库：Zydis (MIT)、AsmJit (Zlib)、AsmTK (Zlib)，仅用于原生内存调试与代码补丁
+add_library(zydis_amalgamated STATIC
+    third_party/zydis/Zydis.c
+    third_party/zydis/Zydis.h
+)
+set_target_properties(zydis_amalgamated PROPERTIES AUTOMOC OFF AUTORCC OFF AUTOUIC OFF)
+target_include_directories(zydis_amalgamated PUBLIC ${CMAKE_SOURCE_DIR}/third_party/zydis)
+target_compile_definitions(zydis_amalgamated PUBLIC ZYDIS_STATIC_BUILD ZYCORE_STATIC_BUILD)
+if(MSVC)
+    target_compile_options(zydis_amalgamated PRIVATE /W0)
+endif()
+
+add_library(asmjit_static STATIC
+    third_party/asmjit/asmjit/core/archtraits.cpp
+    third_party/asmjit/asmjit/core/assembler.cpp
+    third_party/asmjit/asmjit/core/builder.cpp
+    third_party/asmjit/asmjit/core/codeholder.cpp
+    third_party/asmjit/asmjit/core/codewriter.cpp
+    third_party/asmjit/asmjit/core/compiler.cpp
+    third_party/asmjit/asmjit/core/constpool.cpp
+    third_party/asmjit/asmjit/core/cpuinfo.cpp
+    third_party/asmjit/asmjit/core/emithelper.cpp
+    third_party/asmjit/asmjit/core/emitter.cpp
+    third_party/asmjit/asmjit/core/emitterutils.cpp
+    third_party/asmjit/asmjit/core/environment.cpp
+    third_party/asmjit/asmjit/core/errorhandler.cpp
+    third_party/asmjit/asmjit/core/formatter.cpp
+    third_party/asmjit/asmjit/core/func.cpp
+    third_party/asmjit/asmjit/core/funcargscontext.cpp
+    third_party/asmjit/asmjit/core/globals.cpp
+    third_party/asmjit/asmjit/core/inst.cpp
+    third_party/asmjit/asmjit/core/instdb.cpp
+    third_party/asmjit/asmjit/core/jitallocator.cpp
+    third_party/asmjit/asmjit/core/jitruntime.cpp
+    third_party/asmjit/asmjit/core/logger.cpp
+    third_party/asmjit/asmjit/core/operand.cpp
+    third_party/asmjit/asmjit/core/osutils.cpp
+    third_party/asmjit/asmjit/core/ralocal.cpp
+    third_party/asmjit/asmjit/core/rapass.cpp
+    third_party/asmjit/asmjit/core/rastack.cpp
+    third_party/asmjit/asmjit/core/string.cpp
+    third_party/asmjit/asmjit/core/target.cpp
+    third_party/asmjit/asmjit/core/type.cpp
+    third_party/asmjit/asmjit/core/virtmem.cpp
+    third_party/asmjit/asmjit/support/arena.cpp
+    third_party/asmjit/asmjit/support/arenabitset.cpp
+    third_party/asmjit/asmjit/support/arenahash.cpp
+    third_party/asmjit/asmjit/support/arenalist.cpp
+    third_party/asmjit/asmjit/support/arenatree.cpp
+    third_party/asmjit/asmjit/support/arenavector.cpp
+    third_party/asmjit/asmjit/support/support.cpp
+    third_party/asmjit/asmjit/x86/x86assembler.cpp
+    third_party/asmjit/asmjit/x86/x86builder.cpp
+    third_party/asmjit/asmjit/x86/x86compiler.cpp
+    third_party/asmjit/asmjit/x86/x86emithelper.cpp
+    third_party/asmjit/asmjit/x86/x86formatter.cpp
+    third_party/asmjit/asmjit/x86/x86func.cpp
+    third_party/asmjit/asmjit/x86/x86instapi.cpp
+    third_party/asmjit/asmjit/x86/x86instdb.cpp
+    third_party/asmjit/asmjit/x86/x86operand.cpp
+    third_party/asmjit/asmjit/x86/x86rapass.cpp
+)
+set_target_properties(asmjit_static PROPERTIES AUTOMOC OFF AUTORCC OFF AUTOUIC OFF)
+target_include_directories(asmjit_static PUBLIC ${CMAKE_SOURCE_DIR}/third_party/asmjit)
+target_compile_definitions(asmjit_static PUBLIC ASMJIT_STATIC ASMJIT_NO_AARCH64 ASMJIT_NO_UJIT)
+if(MSVC)
+    target_compile_options(asmjit_static PRIVATE /W0 /MP)
+endif()
+
+add_library(asmtk_static STATIC
+    third_party/asmtk/asmtk/asmparser.cpp
+    third_party/asmtk/asmtk/asmtokenizer.cpp
+)
+set_target_properties(asmtk_static PROPERTIES AUTOMOC OFF AUTORCC OFF AUTOUIC OFF)
+target_include_directories(asmtk_static PUBLIC ${CMAKE_SOURCE_DIR}/third_party/asmtk)
+target_compile_definitions(asmtk_static PUBLIC ASMTK_STATIC)
+target_link_libraries(asmtk_static PUBLIC asmjit_static)
+if(MSVC)
+    target_compile_options(asmtk_static PRIVATE /W0 /MP)
+endif()
+
+# 将 src/web_bridge/bridge_runtime.js 作为唯一源码嵌入 C++ 字节数组头文件，避免 MSVC C2026 16KB 字面量上限
+set(WEB_BRIDGE_RUNTIME_JS "${CMAKE_CURRENT_SOURCE_DIR}/src/web_bridge/bridge_runtime.js")
+set(WEB_BRIDGE_RUNTIME_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/bridge_runtime_js.h")
+add_custom_command(
+    OUTPUT "${WEB_BRIDGE_RUNTIME_HEADER}"
+    COMMAND ${CMAKE_COMMAND}
+        "-DINPUT=${WEB_BRIDGE_RUNTIME_JS}"
+        "-DOUTPUT=${WEB_BRIDGE_RUNTIME_HEADER}"
+        "-DSYMBOL=kBridgeRuntimeJs"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_file.cmake"
+    DEPENDS "${WEB_BRIDGE_RUNTIME_JS}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_file.cmake"
+    COMMENT "Embedding src/web_bridge/bridge_runtime.js"
+)
+
+# 将 src/renpy_bridge/_anongametools_bridge.rpy 作为唯一源码嵌入 C++ 字节数组头文件
+set(RENPY_BRIDGE_RPY "${CMAKE_CURRENT_SOURCE_DIR}/src/renpy_bridge/_anongametools_bridge.rpy")
+set(RENPY_BRIDGE_RPY_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/renpy_bridge_rpy.h")
+add_custom_command(
+    OUTPUT "${RENPY_BRIDGE_RPY_HEADER}"
+    COMMAND ${CMAKE_COMMAND}
+        "-DINPUT=${RENPY_BRIDGE_RPY}"
+        "-DOUTPUT=${RENPY_BRIDGE_RPY_HEADER}"
+        "-DSYMBOL=kRenPyBridgeRpy"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_file.cmake"
+    DEPENDS "${RENPY_BRIDGE_RPY}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_file.cmake"
+    COMMENT "Embedding src/renpy_bridge/_anongametools_bridge.rpy"
+)
+
 # 除 main.cpp 外的全部源码编成一个静态库，程序和每个测试可执行文件都链接它；新增 src/*.cpp 只登记在这里
 add_library(unityTools_core STATIC
+    "${WEB_BRIDGE_RUNTIME_HEADER}"
+    "${RENPY_BRIDGE_RPY_HEADER}"
     src/MainWindow.h src/MainWindow.cpp src/MainWindowGlossary.cpp src/MainWindowSettings.cpp
     src/TranslationServer.cpp src/TranslationServer.h src/ConfigManager.cpp src/ConfigManager.h
     src/LocalModelServer.h src/LocalModelServer.cpp
@@ -20,6 +131,9 @@ add_library(unityTools_core STATIC
     src/ThemeOverlays.h src/GlossaryHighlighter.h src/ClassicPresetDialog.h
     src/LoadingOverlay.h src/LogManager.h src/httplib.h src/json.hpp
     src/Deployment.h src/Deployment.cpp
+    src/EngineDetector.h src/EngineDetector.cpp
+    src/WebCdpBridge.h src/WebCdpBridge.cpp
+    src/RenPyBridge.h src/RenPyBridge.cpp
     src/GameLauncherWidget.h src/GameLauncherWidget.cpp src/SwitchCheckBox.h src/SegmentedTabBar.h src/CardGroup.h
     src/GlossaryStore.h src/GlossaryStore.cpp
     src/CheatCenterWindow.h src/CheatCenterWindow.cpp
@@ -27,6 +141,8 @@ add_library(unityTools_core STATIC
     src/ChatView.h src/ChatView.cpp
     src/CheatBridgeClient.h src/CheatBridgeClient.cpp
     src/UnityAgentController.h src/UnityAgentController.cpp
+    src/MemoryCheatEngine.h src/MemoryCheatEngine.cpp
+    src/MemoryCodePatcher.h src/MemoryCodePatcher.cpp
     src/GameHostInspector.h src/GameHostInspector.cpp
     src/GameWindowCapture.h src/GameWindowCapture.cpp
     src/AppVersion.h
@@ -37,10 +153,10 @@ add_library(unityTools_core STATIC
     src/UpdateApplyHelper.h src/UpdateApplyHelper.cpp
 )
 
-# src/ 同时提供本项目头文件与内置的 httplib.h / json.hpp
-target_include_directories(unityTools_core PUBLIC ${CMAKE_SOURCE_DIR}/src)
+# src/ 同时提供本项目头文件与内置的 httplib.h / json.hpp；generated/ 提供内嵌脚本头文件
+target_include_directories(unityTools_core PUBLIC ${CMAKE_SOURCE_DIR}/src ${CMAKE_CURRENT_BINARY_DIR}/generated)
 # version/shell32/user32/gdi32/advapi32/ws2_32/iphlpapi：Win32 文件版本、Shell、窗口、截屏、注册表与网络 API
-target_link_libraries(unityTools_core PUBLIC Qt6::Core Qt6::Widgets Qt6::Network Qt6::Concurrent version shell32 user32 gdi32 advapi32 ws2_32 iphlpapi)
+target_link_libraries(unityTools_core PUBLIC Qt6::Core Qt6::Widgets Qt6::Network Qt6::Concurrent zydis_amalgamated asmjit_static asmtk_static version shell32 user32 gdi32 advapi32 ws2_32 iphlpapi)
 
 add_executable(anonGameTools src/main.cpp src/theme.qrc logo.rc src/unityTools.ico)
 target_link_libraries(anonGameTools PRIVATE unityTools_core)
@@ -49,6 +165,15 @@ if(WIN32)
     # cpp-httplib 要求 Windows 10 API 级别；程序为 GUI 子系统，启动不带控制台窗口
     target_compile_definitions(unityTools_core PUBLIC _WIN32_WINNT=0x0A00)
     set_target_properties(anonGameTools PROPERTIES WIN32_EXECUTABLE ON)
+
+    # 全静音隐藏桌面测试执行器（独立 C++20 Win32 CLI，零 Qt/第三方依赖；tools/ 不进公开仓库）
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/muted_runner.cpp")
+        add_executable(muted_runner tools/muted_runner.cpp)
+        set_target_properties(muted_runner PROPERTIES AUTOMOC OFF AUTORCC OFF AUTOUIC OFF)
+        target_compile_features(muted_runner PRIVATE cxx_std_20)
+        target_compile_definitions(muted_runner PRIVATE UNICODE _UNICODE _WIN32_WINNT=0x0A00 WIN32_LEAN_AND_MEAN NOMINMAX)
+        target_link_libraries(muted_runner PRIVATE ole32 user32 kernel32 advapi32 psapi)
+    endif()
 endif()
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/src/UpdateHelper.ps1 ${CMAKE_CURRENT_BINARY_DIR}/UpdateHelper.ps1 COPYONLY)
 
@@ -61,6 +186,24 @@ find_package(Qt6 REQUIRED COMPONENTS Test)
 add_executable(unityToolsTests tests/test_deployment.cpp)
 target_link_libraries(unityToolsTests PRIVATE unityTools_core Qt6::Test)
 add_test(NAME deployment COMMAND unityToolsTests)
+
+add_executable(unityToolsEngineDetectorTests tests/test_engine_detector.cpp)
+target_link_libraries(unityToolsEngineDetectorTests PRIVATE unityTools_core Qt6::Test)
+add_test(NAME engine_detector COMMAND unityToolsEngineDetectorTests)
+
+add_executable(unityToolsWebCdpBridgeTests tests/test_web_cdp_bridge.cpp)
+target_link_libraries(unityToolsWebCdpBridgeTests PRIVATE unityTools_core Qt6::Test)
+target_compile_definitions(unityToolsWebCdpBridgeTests PRIVATE WEB_BRIDGE_JS_SOURCE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/src/web_bridge/bridge_runtime.js")
+if(TARGET muted_runner)
+    add_dependencies(unityToolsWebCdpBridgeTests muted_runner)
+    target_compile_definitions(unityToolsWebCdpBridgeTests PRIVATE MUTED_RUNNER_EXE="$<TARGET_FILE:muted_runner>")
+endif()
+add_test(NAME web_cdp_bridge COMMAND unityToolsWebCdpBridgeTests)
+
+add_executable(unityToolsRenPyBridgeTests tests/test_renpy_bridge.cpp)
+target_link_libraries(unityToolsRenPyBridgeTests PRIVATE unityTools_core Qt6::Test)
+target_compile_definitions(unityToolsRenPyBridgeTests PRIVATE RENPY_BRIDGE_RPY_SOURCE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/src/renpy_bridge/_anongametools_bridge.rpy")
+add_test(NAME renpy_bridge COMMAND unityToolsRenPyBridgeTests)
 
 add_executable(unityToolsApiUrlTests tests/test_api_url.cpp)
 target_link_libraries(unityToolsApiUrlTests PRIVATE unityTools_core Qt6::Test)
@@ -119,9 +262,10 @@ if(CSC_EXE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bridge/refs/BepInEx.dll")
                 ${CMAKE_CURRENT_SOURCE_DIR}/bridge/MethodHooks.cs
                 ${CMAKE_CURRENT_SOURCE_DIR}/bridge/FocusGuard.cs
                 ${CMAKE_CURRENT_SOURCE_DIR}/bridge/FontFallback.cs
+                ${CMAKE_CURRENT_SOURCE_DIR}/bridge/SafeRendererDemosaic.cs
                 ${CMAKE_CURRENT_SOURCE_DIR}/bridge/vendor/SimpleJson.cs
-        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/bridge/UnityToolsBridge.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/BridgeProtocol.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/ObjectAccess.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/NumericValue.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/TranslationState.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/TranslationSuppressor.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/GameEntries.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/MosaicNames.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/MosaicTools.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/StatFinder.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/ValueFreeze.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/WorldCheats.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/ProgressionInspector.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/CodeInspector.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/DemosaicBridge.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/GameSpeed.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/MethodHooks.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/FocusGuard.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/FontFallback.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/vendor/SimpleJson.cs
-        SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/bridge/UnityToolsBridge.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/BridgeProtocol.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/ObjectAccess.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/GameEntries.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/MosaicNames.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/MosaicTools.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/StatFinder.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/ValueFreeze.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/WorldCheats.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/ProgressionInspector.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/CodeInspector.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/DemosaicBridge.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/GameSpeed.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/MethodHooks.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/FocusGuard.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/FontFallback.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/vendor/SimpleJson.cs
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/bridge/UnityToolsBridge.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/BridgeProtocol.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/ObjectAccess.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/NumericValue.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/TranslationState.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/TranslationSuppressor.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/GameEntries.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/MosaicNames.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/MosaicTools.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/StatFinder.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/ValueFreeze.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/WorldCheats.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/ProgressionInspector.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/CodeInspector.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/DemosaicBridge.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/GameSpeed.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/MethodHooks.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/FocusGuard.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/FontFallback.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/SafeRendererDemosaic.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/vendor/SimpleJson.cs
+        SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/bridge/UnityToolsBridge.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/BridgeProtocol.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/ObjectAccess.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/GameEntries.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/MosaicNames.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/MosaicTools.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/StatFinder.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/ValueFreeze.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/WorldCheats.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/ProgressionInspector.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/CodeInspector.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/DemosaicBridge.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/GameSpeed.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/MethodHooks.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/FocusGuard.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/FontFallback.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/SafeRendererDemosaic.cs ${CMAKE_CURRENT_SOURCE_DIR}/bridge/vendor/SimpleJson.cs
         COMMENT "Building UnityToolsBridge.dll")
     add_dependencies(anonGameTools bridge)
 else()
@@ -153,7 +297,7 @@ set(IL2CPP_CORE "${IL2CPP_BEPINEX}/core" CACHE PATH "BepInEx 6 IL2CPP core direc
 if(DOTNET_EXE AND EXISTS "${IL2CPP_CORE}/BepInEx.Unity.IL2CPP.dll" AND EXISTS "${IL2CPP_INTEROP}/UnityEngine.CoreModule.dll")
     add_custom_target(unityToolsBridgeIl2cpp ALL
         COMMAND ${DOTNET_EXE} build ${CMAKE_CURRENT_SOURCE_DIR}/bridge/UnityToolsBridge.IL2CPP.csproj -c Release -o ${CMAKE_CURRENT_BINARY_DIR}/bridge -p:BaseIntermediateOutputPath=${CMAKE_CURRENT_BINARY_DIR}/bridge/obj/ -p:IL2CPP_INTEROP=${IL2CPP_INTEROP} -p:IL2CPP_CORE=${IL2CPP_CORE}
-        DEPENDS bridge/UnityToolsBridgeIl2Cpp.cs bridge/Il2CppObjectAccess.cs bridge/NumericValue.cs bridge/GameEntries.cs bridge/TranslationState.cs bridge/TranslationSuppressor.cs bridge/BridgeProtocol.cs bridge/HttpListenerHost.cs bridge/MosaicNames.cs bridge/MosaicTools.cs bridge/StatFinder.cs bridge/ValueFreeze.cs bridge/WorldCheats.cs bridge/ProgressionInspector.cs bridge/DemosaicBridge.cs bridge/GameSpeed.cs bridge/MethodHooks.cs bridge/FocusGuard.cs bridge/FontFallback.cs bridge/vendor/SimpleJson.cs
+        DEPENDS bridge/UnityToolsBridgeIl2Cpp.cs bridge/Il2CppNativeRuntime.cs bridge/Il2CppObjectAccess.cs bridge/NumericValue.cs bridge/GameEntries.cs bridge/TranslationState.cs bridge/TranslationSuppressor.cs bridge/BridgeProtocol.cs bridge/HttpListenerHost.cs bridge/MosaicNames.cs bridge/MosaicTools.cs bridge/StatFinder.cs bridge/ValueFreeze.cs bridge/WorldCheats.cs bridge/ProgressionInspector.cs bridge/DemosaicBridge.cs bridge/GameSpeed.cs bridge/MethodHooks.cs bridge/FocusGuard.cs bridge/FontFallback.cs bridge/SafeRendererDemosaic.cs bridge/vendor/SimpleJson.cs
         COMMENT "Building UnityToolsBridge-il2cpp.dll (BepInEx 6)")
     add_dependencies(anonGameTools unityToolsBridgeIl2cpp)
 endif()
@@ -202,10 +346,24 @@ target_link_libraries(unityToolsCheatClientTests PRIVATE unityTools_core Qt6::Te
 add_test(NAME cheat_client COMMAND unityToolsCheatClientTests)
 add_executable(unityToolsAgentTests tests/test_agent_controller.cpp)
 target_link_libraries(unityToolsAgentTests PRIVATE unityTools_core Qt6::Test)
+add_dependencies(unityToolsAgentTests memory_test_target)
 add_test(NAME agent_controller COMMAND unityToolsAgentTests)
 add_executable(unityToolsAgentContextTests tests/test_agent_context.cpp)
 target_link_libraries(unityToolsAgentContextTests PRIVATE unityTools_core Qt6::Test)
 add_test(NAME agent_context COMMAND unityToolsAgentContextTests)
+add_executable(memory_test_target tests/memory_test_target.cpp)
+add_executable(unityToolsMemoryCheatTests tests/test_memory_cheat_engine.cpp)
+target_link_libraries(unityToolsMemoryCheatTests PRIVATE unityTools_core Qt6::Test)
+add_dependencies(unityToolsMemoryCheatTests memory_test_target)
+add_test(NAME memory_cheat_engine COMMAND unityToolsMemoryCheatTests)
+
+if(TARGET muted_runner)
+    add_executable(test_muted_runner tests/test_muted_runner.cpp)
+    target_link_libraries(test_muted_runner PRIVATE Qt6::Core Qt6::Test ole32)
+    add_dependencies(test_muted_runner muted_runner)
+    target_compile_definitions(test_muted_runner PRIVATE MUTED_RUNNER_EXE="$<TARGET_FILE:muted_runner>")
+    add_test(NAME muted_runner COMMAND test_muted_runner)
+endif()
 if(Python3_Interpreter_FOUND AND CSC_EXE)
     add_test(NAME il2cpp_bridge_metadata COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/tests/test_il2cpp_bridge.py" --project "${CMAKE_SOURCE_DIR}"
         --assembly "${CMAKE_CURRENT_BINARY_DIR}/bridge/UnityToolsBridge-il2cpp.dll")
@@ -221,6 +379,55 @@ if(Python3_Interpreter_FOUND AND CSC_EXE)
             --project "${CMAKE_SOURCE_DIR}" --assembly "${CMAKE_CURRENT_BINARY_DIR}/bridge/UnityToolsBridge.dll" --csc "${CSC_EXE}" --game "${MONO_TEST_GAME}")
     endif()
 endif()
+
+# 所有 Qt 测试可执行文件统一：
+# 1) Windows 下将 MSVC Qt6Test.dll 同步复制到 build/Release/（避免回退到 PATH 中的 MinGW Qt6Test.dll 弹 0xc0000139 错框）；
+# 2) CTest 运行时将 MSVC Qt6 bin 前置到 PATH。
+set(_ut_qt_test_targets
+    unityToolsTests
+    unityToolsEngineDetectorTests
+    unityToolsWebCdpBridgeTests
+    unityToolsRenPyBridgeTests
+    unityToolsApiUrlTests
+    unityToolsLlmApiTests
+    unityToolsUpdateTests
+    unityToolsServerTests
+    unityToolsLocalModelTests
+    unityToolsUiTests
+    unityToolsLiveConsoleTests
+    unityToolsTranslationToggleTests
+    unityToolsCheatCenterTests
+    unityToolsCheatOperationTests
+    unityToolsCheatClientTests
+    unityToolsAgentTests
+    unityToolsAgentContextTests
+    unityToolsMemoryCheatTests
+    test_muted_runner
+)
+if(WIN32)
+    add_custom_target(stage_qt6_test_dll ALL
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:anonGameTools>"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "$<TARGET_FILE:Qt6::Test>"
+                "$<TARGET_FILE_DIR:anonGameTools>/$<TARGET_FILE_NAME:Qt6::Test>"
+        COMMENT "Staging Qt6 Test DLL alongside test binaries"
+    )
+    foreach(_ut_test_target ${_ut_qt_test_targets})
+        if(TARGET ${_ut_test_target})
+            add_dependencies(${_ut_test_target} stage_qt6_test_dll)
+        endif()
+    endforeach()
+endif()
+foreach(_ut_test_name
+    deployment engine_detector web_cdp_bridge renpy_bridge api_url llm_api
+    update_checker server_concurrency local_model_server ui_startup live_console
+    translation_toggle cheat_center cheat_operations cheat_client agent_controller
+    agent_context memory_cheat_engine muted_runner)
+    if(TEST ${_ut_test_name})
+        set_tests_properties(${_ut_test_name} PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+    endif()
+endforeach()
 endif()
 
 # 更新 helper 必须与每个可执行文件同目录（UpdateChecker 从 applicationDirPath 定位）

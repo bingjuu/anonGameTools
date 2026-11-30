@@ -85,12 +85,21 @@ GameLauncherWidget::GameLauncherWidget(QWidget *parent) : QWidget(parent)
 
     m_engineLabel = new QLabel(this);
     m_engineLabel->setAlignment(Qt::AlignCenter);
+    m_engineLabel->setWordWrap(true);
     setLabelText(m_engineLabel, QString());
     layout->addWidget(m_engineLabel);
+
+    m_warningLabel = new QLabel(this);
+    m_warningLabel->setObjectName("engineWarning");
+    m_warningLabel->setAlignment(Qt::AlignCenter);
+    m_warningLabel->setWordWrap(true);
+    setLabelText(m_warningLabel, QString());
+    layout->addWidget(m_warningLabel);
 
     auto *optBlock = new QVBoxLayout;
     optBlock->setSpacing(6);
     auto *optGroup = cards::addGroup(optBlock, m_optTitle, {}, this);
+    m_optGroup = optGroup;
     auto *optLayout = static_cast<QVBoxLayout *>(optGroup->layout());
     optLayout->setContentsMargins(16, 4, 16, 4); // 部署行自带 8px 上下留白，卡片再留 4
     // 去马赛克「模块」行：紧跟总开关（同属一项，不加分隔线）；选游戏后按运行时重建勾选框
@@ -104,6 +113,17 @@ GameLauncherWidget::GameLauncherWidget(QWidget *parent) : QWidget(parent)
     m_demosaicGrid->addWidget(m_moduleTitle, 0, 0);
     m_demosaicGrid->setColumnStretch(3, 1);
     m_demosaicModules->hide();
+    // 作弊支持子选项行：紧跟总开关（同属一项，不加分隔线）；可选部署 RuntimeUnityEditor (F12)，默认关闭
+    m_cheatOptions = new QWidget(optGroup);
+    m_cheatOptions->setObjectName("cheatOptions");
+    auto *cheatOptLayout = new QHBoxLayout(m_cheatOptions);
+    cheatOptLayout->setContentsMargins(0, 0, 0, 12);
+    cheatOptLayout->setSpacing(12);
+    m_chkRue = new QCheckBox(m_cheatOptions);
+    m_chkRue->setObjectName("cheatRue");
+    m_chkRue->setChecked(false);
+    cheatOptLayout->addWidget(m_chkRue);
+    cheatOptLayout->addStretch();
     // 每项一行：名称（可折行，窄窗口时让位）| 状态（短，不折不省略）| 开关；点整行任意处都翻转开关
     QCheckBox **switches[] = {&m_chkBepInEx, &m_chkXUAT, &m_chkDemosaic, &m_chkCheat};
     for (int i = 0; i < 4; ++i) {
@@ -111,9 +131,11 @@ GameLauncherWidget::GameLauncherWidget(QWidget *parent) : QWidget(parent)
             auto *separator = new QFrame(optGroup);
             separator->setObjectName("rowSeparator");
             separator->setFixedHeight(1);
+            m_deploySep[i - 1] = separator;
             optLayout->addWidget(separator);
         }
         auto *row = new QWidget(optGroup);
+        m_deployRow[i] = row;
         row->setMinimumHeight(40);
         row->setProperty("deployRow", true);
         row->installEventFilter(this);
@@ -134,6 +156,7 @@ GameLauncherWidget::GameLauncherWidget(QWidget *parent) : QWidget(parent)
         rowLayout->addWidget(*switches[i]);
         optLayout->addWidget(row);
         if (i == 2) optLayout->addWidget(m_demosaicModules);
+        if (i == 3) optLayout->addWidget(m_cheatOptions);
         if (i < 2) { // 已装不兼容版本：紧跟该项（同属一项，不加分隔线）——提示（折行）| 一键清理（行尾与开关对齐）
             m_prompt[i] = new QWidget(optGroup);
             auto *promptLayout = new QHBoxLayout(m_prompt[i]);
@@ -257,6 +280,7 @@ GameLauncherWidget::GameLauncherWidget(QWidget *parent) : QWidget(parent)
         updateDeployStatus();
     });
     connect(m_chkDemosaic, &QCheckBox::toggled, m_demosaicModules, &QWidget::setEnabled);
+    connect(m_chkCheat, &QCheckBox::toggled, m_cheatOptions, &QWidget::setEnabled);
     m_startBtn = new QPushButton(this);
     m_startBtn->setObjectName("startGame");
     m_startBtn->setProperty("variant", "primary");
@@ -319,7 +343,8 @@ void GameLauncherWidget::reportFailure(const QString &chinese, const QString &en
 
 void GameLauncherWidget::refreshDropLabel()
 {
-    m_dropLabel->setText(m_exePath.isEmpty() ? t("将游戏 exe 拖入此处\n或点击此处选择游戏主程序", "Drop the game's .exe here\nor click to pick it")
+    m_dropLabel->setText(m_exePath.isEmpty() ? t("将游戏文件 (.exe / .html) 拖入此处\n或点击此处选择游戏",
+                                                 "Drop the game (.exe / .html) here\nor click to pick it")
                                              : breakablePath(m_exePath));
 }
 
@@ -327,24 +352,23 @@ void GameLauncherWidget::setLanguage(int language)
 {
     m_lang = language;
     deployment::setLanguage(language); // 部署失败时 "Install failed: …" 的细节同语言
-    static const char *const names[4][2] = {
-        {"BepInEx 框架（插件运行环境，必装）", "BepInEx framework (plugin runtime, required)"},
-        {"XUAT 实时翻译插件（连接设置页的翻译接口）", "XUAT live translation (uses the endpoint in Settings)"},
-        {"去马赛克插件", "Demosaic plugin"},
-        {"作弊支持（BepInEx 控制台 + RuntimeUnityEditor）", "Cheat support (BepInEx console + RuntimeUnityEditor)"}};
-    for (int i = 0; i < 4; ++i) m_deployName[i]->setText(t(names[i][0], names[i][1]));
     m_optTitle->setText(t("部署选项", "Components"));
     m_saveTitle->setText(t("存档位置", "Save folders"));
     m_moduleTitle->setText(t("模块", "Modules"));
+    if (m_chkRue) {
+        m_chkRue->setText(t("RuntimeUnityEditor (F12)", "RuntimeUnityEditor (F12)"));
+        m_chkRue->setToolTip(t("可选游戏内调试面板（F12），默认关闭以避免其每帧开销",
+                               "Optional in-game inspector (F12); off by default to avoid per-frame overhead"));
+    }
     for (QPushButton *clean : m_cleanBtn) clean->setText(t("一键清理", "Clean up"));
     m_restoreName->setText(t("还原游戏（移除本工具安装的文件，放回原文件）", "Restore the game (remove what this tool installed, put the originals back)"));
     m_restoreBtn->setText(t("还原", "Restore"));
     m_startBtn->setText(t("启动游戏", "Launch game"));
-    m_note->setText(t("勾选的组件会在启动时自动部署", "Checked components are installed when the game launches"));
     if (m_saveHint)
         m_saveHint->setText(t("选择游戏后此处列出检测到的存档目录；可打开目录查看结构或导入存档。",
                               "Pick a game to list the save folders found for it; open one to look inside or copy saves in."));
     refreshDropLabel();
+    updateFamilyOptionsUi();
     if (!m_engineLabel->isHidden()) updateEngineLabel(m_exePath); // 同时重扫存档面板，按新语言重排
     updateDeployStatus();
     if (!m_status->isHidden()) setLabelText(m_status, m_statusText[m_lang], m_statusTone);
@@ -363,6 +387,11 @@ bool GameLauncherWidget::eventFilter(QObject *watched, QEvent *event)
     return QWidget::eventFilter(watched, event);
 }
 
+bool GameLauncherWidget::validateGameTarget(const QString &targetPath)
+{
+    return engine::detect(targetPath).isValid();
+}
+
 bool GameLauncherWidget::validateGameExe(const QString &exePath)
 {
     const QFileInfo fi(exePath);
@@ -376,10 +405,13 @@ void GameLauncherWidget::startClicked()
     // 未选游戏 → 弹文件选择（选择即表达启动意图，选完直接启动）；
     // 已拖入过 → 直接启动当前游戏（拖入阶段已完成检测）
     if (m_exePath.isEmpty()) {
-        const QString exe = QFileDialog::getOpenFileName(this, t("选择游戏主程序 exe", "Pick the game's .exe"), QString(),
-                                                         t("游戏主程序 (*.exe)", "Game executable (*.exe)"));
-        if (exe.isEmpty()) return;
-        launchGame(exe);
+        const QString target = QFileDialog::getOpenFileName(
+            this,
+            t("选择游戏文件", "Pick the game file"),
+            QString(),
+            t("游戏文件 (*.exe *.html *.htm)", "Game files (*.exe *.html *.htm)"));
+        if (target.isEmpty()) return;
+        launchGame(target);
         return;
     }
     launchGame(m_exePath);
@@ -399,23 +431,139 @@ static bool isProcessAlive(qint64 pid)
     return code == STILL_ACTIVE;
 }
 
+void GameLauncherWidget::updateFamilyOptionsUi()
+{
+    const engine::RuntimeFamily uiFamily =
+        (m_exePath.isEmpty() || !m_engineProfile.isValid()) ? engine::RuntimeFamily::Unity : m_engineProfile.family;
+    const QString gameDir = m_engineProfile.gameDir.isEmpty() ? QFileInfo(m_exePath).absolutePath() : m_engineProfile.gameDir;
+    const bool hasBackup = !m_exePath.isEmpty() && QFile::exists(deployment::backupDir(gameDir) + "/manifest.json");
+
+    if (uiFamily == engine::RuntimeFamily::Unity) {
+        static const char *const names[4][2] = {
+            {"BepInEx 框架（插件运行环境，必装）", "BepInEx framework (plugin runtime, required)"},
+            {"XUAT 实时翻译插件（连接设置页的翻译接口）", "XUAT live translation (uses the endpoint in Settings)"},
+            {"去马赛克插件", "Demosaic plugin"},
+            {"作弊支持（Unity Agent 桥接）", "Cheat support (Unity Agent bridge)"}};
+        for (int i = 0; i < 4; ++i) {
+            m_deployName[i]->setText(t(names[i][0], names[i][1]));
+            m_deployRow[i]->setVisible(true);
+        }
+        for (QFrame *sep : m_deploySep) sep->setVisible(true);
+        if (m_cheatOptions) {
+            m_cheatOptions->setVisible(true);
+            m_cheatOptions->setEnabled(m_chkCheat->isChecked());
+        }
+        m_restoreRow->setVisible(true);
+        m_optGroup->setVisible(true);
+        m_optTitle->setVisible(true);
+        m_note->setText(t("勾选的组件会在启动时自动部署", "Checked components are installed when the game launches"));
+        return;
+    }
+
+    if (uiFamily == engine::RuntimeFamily::WebCdp || uiFamily == engine::RuntimeFamily::RenPy) {
+        const bool isWeb = (uiFamily == engine::RuntimeFamily::WebCdp);
+        m_deployRow[0]->setVisible(false);
+        m_deployRow[1]->setVisible(true);
+        m_deployRow[2]->setVisible(true);
+        m_deployRow[3]->setVisible(false);
+        m_deploySep[0]->setVisible(false);
+        m_deploySep[1]->setVisible(true);
+        m_deploySep[2]->setVisible(false);
+        m_deployName[1]->setText(isWeb ? t("实时翻译（Web CDP 桥接，连接设置页的翻译接口）",
+                                           "Live translation (Web CDP bridge, uses Settings endpoint)")
+                                       : t("实时翻译（Ren'Py 桥接，连接设置页的翻译接口）",
+                                           "Live translation (Ren'Py bridge, uses Settings endpoint)"));
+        m_deployName[2]->setText(isWeb ? t("无损去马赛克（隐藏独立遮罩层 / 滤镜）",
+                                           "Lossless demosaic (hide overlay layers / filters)")
+                                       : t("无损去马赛克（隐藏独立遮罩图层）",
+                                           "Lossless demosaic (hide independent mosaic layers)"));
+        for (int i = 0; i < 4; ++i) setLabelText(m_deployState[i], QString());
+        for (QWidget *p : m_prompt) p->setVisible(false);
+        m_demosaicModules->setVisible(false);
+        if (m_cheatOptions) m_cheatOptions->setVisible(false);
+        m_restoreRow->setVisible(hasBackup);
+        m_optGroup->setVisible(true);
+        m_optTitle->setVisible(true);
+        m_note->setText(isWeb ? t("启动时自动连接 Web CDP 桥接（支持实时翻译、数值修改与无损图层去码）",
+                                  "Web CDP bridge attaches on launch (live translation, value cheats, lossless overlay demosaic)")
+                              : t("启动时临时部署 .rpy 桥接脚本，游戏退出自动清理零残留",
+                                  "Deploys a temporary .rpy bridge on launch and cleans it up automatically on exit"));
+        return;
+    }
+
+    // NativeMemory: clean launch-and-attach mode without Unity/bridge toggles
+    for (int i = 0; i < 4; ++i) {
+        m_deployRow[i]->setVisible(false);
+        setLabelText(m_deployState[i], QString());
+    }
+    for (QFrame *sep : m_deploySep) sep->setVisible(false);
+    for (QWidget *p : m_prompt) p->setVisible(false);
+    m_demosaicModules->setVisible(false);
+    if (m_cheatOptions) m_cheatOptions->setVisible(false);
+    m_restoreRow->setVisible(false);
+    m_optGroup->setVisible(false);
+    m_optTitle->setVisible(false);
+    m_note->setText(t("直接启动并跟踪进程，可在 Agent 中使用原生内存扫描与修改",
+                      "Launches directly and tracks the process for native memory scanning and patching in Agent"));
+}
+
 void GameLauncherWidget::updateEngineLabel(const QString &exePath)
 {
-    const QString gameDir = QFileInfo(exePath).absolutePath();
-    if (!validateGameExe(exePath)) {
-        setLabelText(m_engineLabel, t("✘ 不是 Unity 游戏", "✘ Not a Unity game"), "danger");
+    m_engineProfile = engine::detect(exePath);
+    if (!m_engineProfile.isValid()) {
+        setLabelText(m_engineLabel, t("✘ 无效的游戏文件", "✘ Invalid game file"), "danger");
+        setLabelText(m_warningLabel, QString());
+        updateFamilyOptionsUi();
+        emit engineDetected(m_engineProfile);
         return;
     }
-    if (deployment::isIl2CppGame(gameDir)) {
-        setLabelText(m_engineLabel, t("✔ Unity (IL2CPP) · 首次启动将自动生成注入组件并重启",
-                                      "✔ Unity (IL2CPP) · the first launch builds the injection files, then restarts"), "success");
-        updateSavePanel(exePath);
-        return;
+
+    QString badge;
+    if (m_engineProfile.kind == engine::EngineKind::UnityIl2Cpp) {
+        badge = QStringLiteral("✔ Unity IL2CPP");
+        if (!m_engineProfile.engineVersion.isEmpty()) badge += QLatin1Char(' ') + m_engineProfile.engineVersion;
+        if (m_engineProfile.il2cppMetadataVersion > 0) badge += QStringLiteral(" (v%1)").arg(m_engineProfile.il2cppMetadataVersion);
+        if (m_engineProfile.encryptedIl2CppMetadata) {
+            badge += t(" · 加密元数据", " · Encrypted metadata");
+        } else {
+            badge += t(" · 首次启动将自动生成注入组件并重启",
+                       " · the first launch builds the injection files, then restarts");
+        }
+    } else if (m_engineProfile.kind == engine::EngineKind::UnityMono) {
+        const quint16 machine = deployment::readPEMachineType(exePath);
+        const QString arch = (machine == 0x014C) ? QStringLiteral("x86") : QStringLiteral("x64");
+        badge = QStringLiteral("✔ Unity Mono");
+        if (!m_engineProfile.engineVersion.isEmpty()) badge += QLatin1Char(' ') + m_engineProfile.engineVersion;
+        badge += QStringLiteral(" · %1").arg(arch);
+    } else if (m_engineProfile.family == engine::RuntimeFamily::RenPy) {
+        badge = QStringLiteral("✔ %1").arg(m_engineProfile.displayName);
+    } else {
+        badge = QStringLiteral("✔ %1 (%2)").arg(m_engineProfile.displayName,
+                                                engine::familyDisplayName(m_engineProfile.family, m_lang));
     }
-    const quint16 machine = deployment::readPEMachineType(exePath);
-    const QString arch = (machine == 0x014C) ? "x86" : "x64";
-    setLabelText(m_engineLabel, QStringLiteral("✔ Unity (Mono) · %1").arg(arch), "success");
+
+    const bool hasWarn = m_engineProfile.encryptedIl2CppMetadata || m_engineProfile.hasAntiCheat || !m_engineProfile.warning.isEmpty();
+    setLabelText(m_engineLabel, badge, hasWarn ? "warning" : "success");
+
+    QStringList warns;
+    if (m_engineProfile.encryptedIl2CppMetadata) {
+        const QString hexMagic = QStringLiteral("0x%1").arg(
+            QString::number(m_engineProfile.metadataMagic, 16).toUpper().rightJustified(8, QLatin1Char('0')));
+        warns << t("⚠ 检测到加密/自定义 IL2CPP 元数据魔数 (%1)，BepInEx 注入可能失败",
+                   "⚠ Encrypted/custom IL2CPP metadata magic (%1) detected; BepInEx interop may fail").arg(hexMagic);
+    }
+    if (m_engineProfile.hasAntiCheat) {
+        warns << t("⚠ 检测到反作弊组件 (%1)，注入与内存访问可能被拦截",
+                   "⚠ Anti-cheat detected (%1); injection and memory access may be blocked").arg(m_engineProfile.antiCheatName);
+    }
+    if (warns.isEmpty() && !m_engineProfile.warning.isEmpty()) {
+        warns << QStringLiteral("⚠ ") + m_engineProfile.warning;
+    }
+    setLabelText(m_warningLabel, warns.join(QLatin1Char('\n')), "warning");
+
+    updateFamilyOptionsUi();
     updateSavePanel(exePath);
+    emit engineDetected(m_engineProfile);
 }
 
 bool GameLauncherWidget::startGameProcess(const QString &program, const QString &workDir, qint64 *pid)
@@ -434,7 +582,12 @@ bool GameLauncherWidget::startGameProcess(const QString &program, const QString 
     QProcess process;
     process.setProgram(program);
     // 独占全屏失焦必定最小化：全屏改用无边框窗口（Unity 命令行参数，仅全屏时生效，窗口化不受影响）
-    process.setArguments({QStringLiteral("-window-mode"), QStringLiteral("borderless")});
+    QStringList launchArgs{QStringLiteral("-window-mode"), QStringLiteral("borderless")};
+    // BepInEx 6 原生识别 --enable-console false，避免首启 BepInEx.cfg 尚未生成时黑框闪烁
+    if (m_session.runtime == QLatin1String("il2cpp")) {
+        launchArgs << QStringLiteral("--enable-console") << QStringLiteral("false");
+    }
+    process.setArguments(launchArgs);
     process.setWorkingDirectory(workDir);
     process.setProcessEnvironment(environment);
     process.setStandardInputFile(QProcess::nullDevice());
@@ -452,6 +605,13 @@ void GameLauncherWidget::newControlIdentity(bool il2cpp)
         + "/runtime/" + m_session.sessionId + ".json";
 }
 
+void GameLauncherWidget::updateNonUnityPid(qint64 newPid)
+{
+    if (newPid <= 0 || m_engineProfile.family == engine::RuntimeFamily::Unity) return;
+    m_pid = newPid;
+    m_session.pid = newPid;
+}
+
 void GameLauncherWidget::trackPlayingSession()
 {
     const auto session = m_session;
@@ -461,17 +621,26 @@ void GameLauncherWidget::trackPlayingSession()
     syncRepairButtons();
     emit translationSessionStarted(session.sessionId, session.pid, m_launchTranslationEnabled, m_launchXuat);
     auto *timer = new QTimer(this);
-    auto processHandle = std::shared_ptr<void>(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(session.pid)),
-        [](void *handle) { if (handle) CloseHandle(handle); });
+    auto trackedPid = std::make_shared<qint64>(session.pid);
+    auto processHandle = std::make_shared<std::shared_ptr<void>>(
+        std::shared_ptr<void>(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(session.pid)),
+                              [](void *handle) { if (handle) CloseHandle(handle); }));
     timer->setInterval(500);
-    connect(timer, &QTimer::timeout, this, [this, timer, session, handshake, processHandle, runningDir] {
-        const bool alive = processHandle ? WaitForSingleObject(processHandle.get(), 0) == WAIT_TIMEOUT : isProcessAlive(session.pid);
+    connect(timer, &QTimer::timeout, this, [this, timer, session, handshake, trackedPid, processHandle, runningDir] {
+        // Legacy NW.js fallback may restart the game process under the same sessionId
+        if (m_session.sessionId == session.sessionId && m_pid > 0 && m_pid != *trackedPid) {
+            *trackedPid = m_pid;
+            *processHandle = std::shared_ptr<void>(
+                OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(m_pid)),
+                [](void *handle) { if (handle) CloseHandle(handle); });
+        }
+        const bool alive = (*processHandle) ? WaitForSingleObject(processHandle->get(), 0) == WAIT_TIMEOUT : isProcessAlive(*trackedPid);
         if (alive) return;
         timer->stop();
         if (--m_runningDirs[runningDir] <= 0) m_runningDirs.remove(runningDir);
         syncRepairButtons();
-        emit gameSessionEnded(session.sessionId, session.pid);
-        QFile::remove(handshake);
+        emit gameSessionEnded(session.sessionId, *trackedPid);
+        if (!handshake.isEmpty()) QFile::remove(handshake);
         timer->deleteLater();
     });
     timer->start();
@@ -573,13 +742,18 @@ void GameLauncherWidget::prepareGame(const QString &exePath)
     if (m_busy) return;
     m_exePath = QDir::toNativeSeparators(exePath);
     refreshDropLabel();
-    updateEngineLabel(m_exePath); // 内部含 validate 提示与存档面板刷新
+    updateEngineLabel(m_exePath); // 内部含引擎检测、控件适配与存档面板刷新
     updateDeployStatus();
-    if (validateGameExe(m_exePath))
-        showStatus("检测完成，确认部署选项后点击「启动游戏」", "Check done. Review the components, then press Launch game");
-    else {
-        showStatus(QString(), QString()); // 拖放区下方已有「✘ 不是 Unity 游戏」，状态行不留上一款游戏的文案
-        showToast(this, t("不是 Unity 游戏", "Not a Unity game"), true);
+    if (m_engineProfile.isValid()) {
+        if (m_engineProfile.family == engine::RuntimeFamily::NativeMemory)
+            showStatus("检测完成，点击「启动游戏」直接启动并跟踪进程",
+                       "Check done. Press Launch game to start and track the process");
+        else
+            showStatus("检测完成，确认部署选项后点击「启动游戏」",
+                       "Check done. Review the components, then press Launch game");
+    } else {
+        showStatus(QString(), QString()); // 拖放区下方已有「✘ 无效的游戏文件」，状态行不留上一款游戏的文案
+        showToast(this, t("无效的游戏文件", "Invalid game file"), true);
     }
 }
 
@@ -604,16 +778,18 @@ static QString incompatiblePrompt(bool bepinex, QString version, int lang)
 void GameLauncherWidget::updateDeployStatus()
 {
     const QString gameDir = QFileInfo(m_exePath).absolutePath();
-    const bool valid = !m_exePath.isEmpty() && validateGameExe(m_exePath);
-    const bool deployed[4] = {deployment::isBepInExDeployed(gameDir), deployment::isXuatDeployed(gameDir),
-                              deployment::isDemosaicDeployed(gameDir), deployment::isCheatDeployed(gameDir)};
+    const bool validUnity = !m_exePath.isEmpty() && m_engineProfile.family == engine::RuntimeFamily::Unity;
+    const bool deployed[4] = {validUnity && deployment::isBepInExDeployed(gameDir),
+                              validUnity && deployment::isXuatDeployed(gameDir),
+                              validUnity && deployment::isDemosaicDeployed(gameDir),
+                              validUnity && deployment::isCheatDeployed(gameDir)};
     QString versions[2];
-    const bool incompatible[2] = {valid && deployment::bepinexInstall(gameDir, &versions[0]) == deployment::Install::Incompatible,
-                                  valid && deployment::xuatInstall(gameDir, &versions[1]) == deployment::Install::Incompatible};
+    const bool incompatible[2] = {validUnity && deployment::bepinexInstall(gameDir, &versions[0]) == deployment::Install::Incompatible,
+                                  validUnity && deployment::xuatInstall(gameDir, &versions[1]) == deployment::Install::Incompatible};
     for (int i = 0; i < 4; ++i) {
         // 未部署不必额外说明：卡片下方脚注已写明勾选项启动时自动部署
         const bool bad = i < 2 && incompatible[i];
-        setLabelText(m_deployState[i], !valid ? QString() : bad ? t("✘ 不兼容", "✘ Incompatible")
+        setLabelText(m_deployState[i], !validUnity ? QString() : bad ? t("✘ 不兼容", "✘ Incompatible")
                                        : deployed[i] ? t("✔ 已部署", "✔ Deployed") : t("✘ 未部署", "✘ Not deployed"),
                      bad ? "danger" : deployed[i] ? "success" : "secondary");
     }
@@ -624,13 +800,13 @@ void GameLauncherWidget::updateDeployStatus()
     }
     syncRepairButtons();
 
-    // 模块行：只列当前运行时可选模块；勾选按游戏记忆（缺键 = 运行时默认），改动即写回
+    // 模块行：只列当前 Unity 运行时可选模块；勾选按游戏记忆（缺键 = 运行时默认），改动即写回
     qDeleteAll(m_demosaicModules->findChildren<QCheckBox *>());
-    m_demosaicModules->setVisible(valid);
-    if (!valid) return;
-    const bool il2cpp = deployment::isIl2CppGame(gameDir);
+    m_demosaicModules->setVisible(validUnity);
+    if (!validUnity) return;
+    const bool il2cpp = (m_engineProfile.kind == engine::EngineKind::UnityIl2Cpp) || deployment::isIl2CppGame(gameDir);
     const QHash<QString, QString> tips {
-        {"DumbRenderer", il2cpp ? t("IL2CPP 游戏用的首选版本，需 BepInEx 6", "IL2CPP build of the first pick; needs BepInEx 6.")
+        {"DumbRenderer", il2cpp ? t("安全只读版（IL2CPP）：按名称禁用独立马赛克对象，不克隆材质", "Safe read-only build (IL2CPP): disables separate mosaic objects without cloning materials.")
                                 : t("首选：禁用独立的马赛克对象，适用面最广", "First pick: disables separate mosaic objects; widest compatibility.")},
         {"CombinedMesh", t("马赛克并入身体网格时用，按材质隐藏", "For mosaics merged into the body mesh; hides by material.")},
         {"MaterialReplace", t("更智能的替换，部分 Live2D 游戏可用", "Smarter replacement; helps some Live2D games.")},
@@ -664,26 +840,50 @@ QStringList GameLauncherWidget::selectedDemosaicModules() const
 QJsonObject GameLauncherWidget::deployState() const
 {
     const QString gameDir = QFileInfo(m_exePath).absolutePath();
-    const bool valid = !m_exePath.isEmpty() && validateGameExe(m_exePath);
-    const bool il2cpp = valid && deployment::isIl2CppGame(gameDir);
+    const bool profileMatches = !m_exePath.isEmpty()
+        && !m_engineProfile.targetPath.isEmpty()
+        && QDir::cleanPath(m_engineProfile.targetPath)
+               .compare(QDir::cleanPath(QFileInfo(m_exePath).absoluteFilePath()), Qt::CaseInsensitive) == 0;
+    const engine::EngineProfile profile = m_exePath.isEmpty()
+                                              ? engine::EngineProfile{}
+                                              : (profileMatches ? m_engineProfile : engine::detect(m_exePath));
+    const bool validTarget = !m_exePath.isEmpty() && profile.isValid();
+    const bool validUnity = validTarget && profile.family == engine::RuntimeFamily::Unity;
+    const bool il2cpp = validUnity && (profile.kind == engine::EngineKind::UnityIl2Cpp || deployment::isIl2CppGame(gameDir));
     const QJsonObject options{{"bepinex", m_chkBepInEx->isChecked()}, {"xuat", m_chkXUAT->isChecked()},
                               {"demosaic", m_chkDemosaic->isChecked()}, {"cheat", m_chkCheat->isChecked()}};
-    const QJsonObject deployed{{"bepinex", valid && deployment::isBepInExDeployed(gameDir)}, {"xuat", valid && deployment::isXuatDeployed(gameDir)},
-                               {"demosaic", valid && deployment::isDemosaicDeployed(gameDir)}, {"cheat", valid && deployment::isCheatDeployed(gameDir)}};
+    const QJsonObject deployed{{"bepinex", validUnity && deployment::isBepInExDeployed(gameDir)},
+                               {"xuat", validUnity && deployment::isXuatDeployed(gameDir)},
+                               {"demosaic", validUnity && deployment::isDemosaicDeployed(gameDir)},
+                               {"cheat", validUnity && deployment::isCheatDeployed(gameDir)}};
     // 只读标志：已装不兼容版本 / 有可还原的备份（一键清理、还原只由用户在启动页点按钮）
-    const QJsonObject incompatible{{"bepinex", valid && deployment::bepinexInstall(gameDir) == deployment::Install::Incompatible},
-                                   {"xuat", valid && deployment::xuatInstall(gameDir) == deployment::Install::Incompatible}};
+    const QJsonObject incompatible{{"bepinex", validUnity && deployment::bepinexInstall(gameDir) == deployment::Install::Incompatible},
+                                   {"xuat", validUnity && deployment::xuatInstall(gameDir) == deployment::Install::Incompatible}};
+    const QString engineStr = !validTarget ? QString()
+                                           : (validUnity ? QStringLiteral("Unity") : profile.displayName);
+    const QString runtimeStr = !validTarget ? QString()
+                                            : (validUnity ? (il2cpp ? QStringLiteral("il2cpp") : QStringLiteral("mono")) : profile.kindId);
     return {{"options", options}, {"deployed", deployed}, {"incompatible", incompatible},
-            {"backup", valid && QFile::exists(deployment::backupDir(gameDir) + "/manifest.json")},
-            {"restorePoints", valid ? int(deployment::restorePoints(gameDir).size()) : 0},
+            {"backup", validTarget && QFile::exists(deployment::backupDir(gameDir) + "/manifest.json")},
+            {"restorePoints", validTarget ? int(deployment::restorePoints(gameDir).size()) : 0},
             {"demosaicModules", QJsonObject{{"current", QJsonArray::fromStringList(selectedDemosaicModules())},
-                                            {"available", QJsonArray::fromStringList(valid ? deployment::demosaicModules(il2cpp) : QStringList{})}}},
-            {"engine", valid ? "Unity" : ""}, {"runtime", valid ? (il2cpp ? "il2cpp" : "mono") : ""}};
+                                            {"available", QJsonArray::fromStringList(validUnity ? deployment::demosaicModules(il2cpp) : QStringList{})}}},
+            {"cheatRue", m_chkRue && m_chkRue->isChecked()},
+            {"engine", engineStr},
+            {"runtime", runtimeStr},
+            {"engineKind", validTarget ? profile.kindId : QString()},
+            {"runtimeFamily", validTarget ? engine::familyKey(profile.family) : QString()},
+            {"engineVersion", validTarget ? profile.engineVersion : QString()},
+            {"il2cppMetadataVersion", validTarget ? profile.il2cppMetadataVersion : 0},
+            {"encryptedIl2CppMetadata", validTarget && profile.encryptedIl2CppMetadata},
+            {"hasAntiCheat", validTarget && profile.hasAntiCheat},
+            {"warning", validTarget ? profile.warning : QString()}};
 }
 
 void GameLauncherWidget::setDeployOption(const QString &component, bool on)
 {
-    const QHash<QString, QCheckBox *> switches{{"bepinex", m_chkBepInEx}, {"xuat", m_chkXUAT}, {"demosaic", m_chkDemosaic}, {"cheat", m_chkCheat}};
+    const QHash<QString, QCheckBox *> switches{
+        {"bepinex", m_chkBepInEx}, {"xuat", m_chkXUAT}, {"demosaic", m_chkDemosaic}, {"cheat", m_chkCheat}, {"rue", m_chkRue}};
     if (QCheckBox *box = switches.value(component)) box->setChecked(on);
 }
 
@@ -721,18 +921,147 @@ static void formatInjectionFailure(const deployment::InjectionFailure &failure, 
     }
 }
 
+void GameLauncherWidget::launchNonUnityGame(const engine::EngineProfile &profile)
+{
+    const QString gameDir = profile.gameDir;
+    m_launchXuat = false;
+    emit aboutToLaunch(gameDir, false); // 保存 UI 配置并同步 m_launchConfig，但不触发 Unity XUAT ini 写入
+    const bool supportsLiveTranslation = (profile.family == engine::RuntimeFamily::WebCdp
+                                       || profile.family == engine::RuntimeFamily::RenPy);
+    m_launchTranslationEnabled = supportsLiveTranslation && m_chkXUAT->isChecked() && m_launchConfig.translation_enabled;
+
+    m_busy = true;
+    m_phase = Phase::Deploy;
+    m_startBtn->setEnabled(false);
+    if (m_launchTranslationEnabled && m_beforeLaunchHook) {
+        QPointer<GameLauncherWidget> self(this);
+        const BeforeLaunchHook hook = m_beforeLaunchHook;
+        const AppConfig hookConfig = m_launchConfig;
+        QString hookErrZh;
+        QString hookErrEn;
+        const bool hookOk = hook(hookConfig, &hookErrZh, &hookErrEn, [self](const QString &zh, const QString &en) {
+            if (!self) return;
+            self->showStatus(zh, en);
+            QApplication::processEvents();
+        });
+        if (!self) return;
+        if (!hookOk) {
+            m_busy = false;
+            m_startBtn->setEnabled(true);
+            syncRepairButtons();
+            if (!hookErrZh.isEmpty() || !hookErrEn.isEmpty())
+                reportFailure(hookErrZh, hookErrEn);
+            return;
+        }
+    }
+
+    m_phase = Phase::Playing;
+    m_launchPath = profile.targetPath;
+    m_ticks = 0;
+    m_launchStartedUtc = QDateTime::currentDateTimeUtc();
+    m_injectionFailureReported = false;
+    m_chainloaderConfirmed = true; // 非 Unity 游戏不走 BepInEx 日志诊断
+    m_handshakePath.clear();
+    m_session = {QUuid::createUuid().toString(QUuid::WithoutBraces), 0, profile.kindId, 0,
+                 QUuid::createUuid().toString(QUuid::WithoutBraces) + QUuid::createUuid().toString(QUuid::WithoutBraces)};
+    m_translationToken = QUuid::createUuid().toString(QUuid::WithoutBraces) + QUuid::createUuid().toString(QUuid::WithoutBraces);
+
+    qint64 pid = 0;
+    if (m_nonUnityLaunchHandler) {
+        QString errZh, errEn;
+        const bool ok = m_nonUnityLaunchHandler(profile, m_chkXUAT->isChecked(), m_chkDemosaic->isChecked(), &pid, &errZh, &errEn);
+        if (!ok) {
+            m_busy = false;
+            m_phase = Phase::Deploy;
+            m_pid = 0;
+            m_startBtn->setEnabled(true);
+            syncRepairButtons();
+            if (errZh.isEmpty() && errEn.isEmpty()) {
+                errZh = QStringLiteral("游戏启动失败（无法执行 %1）").arg(m_exePath);
+                errEn = QStringLiteral("The game did not start (could not run %1)").arg(m_exePath);
+            }
+            reportFailure(errZh, errEn);
+            return;
+        }
+    } else if (profile.kind == engine::EngineKind::HtmlWeb) {
+        if (!QDesktopServices::openUrl(QUrl::fromLocalFile(profile.targetPath))) {
+            m_busy = false;
+            m_phase = Phase::Deploy;
+            m_pid = 0;
+            m_startBtn->setEnabled(true);
+            syncRepairButtons();
+            reportFailure(QStringLiteral("无法在浏览器中打开 HTML 游戏（%1）").arg(m_exePath),
+                          QStringLiteral("Could not open HTML game in browser (%1)").arg(m_exePath));
+            return;
+        }
+    } else {
+        QProcess process;
+        process.setProgram(profile.targetPath);
+        process.setWorkingDirectory(gameDir);
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        deployment::applyProxyEnvironment(env, m_launchConfig);
+        process.setProcessEnvironment(env);
+        process.setStandardInputFile(QProcess::nullDevice());
+        process.setStandardOutputFile(QProcess::nullDevice());
+        process.setStandardErrorFile(QProcess::nullDevice());
+        if (!process.startDetached(&pid)) {
+            m_busy = false;
+            m_phase = Phase::Deploy;
+            m_pid = 0;
+            m_startBtn->setEnabled(true);
+            syncRepairButtons();
+            reportFailure(QStringLiteral("游戏启动失败（无法执行 %1）").arg(m_exePath),
+                          QStringLiteral("The game did not start (could not run %1)").arg(m_exePath));
+            return;
+        }
+    }
+
+    m_pid = pid;
+    m_session.pid = m_pid;
+    if (m_pid <= 0) {
+        m_busy = false;
+        m_phase = Phase::Deploy;
+        m_startBtn->setEnabled(true);
+        syncRepairButtons();
+        LogManager::instance().addLog(t("已打开游戏: %1 [%2]", "Opened game: %1 [%2]").arg(m_exePath, profile.displayName));
+        showStatus(QStringLiteral("已打开 %1").arg(profile.displayName),
+                   QStringLiteral("Opened %1").arg(profile.displayName));
+        emit nonUnityGameLaunched(profile, 0);
+        emit gameLaunched();
+        return;
+    }
+
+    LogManager::instance().addLog(t("游戏已启动: %1 [%2] (pid %3)", "Game started: %1 [%2] (pid %3)")
+                                      .arg(m_exePath, profile.displayName)
+                                      .arg(m_pid));
+    showStatus(QStringLiteral("游戏运行中（%1 · pid %2）——关闭游戏后此处自动复位；可直接拖入新游戏切换")
+                   .arg(profile.displayName)
+                   .arg(m_pid),
+               QStringLiteral("Game running (%1 · pid %2). This page resets when it closes; drop another game to switch")
+                   .arg(profile.displayName)
+                   .arg(m_pid));
+    emit nonUnityGameLaunched(profile, m_pid);
+    emit gameLaunched();
+    trackPlayingSession();
+    ensurePollConnected();
+    m_pollTimer.start(2000);
+}
+
 void GameLauncherWidget::launchGame(const QString &exePath)
 {
     releasePolling();
     if (m_busy) return;
     prepareGame(exePath); // 同步路径显示/引擎检测/部署状态（含非法路径提示）
 
-    if (!validateGameExe(m_exePath)) { // 功能必需的最小判定（无 *_Data 则无法定位游戏）
-        // 界面上只有拖放区下方那一行「✘ 不是 Unity 游戏」；详细原因进运行日志并报告失败
-        const QString reason = t("不是有效的 Unity 游戏主程序（同目录需存在 *_Data 文件夹）",
-                                 "Not a Unity game executable (a *_Data folder must sit next to it)");
+    if (!m_engineProfile.isValid()) {
+        const QString reason = t("无效的游戏文件（请选择有效的 .exe、.html 或 .htm 游戏文件）",
+                                 "Invalid game file (please pick a valid .exe, .html, or .htm game file)");
         LogManager::instance().addLog("❌ " + reason);
         emit launchFailed(reason);
+        return;
+    }
+    if (m_engineProfile.family != engine::RuntimeFamily::Unity) {
+        launchNonUnityGame(m_engineProfile);
         return;
     }
     const QString gameDir = QFileInfo(m_exePath).absolutePath();
@@ -818,11 +1147,22 @@ void GameLauncherWidget::launchGame(const QString &exePath)
             unityVer = deployment::detectUnityVersion(gameDir);
             metadataVer = deployment::detectIl2CppMetadataVersion(gameDir);
             if (metadataVer >= 107) {
-                const QString zh = QStringLiteral("检测到 IL2CPP Metadata v%1（≥ 107），当前 BepInEx 6 / Cpp2IL 可能尚未完全支持此版本；将继续尝试启动，如失败请查看 BepInEx 日志").arg(metadataVer);
-                const QString en = QStringLiteral("Detected IL2CPP metadata v%1 (>= 107), which current BepInEx 6 / Cpp2IL may not fully support yet; continuing launch — check the BepInEx log if it fails").arg(metadataVer);
-                LogManager::instance().addLog(QStringLiteral("⚠ ") + (m_lang == 1 ? zh : en));
-                showStatus(zh, en, "secondary");
-                QApplication::processEvents();
+                // TEMPORARY_UPSTREAM_PATCH: remove when BepInEx BE merges BepInEx#1434 + Il2CppInterop#292/#297
+                QString patchErr;
+                bool patchApplied = false;
+                if (!deployment::ensureIl2CppMetadataCompatPatch(gameDir, metadataVer, &patchErr, &patchApplied)) {
+                    if (!patchErr.isEmpty()) {
+                        LogManager::instance().addLog(QStringLiteral("⚠ ") + patchErr);
+                        showStatus(patchErr, patchErr, "secondary");
+                        QApplication::processEvents();
+                    }
+                } else if (patchApplied) {
+                    const QString zh = QStringLiteral("已应用 Unity 6000.5+ (Metadata v%1) 临时兼容补丁").arg(metadataVer);
+                    const QString en = QStringLiteral("Applied temporary Unity 6000.5+ (Metadata v%1) compatibility patch").arg(metadataVer);
+                    LogManager::instance().addLog(m_lang == 1 ? zh : en);
+                    showStatus(zh, en, "secondary");
+                    QApplication::processEvents();
+                }
             }
             deployment::ensureIl2CppUnityLibs(gameDir, unityVer, [](const QString &msg) {
                 LogManager::instance().addLog(QStringLiteral("⚠ ") + msg);
@@ -842,9 +1182,10 @@ void GameLauncherWidget::launchGame(const QString &exePath)
             : deployment::ensureDemosaicIl2Cpp(gameDir, m_chkDemosaic->isChecked() ? selectedDemosaicModules() : QStringList{}, &err))) goto fail;
     if (m_chkCheat->isChecked()) {
         stepLabel("作弊支持", "cheat support");
+        const bool includeRue = m_chkRue && m_chkRue->isChecked();
         if (injector == deployment::Injector::Mono) {
-            if (!deployment::ensureCheatSupport(gameDir, &err)) goto fail;
-        } else if (!deployment::ensureCheatSupportIl2Cpp(gameDir, &err)) goto fail;
+            if (!deployment::ensureCheatSupport(gameDir, &err, includeRue)) goto fail;
+        } else if (!deployment::ensureCheatSupportIl2Cpp(gameDir, &err, includeRue)) goto fail;
     }
 
     if ((m_chkXUAT->isChecked() || m_chkCheat->isChecked()) && !deployment::ensureBridge(gameDir, injector == deployment::Injector::Il2Cpp, &err)) goto fail;
@@ -897,13 +1238,29 @@ void GameLauncherWidget::launchGame(const QString &exePath)
     emit gameLaunched();
     if (m_phase == Phase::Playing) trackPlayingSession();
 
-    if (!m_pollConnected) { // 仅连接一次：launchGame 可能被多次调用（重复连接会导致重复拉起）
-        m_pollConnected = true;
+    ensurePollConnected();
+    m_pollTimer.start(2000);
+    return;
+
+fail:
+    finishRestorePoint(); // 部分步骤可能已完成：已做的改动照样留还原点
+    m_busy = false;
+    m_startBtn->setEnabled(true);
+    updateDeployStatus(); // 部分步骤可能已完成
+    reportFailure(QString("部署失败: %1").arg(err), QString("Install failed: %1").arg(err));
+    showToast(this, m_statusText[m_lang], true); // 含备份失败（拒绝覆盖无法备份的文件）
+}
+
+void GameLauncherWidget::ensurePollConnected()
+{
+    if (m_pollConnected) return; // 仅连接一次：launchGame 可能被多次调用（重复连接会导致重复拉起）
+    m_pollConnected = true;
     connect(&m_pollTimer, &QTimer::timeout, this, [this](){
         const bool alive = isProcessAlive(m_pid);
         const QString gameDir = QFileInfo(m_exePath).absolutePath();
+        const bool isUnity = (m_engineProfile.family == engine::RuntimeFamily::Unity);
 
-        if (m_phase == Phase::InteropFirstRun) {
+        if (isUnity && m_phase == Phase::InteropFirstRun) {
             ++m_ticks;
             if (deployment::interopGenerated(gameDir)) {
                 // 组件生成完成：结束第一次进程，自动二次启动（注入完整生效）
@@ -973,8 +1330,8 @@ void GameLauncherWidget::launchGame(const QString &exePath)
             return;
         }
 
-        // Playing：存活轮询 + 确认注入成功前（最多 60 秒）顺带验证注入状态与实时失败诊断
-        if (alive && !m_injectionFailureReported && !m_chainloaderConfirmed && m_ticks <= 30) {
+        // Playing：Unity 存活轮询 + 确认注入成功前（最多 60 秒）顺带验证注入状态与实时失败诊断
+        if (isUnity && alive && !m_injectionFailureReported && !m_chainloaderConfirmed && m_ticks <= 30) {
             if (deployment::chainloaderSucceeded(gameDir, m_launchStartedUtc)) {
                 m_chainloaderConfirmed = true;
             } else {
@@ -1009,34 +1366,27 @@ void GameLauncherWidget::launchGame(const QString &exePath)
             updateEngineLabel(m_exePath);
             updateDeployStatus(); // 游戏退出：按磁盘重读部署状态
             m_handshakeTimer.stop();
-            QFile::remove(m_handshakePath);
+            if (!m_handshakePath.isEmpty()) QFile::remove(m_handshakePath);
             m_session = GameSession{};
-            const bool confirmed = m_chainloaderConfirmed || deployment::chainloaderSucceeded(gameDir, m_launchStartedUtc);
-            const deployment::InjectionFailure failure = (m_injectionFailureReported || confirmed)
-                                                             ? deployment::InjectionFailure{}
-                                                             : deployment::inspectInjectionFailure(gameDir, m_launchStartedUtc);
-            if (failure.kind != deployment::InjectionFailureKind::None) {
-                m_injectionFailureReported = true;
-                QString zh, en;
-                formatInjectionFailure(failure, &zh, &en);
-                reportFailure(zh, en);
+            if (isUnity) {
+                const bool confirmed = m_chainloaderConfirmed || deployment::chainloaderSucceeded(gameDir, m_launchStartedUtc);
+                const deployment::InjectionFailure failure = (m_injectionFailureReported || confirmed)
+                                                                 ? deployment::InjectionFailure{}
+                                                                 : deployment::inspectInjectionFailure(gameDir, m_launchStartedUtc);
+                if (failure.kind != deployment::InjectionFailureKind::None) {
+                    m_injectionFailureReported = true;
+                    QString zh, en;
+                    formatInjectionFailure(failure, &zh, &en);
+                    reportFailure(zh, en);
+                } else {
+                    showStatus("游戏已退出", "The game has closed");
+                }
             } else {
                 showStatus("游戏已退出", "The game has closed");
             }
             emit gameFinished(0);
         }
     });
-    }
-    m_pollTimer.start(2000);
-    return;
-
-fail:
-    finishRestorePoint(); // 部分步骤可能已完成：已做的改动照样留还原点
-    m_busy = false;
-    m_startBtn->setEnabled(true);
-    updateDeployStatus(); // 部分步骤可能已完成
-    reportFailure(QString("部署失败: %1").arg(err), QString("Install failed: %1").arg(err));
-    showToast(this, m_statusText[m_lang], true); // 含备份失败（拒绝覆盖无法备份的文件）
 }
 
 void GameLauncherWidget::dragEnterEvent(QDragEnterEvent *event)
@@ -1050,8 +1400,11 @@ void GameLauncherWidget::dropEvent(QDropEvent *event)
     const QList<QUrl> urls = event->mimeData()->urls();
     if (urls.isEmpty()) return;
     const QString path = urls.first().toLocalFile();
-    if (!path.endsWith(".exe", Qt::CaseInsensitive)) {
-        showStatus("请拖入 .exe 文件", "Please drop an .exe file", "danger");
+    const bool supportedExt = path.endsWith(".exe", Qt::CaseInsensitive)
+                           || path.endsWith(".html", Qt::CaseInsensitive)
+                           || path.endsWith(".htm", Qt::CaseInsensitive);
+    if (!supportedExt) {
+        showStatus("请拖入 .exe 或 .html 文件", "Please drop an .exe or .html file", "danger");
         return;
     }
     prepareGame(path); // 拖入仅检测；点「启动游戏」才部署并启动

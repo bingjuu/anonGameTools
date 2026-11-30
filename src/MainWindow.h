@@ -2,6 +2,7 @@
 // anonGameTools 主窗口：启动 / 设置 / 运行日志三页。实现分在
 // MainWindow.cpp（窗口骨架、配置与界面互转、服务启停、测试与拉取模型、右键菜单）、
 // MainWindowSettings.cpp（设置页各分区与中英文案）、MainWindowGlossary.cpp（术语表）
+#include "EngineDetector.h"
 #include "LlmApi.h"
 #include "LoadingOverlay.h"
 #include "LocalModelServer.h"
@@ -28,13 +29,16 @@ class CheatCenterWindow;
 class CollapsibleSection;
 class GameLauncherWidget;
 class GameSessionCoordinator;
+class MemoryCheatEngine;
 class QScrollArea;
 class QStackedWidget;
 class QTabWidget;
 class QTimer;
 class QVBoxLayout;
+class RenPyBridge;
 class SwitchCheckBox;
 class UpdateChecker;
+class WebCdpBridge;
 
 class MainWindow : public QMainWindow
 {
@@ -46,6 +50,8 @@ public:
 
     [[nodiscard]] TranslationServer *getServer() const { return server; }
     [[nodiscard]] LocalModelServer *localModelServer() const { return m_localModel; }
+    [[nodiscard]] WebCdpBridge *webCdpBridge() const { return m_webCdpBridge; }
+    [[nodiscard]] RenPyBridge *renPyBridge() const { return m_renPyBridge; }
     void setUpdateBaseUrl(const QString &url); // 测试注入更新检查地址
     // 当前界面上的全部设置（界面没有的键取 config.ini 现值）
     AppConfig getUiConfig() const;
@@ -97,6 +103,14 @@ private:
     void buildGeneralSection(QVBoxLayout *contentLayout);
     QWidget *buildLogTab(QTabWidget *tabs);
     void wireSessionSignals();
+    bool launchNonUnityGame(const engine::EngineProfile &profile,
+                            bool translationEnabled,
+                            bool demosaicEnabled,
+                            qint64 *pidOut,
+                            QString *errZh,
+                            QString *errEn);
+    void cleanupWebCdpSession();
+    void cleanupRenPySession();
     void wireLiveConfigPush();
     void setSpeedHotkeys(bool enabled); // Ruling 24：会话打开期间注册 Ctrl+Alt+↑/↓/0，失败静默
 
@@ -132,6 +146,15 @@ private:
     TranslationServer *server = nullptr;
     LocalModelServer *m_localModel = nullptr;
     GameSessionCoordinator *m_sessions = nullptr;
+    MemoryCheatEngine *m_memCheat = nullptr;
+    WebCdpBridge *m_webCdpBridge = nullptr;
+    QString m_webCdpPatchedGameDir;
+    QString m_webCdpPatchedBackup;
+    quint64 m_webCdpLaunchGen = 0;
+    RenPyBridge *m_renPyBridge = nullptr;
+    QString m_renPyGameDir;
+    QString m_renPyHandshakePath;
+    QString m_renPyTranslationSessionId;
     QNetworkAccessManager m_network; // 拉取模型与测试连接共用
 
     // 连通性测试：每把密钥一条请求，overlay 在整轮期间转圈（翻译与 Agent 模型行各自的「测试」）；
@@ -152,6 +175,7 @@ private:
     AgentPage *m_agentPage = nullptr;        // 「Unity Agent」标签：建窗时创建一次，跨游戏会话保留
     QStackedWidget *m_launchStack = nullptr; // 「启动」标签：0 = 启动器滚动区，握手后为游戏控制台（此时标签读「控制」）
     QScrollArea *m_launcherScroll = nullptr;
+    engine::EngineProfile m_activeEngineProfile;
 
     // —— 设置页滚动与视觉锚点：异步状态/折叠/更新流程后恢复用户正在看的位置与焦点；用户主动滚动会取消恢复 ——
     void captureSettingsAnchor();

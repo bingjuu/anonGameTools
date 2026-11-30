@@ -20,7 +20,7 @@ Want god mode, a puzzle answer or better drop rates? Just ask the Unity Agent.
 
 Get it from [Releases](https://github.com/bingjuu/anonGameTools/releases). Both packages contain the same program; pick one:
 
-| | Portable `anonGameTools-windows-x64-v1.0.4.zip` | Installer `anonGameTools-Setup-1.0.4.exe` |
+| | Portable `anonGameTools-windows-x64-v1.1.0.zip` | Installer `anonGameTools-Setup-1.1.0.exe` |
 |---|---|---|
 | How | Unzip to any writable folder and run `anonGameTools.exe` | Run it; no admin rights needed, installs to `%LOCALAPPDATA%\Programs\anonGameTools` by default |
 | Best for | A USB stick, a folder of your choice, no registry entries | A Start menu entry and uninstalling from Apps & features |
@@ -31,8 +31,8 @@ Either way, Settings → General → About → Check for updates upgrades in pla
 **Requirements**
 
 - Windows 10 (1809 or later) or Windows 11, x64. The Qt and VC++ runtimes are included
-- A Unity game, Mono or IL2CPP, 32 or 64 bit
-- An LLM endpoint for translation and the Unity Agent (a cloud service or a local model)
+- Unity games (Mono or IL2CPP, 32 or 64 bit, including Unity 6000.6 v108 compatibility) as well as Web / RPG Maker MV & MZ / Twine HTML / Ren'Py / Native Memory (Godot, Unreal, KiriKiri, WOLF, GameMaker, etc.) games
+- An LLM endpoint for translation and the conversational Agent (cloud service or built-in local model)
 
 ## Unity Agent
 
@@ -74,7 +74,8 @@ Ask in plain words and it looks into the running game and changes it for you. Wi
 
 ## Features
 
-- **One-click inject and launch**: detects Mono / IL2CPP, installs the components you ticked and starts the game. On an IL2CPP game's first launch it generates the interop assemblies, then restarts into the game by itself.
+- **Multi-engine native support (new in v1.1.0)**: unified 20+ engine fingerprint detector and launcher. Alongside Unity (with Unity 6000.6 MetadataVer 108 compatibility and a native IL2CPP C API runtime), adds Web/Chromium CDP bridging (RPG Maker MV/MZ, Twine/SugarCube HTML, TyranoBuilder, Electron), Ren'Py 7/8 lightweight bridging, and a native C++ memory & hardware-breakpoint code-patching engine (covering Godot, Unreal, KiriKiri, WOLF, GameMaker, and more).
+- **One-click inject & low-overhead FPS mode**: detects Mono / IL2CPP, hides the BepInEx console window by default, and makes RuntimeUnityEditor optional (off by default) to eliminate baseline per-frame overhead. On an IL2CPP game's first launch it generates interop assemblies and restarts automatically.
 - **Live LLM translation**: XUnity.AutoTranslator talks to your own model through Chat Completions, Responses, Anthropic Messages or Gemini, with streaming, plus a glossary, an in-game dictionary and a CJK font setting.
 - **Demosaic**: pick the modules you want, on Mono and IL2CPP.
 - **Cheat tools**: RuntimeUnityEditor plus a built-in control page for game speed (Ctrl+Alt+↑ / ↓ switch presets, Ctrl+Alt+0 back to 1×), finding and editing objects, and switching translation on or off in the running game. With the Unity Agent you also get the classic cheats:
@@ -103,7 +104,7 @@ These components are not in the package: each is downloaded from its official re
 | Unity Mono | BepInEx 5.4.23.6 (LGPL-2.1), XUnity.AutoTranslator 5.6.2 + ResourceRedirector 2.1.0 (MIT), UniversalUnityDemosaics 1.7 (GPL-3.0), RuntimeUnityEditor 6.3.2 (GPL-3.0) |
 | Unity IL2CPP | BepInEx 6.0.0-be.788 (LGPL-2.1), XUnity.AutoTranslator 5.6.2 + ResourceRedirector 2.1.0 (MIT), UniversalUnityDemosaics 1.7 (GPL-3.0), Eikanya/UnityDemosaic v1.6.0 (MIT), RuntimeUnityEditor 6.3.2 (GPL-3.0) |
 
-Games that are not Unity (Unreal, RPG Maker and so on) are detected and reported; nothing is installed.
+Non-Unity games (RPG Maker MV/MZ, Twine/HTML, Ren'Py, Godot, Unreal, KiriKiri, etc.) are automatically routed by the engine detector to their matching bridge or native memory mode without installing BepInEx.
 
 </details>
 

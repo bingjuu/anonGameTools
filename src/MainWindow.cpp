@@ -11,11 +11,14 @@
 #include "GameSessionCoordinator.h"
 #include "GlossaryStore.h"
 #include "LogManager.h"
+#include "MemoryCheatEngine.h"
+#include "RenPyBridge.h"
 #include "SegmentedTabBar.h"
 #include "ShutdownDiagnostics.h"
 #include "SwitchCheckBox.h"
 #include "Theme.h"
 #include "ThemeOverlays.h"
+#include "WebCdpBridge.h"
 #include <algorithm>
 #include <memory>
 #include <utility>
@@ -33,14 +36,18 @@
 #include <QNetworkProxy>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QProcess>
+#include <QProcessEnvironment>
 #include <QSaveFile>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSignalBlocker>
 #include <QStackedWidget>
+#include <QStandardPaths>
 #include <QTabWidget>
 #include <QTimer>
 #include <QUrl>
+#include <QUuid>
 #include <QVBoxLayout>
 #include <windows.h>
 #include <shellapi.h>
@@ -97,6 +104,33 @@ MainWindow::MainWindow(QWidget *owner)
     // 翻译服务由游戏会话驱动：有开启翻译的会话即启动，最后一个结束即停止
     m_sessions = new GameSessionCoordinator(server = new TranslationServer(this), this);
     m_localModel = new LocalModelServer(this);
+    m_memCheat = new MemoryCheatEngine(this);
+    m_webCdpBridge = new WebCdpBridge(this);
+    connect(m_webCdpBridge, &WebCdpBridge::logMessage, this, [](const QString &msg) {
+        LogManager::instance().addLog(msg.toHtmlEscaped());
+    });
+    connect(m_webCdpBridge, &WebCdpBridge::connected, this, [this](const QJsonObject &caps) {
+        const QString adapter = caps.value(QStringLiteral("adapter")).toString(QStringLiteral("generic-web"));
+        const QString hint = caps.value(QStringLiteral("engineHint")).toString();
+        LogManager::instance().addLog(t("Web CDP 桥接已连接（适配器: %1 · 引擎: %2）",
+                                        "Web CDP bridge connected (adapter: %1 · engine: %2)")
+                                          .arg(adapter, hint.isEmpty() ? adapter : hint));
+    });
+    m_renPyBridge = new RenPyBridge(this);
+    connect(m_renPyBridge, &RenPyBridge::logMessage, this, [](const QString &msg) {
+        LogManager::instance().addLog(msg.toHtmlEscaped());
+    });
+    connect(m_renPyBridge, &RenPyBridge::connected, this, [this](const QJsonObject &caps) {
+        const QString pyVer = caps.value(QStringLiteral("pythonVersion")).toString(QStringLiteral("?"));
+        LogManager::instance().addLog(t("Ren'Py 桥接已连接（Python %1）",
+                                        "Ren'Py bridge connected (Python %1)")
+                                          .arg(pyVer));
+    });
+    if (const int swept = RenPyBridge::sweepPendingCleanups(); swept > 0) {
+        LogManager::instance().addLog(t("启动恢复：已清理 %1 个遗留的 Ren'Py 临时桥接脚本",
+                                        "Startup recovery: cleaned %1 leftover Ren'Py temporary bridge script(s)")
+                                          .arg(swept));
+    }
     connect(m_sessions, &GameSessionCoordinator::startServerRequested, this, &MainWindow::startService);
     connect(m_sessions, &GameSessionCoordinator::stopServerRequested, this, &MainWindow::stopService);
     connect(m_localModel, &LocalModelServer::logLine, this, [](const QString &line) {
@@ -153,6 +187,10 @@ MainWindow::MainWindow(QWidget *owner)
 
 MainWindow::~MainWindow()
 {
+    cleanupWebCdpSession();
+    cleanupRenPySession();
+    if (m_agentPage) m_agentPage->controller().shutdownSync();
+    if (m_memCheat) m_memCheat->detach();
     if (server) server->stopServer(); // 先停翻译代理线程池，排空在途请求后再停本地推理进程，最后随 QObject 树析构控件
     if (m_localModel) m_localModel->stopSync(3000);
 }
@@ -289,7 +327,10 @@ void MainWindow::buildWindow()
     m_tabs->addTab(m_agentPage, QString()); // 标签文字由 applyLanguage 设置
     connect(m_agentPage, &AgentPage::demosaicModulesChanged, m_launcher, &GameLauncherWidget::updateDeployStatus);
     m_agentPage->controller().setAppHost({[this] { return agentAppState(); },
-                                          [this](const QString &tool, const QJsonObject &args) { return applyAgentAppTool(tool, args); }});
+                                          [this](const QString &tool, const QJsonObject &args) { return applyAgentAppTool(tool, args); },
+                                          m_memCheat});
+    m_agentPage->controller().setWebCdpBridge(m_webCdpBridge);
+    m_agentPage->controller().setRenPyBridge(m_renPyBridge);
     // set_settings 卡片的键名 = 设置页该行的标签 / 开关文字（随界面语言）；Agent 分组加「Unity Agent · 」与翻译分组的同名行区分。
     // 值按页面的写法：超时按秒、语言写名称、主题写深色 / 浅色。页面上没有的键，卡片显示原键
     m_agentPage->setSettingLabel([this](const QString &key, QJsonValue &value) {
@@ -561,10 +602,16 @@ void MainWindow::wireSessionSignals()
         m_cheatCenter->openSession(session);
         m_cheatCenter->setTranslationPreference(m_launchTranslation, m_launchXuat); // 本次启动的实际值；没启用 XUAT → 本会话开关停用
         m_launchStack->setCurrentWidget(m_cheatCenter);
+        if (m_agentPage) m_agentPage->controller().setActiveEngineProfile(m_launcher->engineProfile(), session.pid);
     });
     connect(m_launcher, &GameLauncherWidget::controlSessionDetached, this, [this] {
+        cleanupWebCdpSession();
+        cleanupRenPySession();
         setSpeedHotkeys(false);
-        m_agentPage->unbindGame();
+        if (m_agentPage) {
+            m_agentPage->controller().setActiveEngineProfile(engine::EngineProfile{}, 0);
+            m_agentPage->unbindGame();
+        }
         if (m_cheatCenter) m_cheatCenter->closeSession("game-selection-changed");
         m_launchStack->setCurrentWidget(m_launcherScroll);
     });
@@ -575,16 +622,46 @@ void MainWindow::wireSessionSignals()
     connect(m_launcher, &GameLauncherWidget::gameSessionEnded, this, [this](const QString &id, qint64) {
         m_sessions->gameSessionEnded(id);
     });
+    connect(m_launcher, &GameLauncherWidget::engineDetected, this, [this](const engine::EngineProfile &profile) {
+        m_activeEngineProfile = profile;
+    });
+    m_launcher->setNonUnityLaunchHandler([this](const engine::EngineProfile &profile,
+                                                bool translationEnabled,
+                                                bool demosaicEnabled,
+                                                qint64 *pidOut,
+                                                QString *errZh,
+                                                QString *errEn) {
+        return launchNonUnityGame(profile, translationEnabled, demosaicEnabled, pidOut, errZh, errEn);
+    });
+    connect(m_launcher, &GameLauncherWidget::nonUnityGameLaunched, this, [this](const engine::EngineProfile &profile, qint64 pid) {
+        m_activeEngineProfile = profile;
+        if (m_agentPage) {
+            m_agentPage->controller().setActiveEngineProfile(profile, pid);
+        }
+        if (profile.family == engine::RuntimeFamily::NativeMemory && pid > 0) {
+            LogManager::instance().addLog(t("原生内存模式：已启动 %1 (pid %2)，已自动预附着进程，可在 Agent 中直接扫描与修改内存",
+                                            "Native memory mode: launched %1 (pid %2); pre-attached for immediate memory scan and patching in Agent")
+                                              .arg(profile.displayName)
+                                              .arg(pid));
+        }
+    });
     connect(m_launcher, &GameLauncherWidget::gameLaunched, this, [this](){
         setSpeedHotkeys(false);
         m_agentPage->unbindGame();
         if (m_cheatCenter) m_cheatCenter->closeSession("waiting-for-bridge-handshake");
         m_launchStack->setCurrentWidget(m_launcherScroll);
-        LogManager::instance().addLog(m_currentLang == 1 ? "游戏运行中，控制连接后启动页切换为游戏控制台" : "Game running; the launch tab switches to the game console after the control handshake");
+        if (m_launcher->engineProfile().family == engine::RuntimeFamily::Unity) {
+            LogManager::instance().addLog(m_currentLang == 1 ? "游戏运行中，控制连接后启动页切换为游戏控制台" : "Game running; the launch tab switches to the game console after the control handshake");
+        }
     });
     connect(m_launcher, &GameLauncherWidget::gameFinished, this, [this](int){
+        cleanupWebCdpSession();
+        cleanupRenPySession();
         setSpeedHotkeys(false);
-        m_agentPage->unbindGame();
+        if (m_agentPage) {
+            m_agentPage->controller().setActiveEngineProfile(engine::EngineProfile{}, 0);
+            m_agentPage->unbindGame();
+        }
         if (m_cheatCenter) m_cheatCenter->closeSession("game-exited");
         m_launchStack->setCurrentWidget(m_launcherScroll);
         shutdownDiagnostic("gameFinished UI callback enter");
@@ -593,6 +670,296 @@ void MainWindow::wireSessionSignals()
         LogManager::instance().addLog(m_currentLang == 1 ? "游戏已退出，正在停止翻译服务" : "Game exited, translation service stopping");
         shutdownDiagnostic("gameFinished UI callback exit");
     });
+}
+
+void MainWindow::cleanupWebCdpSession()
+{
+    ++m_webCdpLaunchGen;
+    if (m_webCdpBridge) {
+        m_webCdpBridge->detach();
+    }
+    if (!m_webCdpPatchedGameDir.isEmpty() && !m_webCdpPatchedBackup.isEmpty()) {
+        QString err;
+        if (!WebCdpBridge::restorePackageJson(m_webCdpPatchedGameDir, m_webCdpPatchedBackup, &err) && !err.isEmpty()) {
+            LogManager::instance().addLog(QStringLiteral("⚠ ") + err.toHtmlEscaped());
+        }
+        m_webCdpPatchedGameDir.clear();
+        m_webCdpPatchedBackup.clear();
+    }
+}
+
+void MainWindow::cleanupRenPySession()
+{
+    if (m_renPyBridge) {
+        m_renPyBridge->disconnectBridge();
+    }
+    if (!m_renPyGameDir.isEmpty()) {
+        const QString gameDir = m_renPyGameDir;
+        m_renPyGameDir.clear();
+        const bool cleaned = RenPyBridge::cleanupBridgeScript(gameDir);
+        if (cleaned) {
+            RenPyBridge::clearPendingCleanup(gameDir);
+        }
+        deployment::finishRestorePoint(gameDir, QStringLiteral("Ren'Py 桥接"), QStringLiteral("Ren'Py bridge"));
+    }
+    if (!m_renPyHandshakePath.isEmpty()) {
+        QFile::remove(m_renPyHandshakePath);
+        m_renPyHandshakePath.clear();
+    }
+    if (!m_renPyTranslationSessionId.isEmpty()) {
+        if (m_sessions) {
+            m_sessions->gameSessionEnded(m_renPyTranslationSessionId);
+        }
+        m_renPyTranslationSessionId.clear();
+    }
+}
+
+bool MainWindow::launchNonUnityGame(const engine::EngineProfile &profile,
+                                    bool translationEnabled,
+                                    bool demosaicEnabled,
+                                    qint64 *pidOut,
+                                    QString *errZh,
+                                    QString *errEn)
+{
+    if (pidOut) *pidOut = 0;
+    cleanupWebCdpSession();
+    cleanupRenPySession();
+
+    const bool muteAudio = (qEnvironmentVariable("ANONGAMETOOLS_MUTE_AUDIO") == QLatin1String("1"));
+
+    if (profile.family == engine::RuntimeFamily::WebCdp) {
+        const quint16 cdpPort = WebCdpBridge::allocateFreeLoopbackPort();
+        if (cdpPort == 0) {
+            if (errZh) *errZh = QStringLiteral("无法分配本地调试端口用于 Web CDP 桥接");
+            if (errEn) *errEn = QStringLiteral("Could not allocate a free loopback port for Web CDP bridge");
+            return false;
+        }
+
+        const AppConfig uiCfg = getUiConfig();
+        if (m_webCdpBridge) {
+            m_webCdpBridge->setRuntimeConfig(translationEnabled, demosaicEnabled);
+            m_webCdpBridge->setTranslationEndpoint(
+                QStringLiteral("http://127.0.0.1:%1").arg(uiCfg.port),
+                m_launcher ? m_launcher->sessionId() : QString(),
+                m_launcher ? m_launcher->translationToken() : QString());
+        }
+
+        QString program;
+        QStringList args;
+        QString workDir = profile.gameDir;
+
+        if (profile.kind == engine::EngineKind::HtmlWeb) {
+            program = WebCdpBridge::findInstalledBrowser();
+            if (program.isEmpty()) {
+                if (errZh) *errZh = QStringLiteral("未找到已安装的 Edge 或 Chrome 浏览器，无法以 CDP 模式启动 HTML 游戏");
+                if (errEn) *errEn = QStringLiteral("Could not find installed Edge or Chrome browser to launch HTML game with CDP");
+                return false;
+            }
+            const QString profileDir = WebCdpBridge::browserProfileDirForGame(profile.targetPath);
+            QDir().mkpath(profileDir);
+            args << QStringLiteral("--app=%1").arg(QUrl::fromLocalFile(profile.targetPath).toString())
+                 << QStringLiteral("--remote-debugging-port=%1").arg(cdpPort)
+                 << QStringLiteral("--user-data-dir=%1").arg(profileDir)
+                 << QStringLiteral("--no-first-run")
+                 << QStringLiteral("--no-default-browser-check");
+            if (muteAudio) args << QStringLiteral("--mute-audio");
+        } else {
+            program = profile.targetPath;
+            args << QStringLiteral("--remote-debugging-port=%1").arg(cdpPort);
+            if (muteAudio) args << QStringLiteral("--mute-audio");
+        }
+
+        QProcess process;
+        process.setProgram(program);
+        process.setArguments(args);
+        process.setWorkingDirectory(workDir);
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        deployment::applyProxyEnvironment(env, uiCfg);
+        process.setProcessEnvironment(env);
+        process.setStandardInputFile(QProcess::nullDevice());
+        process.setStandardOutputFile(QProcess::nullDevice());
+        process.setStandardErrorFile(QProcess::nullDevice());
+
+        qint64 pid = 0;
+        if (!process.startDetached(&pid)) {
+            if (errZh) *errZh = QStringLiteral("Web 游戏启动失败（无法执行 %1）").arg(program);
+            if (errEn) *errEn = QStringLiteral("Web game failed to start (could not run %1)").arg(program);
+            return false;
+        }
+        if (pidOut) *pidOut = pid;
+
+        const bool isNwjsCandidate = (profile.kind == engine::EngineKind::RpgMakerMv
+                                      || profile.kind == engine::EngineKind::RpgMakerMz
+                                      || profile.kind == engine::EngineKind::NwjsWeb)
+                                     && QFile::exists(QDir(profile.gameDir).filePath(QStringLiteral("package.json")));
+        const quint64 gen = m_webCdpLaunchGen;
+
+        if (m_webCdpBridge) {
+            m_webCdpBridge->attachAsync(
+                cdpPort,
+                pid,
+                profile.kindId,
+                isNwjsCandidate ? 3000 : 15000,
+                [this, gen, isNwjsCandidate, profile, cdpPort, pid, muteAudio, uiCfg](bool ok, const QString &err) {
+                    if (gen != m_webCdpLaunchGen || ok) return;
+                    if (!isNwjsCandidate) {
+                        LogManager::instance().addLog(
+                            t("⚠ Web CDP 桥接连接失败：%1", "⚠ Web CDP bridge attach failed: %1").arg(err));
+                        return;
+                    }
+                    // Legacy NW.js fallback: patch package.json chromium-args with rollback backup & relaunch
+                    QString backupPath;
+                    QString patchErr;
+                    if (!WebCdpBridge::patchPackageJsonChromiumArgs(profile.gameDir, cdpPort, &backupPath, &patchErr, muteAudio)) {
+                        LogManager::instance().addLog(
+                            t("⚠ NW.js package.json 回退修补失败：%1", "⚠ Legacy NW.js package.json fallback failed: %1").arg(patchErr));
+                        return;
+                    }
+                    m_webCdpPatchedGameDir = profile.gameDir;
+                    m_webCdpPatchedBackup = backupPath;
+
+                    // Terminate the first NW.js instance and wait for exit BEFORE relaunching
+                    // so Chromium's SingletonLock is released cleanly.
+                    if (pid > 0) {
+                        HANDLE oldProc = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
+                        if (oldProc) {
+                            TerminateProcess(oldProc, 0);
+                            WaitForSingleObject(oldProc, 2000);
+                            CloseHandle(oldProc);
+                        }
+                    }
+
+                    QProcess relaunch;
+                    relaunch.setProgram(profile.targetPath);
+                    QStringList relaunchArgs;
+                    if (muteAudio) relaunchArgs << QStringLiteral("--mute-audio");
+                    relaunch.setArguments(relaunchArgs);
+                    relaunch.setWorkingDirectory(profile.gameDir);
+                    QProcessEnvironment env2 = QProcessEnvironment::systemEnvironment();
+                    deployment::applyProxyEnvironment(env2, uiCfg);
+                    relaunch.setProcessEnvironment(env2);
+                    relaunch.setStandardInputFile(QProcess::nullDevice());
+                    relaunch.setStandardOutputFile(QProcess::nullDevice());
+                    relaunch.setStandardErrorFile(QProcess::nullDevice());
+
+                    qint64 newPid = 0;
+                    if (!relaunch.startDetached(&newPid)) {
+                        cleanupWebCdpSession();
+                        return;
+                    }
+                    if (m_launcher) m_launcher->updateNonUnityPid(newPid);
+                    if (m_agentPage) m_agentPage->controller().setActiveEngineProfile(profile, newPid);
+                    if (m_webCdpBridge) {
+                        m_webCdpBridge->attachAsync(cdpPort, newPid, profile.kindId, 15000);
+                    }
+                });
+        }
+        return true;
+    }
+
+    if (profile.family == engine::RuntimeFamily::RenPy) {
+        const AppConfig uiCfg = getUiConfig();
+        if (m_renPyBridge) {
+            RenPyBridge::cleanupBridgeScript(profile.gameDir);
+            const QString rpyPath = RenPyBridge::bridgeScriptPath(profile.gameDir);
+            const QString rpycPath = RenPyBridge::compiledScriptPath(profile.gameDir);
+            QString backupErr;
+            if (!deployment::backupPaths(profile.gameDir, {rpyPath, rpycPath}, &backupErr)) {
+                if (errZh) *errZh = QStringLiteral("登记 Ren'Py 桥接还原点失败：%1").arg(backupErr);
+                if (errEn) *errEn = QStringLiteral("Failed to register Ren'Py bridge restore point: %1").arg(backupErr);
+                return false;
+            }
+            RenPyBridge::recordPendingCleanup(profile.gameDir);
+            QString deployErr;
+            if (!m_renPyBridge->deployBridgeScript(profile.gameDir, &deployErr)) {
+                RenPyBridge::cleanupBridgeScript(profile.gameDir);
+                RenPyBridge::clearPendingCleanup(profile.gameDir);
+                deployment::finishRestorePoint(profile.gameDir, QStringLiteral("Ren'Py 桥接"), QStringLiteral("Ren'Py bridge"));
+                if (errZh) *errZh = QStringLiteral("部署 Ren'Py 桥接脚本失败：%1").arg(deployErr);
+                if (errEn) *errEn = QStringLiteral("Failed to deploy Ren'Py bridge script: %1").arg(deployErr);
+                return false;
+            }
+        }
+
+        const QString sessionId = (m_launcher && !m_launcher->sessionId().isEmpty())
+                                      ? m_launcher->sessionId()
+                                      : QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const QString token = (m_launcher && !m_launcher->sessionToken().isEmpty())
+                                  ? m_launcher->sessionToken()
+                                  : (QUuid::createUuid().toString(QUuid::WithoutBraces)
+                                     + QUuid::createUuid().toString(QUuid::WithoutBraces));
+        const QString translationToken = (m_launcher && !m_launcher->translationToken().isEmpty())
+                                             ? m_launcher->translationToken()
+                                             : (QUuid::createUuid().toString(QUuid::WithoutBraces)
+                                                + QUuid::createUuid().toString(QUuid::WithoutBraces));
+        const QString runtimeDir = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)
+                                   + QStringLiteral("/runtime");
+        QDir().mkpath(runtimeDir);
+        const QString handshakePath = runtimeDir + QStringLiteral("/renpy_%1.json").arg(sessionId);
+        QFile::remove(handshakePath);
+
+        m_renPyGameDir = profile.gameDir;
+        m_renPyHandshakePath = handshakePath;
+
+        const bool effectiveTranslation = translationEnabled && uiCfg.translation_enabled;
+        if (effectiveTranslation && m_sessions) {
+            m_renPyTranslationSessionId = sessionId;
+            m_sessions->translationSessionStarted(sessionId, translationToken, true);
+        }
+
+        QProcess process;
+        process.setProgram(profile.targetPath);
+        process.setWorkingDirectory(profile.gameDir);
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        deployment::applyProxyEnvironment(env, uiCfg);
+        env.insert(QStringLiteral("ANONGAMETOOLS_SESSION_ID"), sessionId);
+        env.insert(QStringLiteral("ANONGAMETOOLS_TOKEN"), token);
+        env.insert(QStringLiteral("ANONGAMETOOLS_HANDSHAKE"), QDir::toNativeSeparators(handshakePath));
+        env.insert(QStringLiteral("ANONGAMETOOLS_TRANSLATION_URL"),
+                   QStringLiteral("http://127.0.0.1:%1/batch").arg(uiCfg.port));
+        env.insert(QStringLiteral("ANONGAMETOOLS_TRANSLATION_SESSION"), sessionId);
+        env.insert(QStringLiteral("ANONGAMETOOLS_TRANSLATION_TOKEN"), translationToken);
+        env.insert(QStringLiteral("ANONGAMETOOLS_TRANSLATION_ENABLED"), effectiveTranslation ? QStringLiteral("1") : QStringLiteral("0"));
+        env.insert(QStringLiteral("ANONGAMETOOLS_DEMOSAIC_ENABLED"), demosaicEnabled ? QStringLiteral("1") : QStringLiteral("0"));
+        if (muteAudio) {
+            env.insert(QStringLiteral("SDL_AUDIODRIVER"), QStringLiteral("dummy"));
+        }
+        process.setProcessEnvironment(env);
+        process.setStandardInputFile(QProcess::nullDevice());
+        process.setStandardOutputFile(QProcess::nullDevice());
+        process.setStandardErrorFile(QProcess::nullDevice());
+
+        qint64 pid = 0;
+        if (!process.startDetached(&pid)) {
+            cleanupRenPySession();
+            if (errZh) *errZh = QStringLiteral("Ren'Py 游戏启动失败（无法执行 %1）").arg(profile.targetPath);
+            if (errEn) *errEn = QStringLiteral("Ren'Py game failed to start (could not run %1)").arg(profile.targetPath);
+            return false;
+        }
+        if (pidOut) *pidOut = pid;
+        if (m_renPyBridge) {
+            m_renPyBridge->startHandshakePolling(handshakePath, sessionId, token, 20000);
+        }
+        return true;
+    }
+
+    QProcess process;
+    process.setProgram(profile.targetPath);
+    process.setWorkingDirectory(profile.gameDir);
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    deployment::applyProxyEnvironment(env, getUiConfig());
+    process.setProcessEnvironment(env);
+    process.setStandardInputFile(QProcess::nullDevice());
+    process.setStandardOutputFile(QProcess::nullDevice());
+    process.setStandardErrorFile(QProcess::nullDevice());
+    qint64 pid = 0;
+    if (!process.startDetached(&pid)) {
+        if (errZh) *errZh = QStringLiteral("游戏启动失败（无法执行 %1）").arg(profile.targetPath);
+        if (errEn) *errEn = QStringLiteral("The game did not start (could not run %1)").arg(profile.targetPath);
+        return false;
+    }
+    if (pidOut) *pidOut = pid;
+    return true;
 }
 
 void MainWindow::setSpeedHotkeys(bool enabled)
@@ -688,17 +1055,39 @@ QJsonObject MainWindow::agentAppState() const
     for (const char *key : {"Settings/api_key", "Agent/api_key"}) settings[key] = keyPresence(settings.value(key).toString());
     const QString exe = m_launcher->gameExePath();
     QJsonObject deploy = m_launcher->deployState();
-    const bool connected = m_cheatCenter && m_cheatCenter->isSessionConnected();
+    const bool unityConnected = m_cheatCenter && m_cheatCenter->isSessionConnected();
+    const bool webConnected = m_webCdpBridge && m_webCdpBridge->isConnected();
+    const bool renPyConnected = m_renPyBridge && m_renPyBridge->isConnected();
+    const bool connected = unityConnected || webConnected || renPyConnected;
+    const QString bridgeKind = unityConnected ? QStringLiteral("unity")
+        : webConnected ? QStringLiteral("web-cdp")
+        : renPyConnected ? QStringLiteral("renpy")
+        : QStringLiteral("none");
     const QJsonObject game{{"selected", !exe.isEmpty()}, {"name", QFileInfo(exe).completeBaseName()}, {"exe", exe},
                            {"dir", exe.isEmpty() ? QString() : QFileInfo(exe).absolutePath()}, {"engine", deploy.take("engine")},
-                           {"runtime", deploy.take("runtime")}, {"running", m_launcher->isBusy()}, {"bridgeConnected", connected}};
+                           {"runtime", deploy.take("runtime")}, {"engineKind", deploy.take("engineKind")},
+                           {"runtimeFamily", deploy.take("runtimeFamily")}, {"engineVersion", deploy.take("engineVersion")},
+                           {"il2cppMetadataVersion", deploy.take("il2cppMetadataVersion")},
+                           {"encryptedIl2CppMetadata", deploy.take("encryptedIl2CppMetadata")},
+                           {"hasAntiCheat", deploy.take("hasAntiCheat")}, {"warning", deploy.take("warning")},
+                           {"running", m_launcher->isBusy()}, {"bridgeConnected", connected}, {"bridgeKind", bridgeKind}};
     QJsonArray saveFolders;
     for (const auto &[path, items] : m_launcher->saveDirs()) saveFolders.append(QJsonObject{{"path", path}, {"items", items}});
-    const QJsonValue currentGame = connected ? QJsonValue(m_cheatCenter->translationState().value("actual").toString("unknown")) : QJsonValue();
+    const QJsonValue currentGame = unityConnected
+        ? QJsonValue(m_cheatCenter->translationState().value("actual").toString("unknown"))
+        : (webConnected
+            ? QJsonValue(m_webCdpBridge->capabilities().value("translationEnabled").toBool() ? QStringLiteral("on") : QStringLiteral("off"))
+            : (renPyConnected
+                ? QJsonValue(m_renPyBridge->capabilities().value("translationEnabled").toBool() ? QStringLiteral("on") : QStringLiteral("off"))
+                : QJsonValue()));
+    const bool memAttached = m_memCheat && m_memCheat->isAttached();
+    QJsonObject memState{{"attached", memAttached}, {"activeFreezes", memAttached ? m_memCheat->listFreezes().size() : 0}};
+    if (memAttached) memState["process"] = m_memCheat->attachedProcess().toJson();
     return {{"game", game}, {"deploy", deploy}, {"saveFolders", saveFolders}, {"settings", settings},
             {"translation", QJsonObject{{"defaultOn", config.translation_enabled}, {"currentGame", currentGame},
                                         {"serverRunning", m_isServerRunning}, {"port", config.port}}},
-            {"localModel", localModelStateJson(config)}};
+            {"localModel", localModelStateJson(config)},
+            {"memoryCheat", memState}};
 }
 
 QJsonObject MainWindow::applyAgentAppTool(const QString &tool, const QJsonObject &args)
@@ -724,12 +1113,17 @@ QJsonObject MainWindow::applyAgentAppTool(const QString &tool, const QJsonObject
     }
     if (tool == "set_translation") { // 连着游戏 = 控制台开关（当前游戏即时生效），否则 = 设置页「默认启动翻译」
         const bool enabled = args.value("enabled").toVariant().toBool(); // true 或 "true"
-        const bool live = m_cheatCenter && m_cheatCenter->isSessionConnected();
-        if (live && m_cheatCenter->translationState().value("actual") == "not-deployed") // 控制台开关停用：当前游戏没有翻译插件
+        const bool unityLive = m_cheatCenter && m_cheatCenter->isSessionConnected();
+        const bool webLive = !unityLive && m_webCdpBridge && m_webCdpBridge->isConnected();
+        const bool renPyLive = !unityLive && !webLive && m_renPyBridge && m_renPyBridge->isConnected();
+        const bool live = unityLive || webLive || renPyLive;
+        if (unityLive && m_cheatCenter->translationState().value("actual") == "not-deployed") // 控制台开关停用：当前游戏没有翻译插件
             return {{"error", "translation-not-deployed"},
                     {"hint", "This game runs without the translation plugin (XUAT was unticked or did not load), so live translation can't be switched. "
                              "Tick XUAT in the launch tab (set_deploy_options) and relaunch to translate this game."}};
-        if (live) m_cheatCenter->setTranslationLive(enabled);
+        if (unityLive) m_cheatCenter->setTranslationLive(enabled);
+        else if (webLive) m_webCdpBridge->setTranslationEnabled(enabled);
+        else if (renPyLive) m_renPyBridge->request(QStringLiteral("POST"), QStringLiteral("/config/update"), QJsonObject{{QStringLiteral("translationEnabled"), enabled}}, {});
         else m_translationEnabled->setChecked(enabled);
         return {{"enabled", enabled}, {"scope", live ? "current-game" : "next-launch"},   // 默认开关拨动即落盘；控制台开关只管当前游戏
                 {"persisted", live ? "no: only this game; the default for later launches is unchanged" : "saved to config.ini now, like flipping the switch"}};
@@ -1220,7 +1614,11 @@ void MainWindow::closeEvent(QCloseEvent *close)
     close->accept();
     if (std::exchange(m_isClosing, true)) return; // 先置位再等回包：等待期间再来的关闭不会重复收尾
     ConfigManager::saveConfig(getUiConfig());
+    cleanupWebCdpSession();
+    cleanupRenPySession();
     setSpeedHotkeys(false);
+    if (m_agentPage) m_agentPage->controller().shutdownSync();
+    if (m_memCheat) m_memCheat->detach();
     if (m_localModel) m_localModel->stopSync(3000);
     // 桥每帧重套倍率：退出前必须把游戏恢复 1× 并撤销方法钩子。同步等这两条回包（共用上限 1500ms），发后不管的请求会随事件循环结束被丢弃
     if (m_cheatCenter && m_cheatCenter->isSessionConnected()) {

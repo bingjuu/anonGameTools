@@ -10,6 +10,7 @@
 #include <functional>
 #include "CheatBridgeClient.h"
 #include "ConfigManager.h"
+#include "EngineDetector.h"
 class QLabel;
 class QPushButton;
 class QVBoxLayout;
@@ -27,6 +28,7 @@ class GameLauncherWidget : public QWidget
 {
     Q_OBJECT
     friend class TestDeployment; // 单测读取私有 m_engineLabel 并调用 updateEngineLabel
+    friend class TestEngineDetector; // 单测验证多引擎控件显隐
     friend class TestUiStartup;  // 单测设置 m_exePath 触发启动钩子
 public:
     explicit GameLauncherWidget(QWidget *parent = nullptr);
@@ -37,9 +39,18 @@ public:
     using BeforeLaunchProgress = std::function<void(const QString &zh, const QString &en)>;
     using BeforeLaunchHook = std::function<bool(const AppConfig &launchConfig, QString *errZh, QString *errEn, const BeforeLaunchProgress &progress)>;
     void setBeforeLaunchHook(BeforeLaunchHook hook) { m_beforeLaunchHook = std::move(hook); }
+    using NonUnityLaunchHandler = std::function<bool(const engine::EngineProfile &profile,
+                                                     bool translationEnabled,
+                                                     bool demosaicEnabled,
+                                                     qint64 *pidOut,
+                                                     QString *errZh,
+                                                     QString *errEn)>;
+    void setNonUnityLaunchHandler(NonUnityLaunchHandler handler) { m_nonUnityLaunchHandler = std::move(handler); }
+    void updateNonUnityPid(qint64 newPid); // Web CDP legacy NW.js 重启回退时无缝切换追踪 PID
     bool isBusy() const { return m_busy; }   // 忙 = 「启动游戏」按钮禁用（部署 / 启动中或游戏运行中）
     bool isPlaying() const { return m_busy && m_phase == Phase::Playing; }   // 忙且游戏已进入正常游玩
     QString gameExePath() const { return m_exePath; } // 运行面板/语言写入定位游戏用
+    const engine::EngineProfile &engineProfile() const { return m_engineProfile; }
     qint64 processId() const { return m_pid; }
     QString sessionId() const { return m_session.sessionId; }
     QString sessionToken() const { return m_session.token; }
@@ -51,14 +62,17 @@ public:
     QJsonObject deployState() const;
     void setDeployOption(const QString &component, bool on); // bepinex / xuat / demosaic / cheat：同点击开关
 
-    // 纯逻辑：exe 存在且同目录存在 *_Data（单测覆盖）
+    // 纯逻辑：多引擎目标校验（.exe / .html / .htm）与旧 Unity *_Data 校验兼容包装
+    static bool validateGameTarget(const QString &targetPath);
     static bool validateGameExe(const QString &exePath);
     void updateDeployStatus();                // 依据 m_exePath 刷新各部署项 ✓/✗ 与去马赛克模块行（Agent 改模块后也调用）
     void setLanguage(int language);           // 0 = English，1 = 中文；重刷静态文案与当前游戏的检测结果
 
 signals:
+    void engineDetected(const engine::EngineProfile &profile);
     void aboutToLaunch(const QString &gameDir, bool xuat); // 部署前发出（同步直连），主窗口落盘当前 UI 配置；xuat = 本次部署/启用 XUAT
     void gameLaunched();                      // 游戏进程成功拉起
+    void nonUnityGameLaunched(const engine::EngineProfile &profile, qint64 pid);
     void bridgeSessionReady(const GameSession &session); // Bridge 握手已匹配当前 PID/runtime
     void gameFinished(int exitCode);          // 游戏退出（PID 轮询发现）
     void launchFailed(const QString &reason); // 校验/部署/启动失败
@@ -75,6 +89,9 @@ private:
     void startClicked();
     void releasePolling(); // Playing 阶段放弃旧轮询，允许直接切换新游戏
     void prepareGame(const QString &exePath); // 拖入/选择：仅检测与状态展示，不启动
+    void launchNonUnityGame(const engine::EngineProfile &profile);
+    void ensurePollConnected();
+    void updateFamilyOptionsUi();
     QStringList selectedDemosaicModules() const;
     void updateEngineLabel(const QString &exePath); // 选择后显示引擎/架构检测结果
     void updateSavePanel(const QString &exePath);   // 选择后异步扫描存档位置
@@ -94,11 +111,15 @@ private:
     QList<QPair<QString, int>> m_saveDirs;
     QLabel *m_dropLabel = nullptr;
     QLabel *m_engineLabel = nullptr;
+    QLabel *m_warningLabel = nullptr;
+    QWidget *m_optGroup = nullptr;
     QLabel *m_optTitle = nullptr;
     QLabel *m_saveTitle = nullptr;
     QLabel *m_note = nullptr;
     QLabel *m_moduleTitle = nullptr;
     QPointer<QLabel> m_saveHint;   // 未选游戏时存档卡片的说明（选游戏后被扫描结果替换并删除）
+    QWidget *m_deployRow[4] = {};
+    QFrame *m_deploySep[3] = {};
     QLabel *m_deployName[4] = {};  // 部署项名称：窄窗口折行让位
     QLabel *m_deployState[4] = {}; // 部署状态：短文案，始终完整显示
     QString m_statusText[2];       // m_status 当前文案 [English, 中文]
@@ -107,6 +128,8 @@ private:
     QCheckBox *m_chkXUAT = nullptr;
     QCheckBox *m_chkDemosaic = nullptr;
     QCheckBox *m_chkCheat = nullptr;
+    QWidget *m_cheatOptions = nullptr;  // 作弊支持子选项行（可选 RuntimeUnityEditor）
+    QCheckBox *m_chkRue = nullptr;      // RuntimeUnityEditor (F12)，默认关闭以消除每帧开销
     QWidget *m_prompt[2] = {};          // 已装不兼容版本的提示行（[0] BepInEx / [1] XUAT）：提示 + 「一键清理」
     QLabel *m_promptText[2] = {};
     QPushButton *m_cleanBtn[2] = {};
@@ -122,6 +145,7 @@ private:
     QVBoxLayout *m_saveListLayout = nullptr;
     QString m_exePath;
     QString m_launchPath;
+    engine::EngineProfile m_engineProfile;
     bool m_launchTranslationEnabled = false;
     bool m_launchXuat = false; // 本次启动部署/启用 XUAT（勾选且不是其它版本）
     AppConfig m_launchConfig;
@@ -140,4 +164,5 @@ private:
     bool m_injectionFailureReported = false;
     bool m_chainloaderConfirmed = false;
     BeforeLaunchHook m_beforeLaunchHook;
+    NonUnityLaunchHandler m_nonUnityLaunchHandler;
 };

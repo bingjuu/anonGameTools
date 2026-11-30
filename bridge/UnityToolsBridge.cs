@@ -45,13 +45,27 @@ namespace UnityTools
         private static ProgressionHost _progressionHost;
         private static readonly CodeInspector _codeInspector = new CodeInspector();
         private static Material _transparentMaterial;
+        private const int MaxUiTexts = 500;
+        private static bool _uiTextTypesResolved;
+        private static Type _tmpTextType;
+        private static Type _uiTextType;
+        private static PropertyInfo _tmpTextProp;
+        private static PropertyInfo _uiTextProp;
+
+        private int _tickCount;
 
         // Ruling 25：每帧重新套用变速（游戏自己改 timeScale 时以它为新基准）并执行激活的数值冻结
         private void Update()
         {
-            if (_speed.Active) ApplySpeed();
-            if (_valueFreeze.Active) _valueFreeze.Tick();
-            if (_host != null && !Application.runInBackground) Application.runInBackground = true; // 游戏自己改回 false 时写回：失焦不暂停主线程
+            if ((_tickCount++ & 63) == 0 && _host != null && !Application.runInBackground)
+                Application.runInBackground = true; // 游戏自己改回 false 时写回：失焦不暂停主线程（每 64 帧查一次）
+            bool speedActive = _speed.Active;
+            bool freezeActive = _valueFreeze.Active;
+            bool demosaicActive = SafeRendererDemosaic.IsActive;
+            if (!speedActive && !freezeActive && !demosaicActive) return;
+            if (speedActive) ApplySpeed();
+            if (freezeActive) _valueFreeze.Tick();
+            if (demosaicActive) SafeRendererDemosaic.Tick(Time.realtimeSinceStartup);
         }
 
         private static void ApplySpeed()
@@ -75,7 +89,12 @@ namespace UnityTools
         private void Awake()
         {
             _log = Logger;
-            FontFallback.Install(_log.LogInfo);
+            if (TranslationState.HasXuat())
+            {
+                FontFallback.ShouldAttach = () => TranslationState.HasXuat() && TranslationGate.IsOpen;
+                FontFallback.Install(_log.LogInfo);
+            }
+            SafeRendererDemosaic.Install(_log.LogInfo);
             _mainCtx = SynchronizationContext.Current;
             if (_objectAccess == null)
             {
@@ -140,6 +159,8 @@ namespace UnityTools
                 DemosaicBridge.Log = _log.LogWarning;
                 DemosaicBridge.CaptureOutput = CaptureOutput;
                 DemosaicBridge.FindConfig = guid => { // BepInEx 5：已加载插件按 GUID 在 Chainloader.PluginInfos
+                    if (String.Equals(guid, SafeRendererDemosaic.PluginGuid, StringComparison.OrdinalIgnoreCase))
+                        return SafeRendererDemosaic.Config;
                     PluginInfo info;
                     return BepInEx.Bootstrap.Chainloader.PluginInfos.TryGetValue(guid, out info) && info.Instance != null ? info.Instance.Config : null;
                 };
@@ -257,7 +278,7 @@ namespace UnityTools
             result["mosaic"] = Capability("available", "read-only name match on renderer/UI graphic materials and camera effects");
             result["demosaic.actions"] = Capability(DemosaicBridge.ActionsAvailable ? "available" : "unavailable", DemosaicBridge.ActionsReason);
             result["timeScale"] = Capability("available", "game speed multiplier re-applied every frame; game pause preserved");
-            result["values.search"] = Capability("available", "read-only field scan of live MonoBehaviours, ScriptableObjects and game statics, one level deep; no getters");
+            result["values.search"] = Capability("available", "read-only field scan of live MonoBehaviours, ScriptableObjects and game statics, up to two levels deep; no getters");
             result["methods.hook"] = Capability("available", "Harmony skip prefix and constant return value on inspected game methods; inlined callers may bypass it; cleared on session close");
             result["cheats"] = Capability("available", "player/world inspection, value freeze, noclip, safe teleport, and constant-return-value method hooks; cleared on session close");
             result["progression"] = Capability("available", "read-only progression/story/achievement/condition state, ScriptableObject and TextAsset inspection");
@@ -402,9 +423,97 @@ namespace UnityTools
                 RegisterType = type => _objectAccess.RegisterType(type),
                 IsAlive = IsAlive,
                 NameOf = value => value is UnityEngine.Object ? ((UnityEngine.Object)value).name : (value is Type ? ((Type)value).Name : null),
+                ObjectIdentity = value => value,
                 FindMonoBehaviours = () => FindLoadedComponents<MonoBehaviour>(),
-                FindScriptableObjects = FindLoadedScriptableObjects
+                FindScriptableObjects = FindLoadedScriptableObjects,
+                FindUiTexts = FindActiveUiTexts
             };
+        }
+
+        private static void EnsureUiTextTypes()
+        {
+            if (_uiTextTypesResolved) return;
+            _uiTextTypesResolved = true;
+            try { _tmpTextType = Type.GetType("TMPro.TMP_Text, Unity.TextMeshPro"); } catch { }
+            try { _uiTextType = Type.GetType("UnityEngine.UI.Text, UnityEngine.UI"); } catch { }
+            if (_tmpTextType == null || _uiTextType == null)
+            {
+                foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+                {
+                    if (_tmpTextType != null && _uiTextType != null) break;
+                    try
+                    {
+                        if (_tmpTextType == null) _tmpTextType = asm.GetType("TMPro.TMP_Text", false);
+                        if (_uiTextType == null) _uiTextType = asm.GetType("UnityEngine.UI.Text", false);
+                    }
+                    catch { }
+                }
+            }
+            if (_tmpTextType != null)
+            {
+                try { _tmpTextProp = _tmpTextType.GetProperty("text", BindingFlags.Instance | BindingFlags.Public); } catch { }
+            }
+            if (_uiTextType != null)
+            {
+                try { _uiTextProp = _uiTextType.GetProperty("text", BindingFlags.Instance | BindingFlags.Public); } catch { }
+            }
+        }
+
+        private static IEnumerable<UiTextEntry> FindActiveUiTexts()
+        {
+            EnsureUiTextTypes();
+            var list = new List<UiTextEntry>();
+            CollectUiTexts(_tmpTextType, _tmpTextProp, list, MaxUiTexts);
+            CollectUiTexts(_uiTextType, _uiTextProp, list, MaxUiTexts);
+            return list;
+        }
+
+        private static void CollectUiTexts(Type textType, PropertyInfo textProp, List<UiTextEntry> list, int maxCount)
+        {
+            if (textType == null || textProp == null || list.Count >= maxCount) return;
+            try
+            {
+                var items = Resources.FindObjectsOfTypeAll(textType);
+                if (items == null) return;
+                for (int i = 0; i < items.Length && list.Count < maxCount; ++i)
+                {
+                    var comp = items[i] as Component;
+                    if (!IsAlive(comp)) continue;
+                    GameObject go;
+                    try { go = comp.gameObject; } catch { continue; }
+                    if (!IsAlive(go)) continue;
+                    try { if (!go.activeInHierarchy || !go.scene.isLoaded) continue; } catch { continue; }
+
+                    string text;
+                    try { text = textProp.GetValue(comp, null) as string; }
+                    catch { continue; }
+                    if (String.IsNullOrWhiteSpace(text)) continue;
+
+                    string parentName = "";
+                    object parentKey = null;
+                    try
+                    {
+                        var tr = comp.transform;
+                        var parent = tr != null ? tr.parent : null;
+                        if (IsAlive(parent))
+                        {
+                            parentName = parent.name ?? "";
+                            parentKey = parent;
+                        }
+                    }
+                    catch { }
+
+                    list.Add(new UiTextEntry
+                    {
+                        Component = comp,
+                        ObjectName = go.name ?? "",
+                        ParentName = parentName,
+                        ParentKey = parentKey,
+                        Text = text
+                    });
+                }
+            }
+            catch { }
         }
 
         private static WorldHost BuildWorldHost()

@@ -21,6 +21,23 @@ namespace UnityTools
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         private delegate void InternalCreateFontFromPathDelegate(IntPtr self, IntPtr path);
 
+        private struct TypePair : IEquatable<TypePair>
+        {
+            public readonly Type Source;
+            public readonly Type Target;
+            public TypePair(Type source, Type target) { Source = source; Target = target; }
+            public bool Equals(TypePair other) { return Source == other.Source && Target == other.Target; }
+            public override bool Equals(object obj) { return obj is TypePair && Equals((TypePair)obj); }
+            public override int GetHashCode() { return ((Source != null ? Source.GetHashCode() : 0) * 397) ^ (Target != null ? Target.GetHashCode() : 0); }
+        }
+
+        private sealed class ListAccessors
+        {
+            public PropertyInfo CountProp;
+            public MethodInfo GetItem;
+            public MethodInfo AddMethod;
+        }
+
         public sealed class RuntimeEnv
         {
             public Type TmpFontAssetType;
@@ -48,6 +65,13 @@ namespace UnityTools
         private static bool _loggedNoTmp;
         private static bool _loggedDeferred;
         private static bool _loggedAttached;
+        private static readonly Dictionary<TypePair, MethodInfo> _castMethodCache = new Dictionary<TypePair, MethodInfo>();
+        private static readonly Dictionary<TypePair, ListAccessors> _listAccessCache = new Dictionary<TypePair, ListAccessors>();
+
+        // 可选准入谓词（默认 null = 总是挂载，供桥接层按翻译是否启用延迟执行 FindObjectsOfTypeAll）
+        public static Func<bool> ShouldAttach;
+        public static int CastCacheCount { get { return _castMethodCache.Count; } }
+        public static int ListCacheCount { get { return _listAccessCache.Count; } }
 
         public static void ResetForTests()
         {
@@ -61,6 +85,9 @@ namespace UnityTools
             _loggedNoTmp = false;
             _loggedDeferred = false;
             _loggedAttached = false;
+            _castMethodCache.Clear();
+            _listAccessCache.Clear();
+            ShouldAttach = null;
         }
 
         public static void Install(Action<string> log, string gameRootOverride = null)
@@ -97,6 +124,11 @@ namespace UnityTools
                 _activeConfiguredFont = configuredFont;
 
                 SubscribeSceneLoaded(env, log);
+
+                if (ShouldAttach != null && !ShouldAttach())
+                {
+                    return;
+                }
 
                 if (env.TmpFontAssetType == null)
                 {
@@ -631,7 +663,7 @@ namespace UnityTools
                 }
                 catch { }
             }
-            var il2cppDelegateType = FindType("Il2CppSystem.Delegate", "Il2Cppmscorlib");
+            var il2cppDelegateType = FindType("Il2CppSystem.Delegate", "Il2Cppmscorlib", "Il2CppSystem.Private.CoreLib");
             if (il2cppDelegateType != null)
             {
                 var combine = il2cppDelegateType.GetMethod("Combine", StaticFlags, null, new[] { il2cppDelegateType, il2cppDelegateType }, null);
@@ -664,9 +696,31 @@ namespace UnityTools
             return implicitOp != null ? implicitOp.Invoke(null, new object[] { clrDelegate }) : null;
         }
 
+        public static void EnsureAttachedNow()
+        {
+            if (!_installed || _activeEnv == null || String.IsNullOrEmpty(_activeFontPath)) return;
+            if (ShouldAttach != null && !ShouldAttach()) return;
+            try
+            {
+                if (!_sceneSubscribed) SubscribeSceneLoaded(_activeEnv, _activeLog);
+                if (_activeEnv.TmpFontAssetType == null || _activeEnv.TmpSettingsType == null || _activeEnv.UnityFontType == null)
+                {
+                    if (_activeEnv.RefreshMissingTypes != null) _activeEnv.RefreshMissingTypes(_activeEnv);
+                    else RefreshRuntimeEnv(_activeEnv);
+                }
+                if (_activeEnv.TmpFontAssetType != null)
+                    TryCreateAndAttach(_activeEnv, _activeFontPath, _activeLog, _activeConfiguredFont);
+            }
+            catch (Exception error)
+            {
+                SafeLog(_activeLog, "font fallback: deferred attach failed: " + Unwrap(error).Message);
+            }
+        }
+
         private static void OnSceneLoaded<TScene, TMode>(TScene scene, TMode mode)
         {
             if (_activeEnv == null || String.IsNullOrEmpty(_activeFontPath)) return;
+            if (ShouldAttach != null && !ShouldAttach()) return;
             if (_activeEnv.TmpFontAssetType == null || _activeEnv.TmpSettingsType == null || _activeEnv.UnityFontType == null)
             {
                 try
@@ -775,25 +829,35 @@ namespace UnityTools
         private static bool ListAddUnique(object list, object item)
         {
             if (list == null || IsUnityNull(item)) return false;
-            var type = list.GetType();
-            var countProp = type.GetProperty("Count", InstanceFlags);
-            var getItem = type.GetMethod("get_Item", InstanceFlags, null, new[] { typeof(int) }, null);
-            MethodInfo addMethod = null;
-            foreach (var m in type.GetMethods(InstanceFlags))
+            var listType = list.GetType();
+            var itemType = item.GetType();
+            var key = new TypePair(listType, itemType);
+            ListAccessors acc;
+            if (!_listAccessCache.TryGetValue(key, out acc))
             {
-                if (m.Name != "Add") continue;
-                var p = m.GetParameters();
-                if (p.Length == 1 && p[0].ParameterType.IsInstanceOfType(item)) { addMethod = m; break; }
+                var countProp = listType.GetProperty("Count", InstanceFlags);
+                var getItem = listType.GetMethod("get_Item", InstanceFlags, null, new[] { typeof(int) }, null);
+                MethodInfo addMethod = null;
+                foreach (var m in listType.GetMethods(InstanceFlags))
+                {
+                    if (m.Name != "Add") continue;
+                    var p = m.GetParameters();
+                    if (p.Length == 1 && p[0].ParameterType.IsAssignableFrom(itemType)) { addMethod = m; break; }
+                }
+                acc = (countProp != null && getItem != null && addMethod != null)
+                    ? new ListAccessors { CountProp = countProp, GetItem = getItem, AddMethod = addMethod }
+                    : null;
+                _listAccessCache[key] = acc;
             }
-            if (countProp == null || getItem == null || addMethod == null) return false;
+            if (acc == null) return false;
 
-            var count = (int)countProp.GetValue(list, null);
+            var count = (int)acc.CountProp.GetValue(list, null);
             for (int i = 0; i < count; ++i)
             {
-                var existing = getItem.Invoke(list, new object[] { i });
+                var existing = acc.GetItem.Invoke(list, new object[] { i });
                 if (SameObject(existing, item)) return false;
             }
-            addMethod.Invoke(list, new[] { item });
+            acc.AddMethod.Invoke(list, new[] { item });
             return true;
         }
 
@@ -943,14 +1007,24 @@ namespace UnityTools
         private static object CastToType(object obj, Type targetType)
         {
             if (obj == null || targetType == null || targetType.IsInstanceOfType(obj)) return obj;
-            foreach (var m in obj.GetType().GetMethods(InstanceFlags))
+            var srcType = obj.GetType();
+            var key = new TypePair(srcType, targetType);
+            MethodInfo closed;
+            if (!_castMethodCache.TryGetValue(key, out closed))
             {
-                if (m.Name == "TryCast" && m.IsGenericMethodDefinition && m.GetParameters().Length == 0)
+                closed = null;
+                foreach (var m in srcType.GetMethods(InstanceFlags))
                 {
-                    try { return m.MakeGenericMethod(targetType).Invoke(obj, null); } catch { return obj; }
+                    if (m.Name == "TryCast" && m.IsGenericMethodDefinition && m.GetParameters().Length == 0)
+                    {
+                        try { closed = m.MakeGenericMethod(targetType); } catch { closed = null; }
+                        break;
+                    }
                 }
+                _castMethodCache[key] = closed;
             }
-            return obj;
+            if (closed == null) return obj;
+            try { return closed.Invoke(obj, null); } catch { return obj; }
         }
 
         private static IEnumerable<object> EnumerateAny(object collection)
@@ -970,12 +1044,15 @@ namespace UnityTools
             for (int i = 0; i < count; ++i) yield return getItem.Invoke(collection, new object[] { i });
         }
 
+        private static readonly Dictionary<Type, PropertyInfo> _pointerPropCache = new Dictionary<Type, PropertyInfo>();
+        private static readonly Dictionary<Type, MethodInfo> _unityEqCache = new Dictionary<Type, MethodInfo>();
+
         public static bool IsUnityNull(object obj)
         {
             if (obj == null) return true;
             var type = obj.GetType();
-            var ptrProp = type.GetProperty("Pointer", InstanceFlags);
-            if (ptrProp != null && ptrProp.PropertyType == typeof(IntPtr))
+            var ptrProp = GetPointerProperty(type);
+            if (ptrProp != null)
             {
                 try
                 {
@@ -983,19 +1060,44 @@ namespace UnityTools
                 }
                 catch { }
             }
+            MethodInfo eq;
+            if (!_unityEqCache.TryGetValue(type, out eq))
+            {
+                eq = FindUnityEqualityOperator(type);
+                _unityEqCache[type] = eq;
+            }
+            if (eq != null)
+            {
+                try { return (bool)eq.Invoke(null, new object[] { obj, null }); } catch { }
+            }
+            return false;
+        }
+
+        private static PropertyInfo GetPointerProperty(Type type)
+        {
+            PropertyInfo prop;
+            if (!_pointerPropCache.TryGetValue(type, out prop))
+            {
+                var candidate = type.GetProperty("Pointer", InstanceFlags);
+                prop = (candidate != null && candidate.PropertyType == typeof(IntPtr)) ? candidate : null;
+                _pointerPropCache[type] = prop;
+            }
+            return prop;
+        }
+
+        private static MethodInfo FindUnityEqualityOperator(Type type)
+        {
             for (var t = type; t != null; t = t.BaseType)
             {
                 foreach (var eq in t.GetMethods(StaticFlags | BindingFlags.DeclaredOnly))
                 {
                     if (eq.Name != "op_Equality") continue;
                     var p = eq.GetParameters();
-                    if (p.Length == 2 && p[0].ParameterType.IsInstanceOfType(obj) && p[1].ParameterType.IsInstanceOfType(obj))
-                    {
-                        try { return (bool)eq.Invoke(null, new object[] { obj, null }); } catch { }
-                    }
+                    if (p.Length == 2 && p[0].ParameterType.IsAssignableFrom(type) && p[1].ParameterType.IsAssignableFrom(type))
+                        return eq;
                 }
             }
-            return false;
+            return null;
         }
 
         private static bool SameObject(object a, object b)
@@ -1008,11 +1110,11 @@ namespace UnityTools
             return Equals(a, b);
         }
 
-        private static IntPtr TryGetIl2CppPointer(object obj)
+        internal static IntPtr TryGetIl2CppPointer(object obj)
         {
             if (obj == null) return IntPtr.Zero;
-            var prop = obj.GetType().GetProperty("Pointer", InstanceFlags);
-            if (prop != null && prop.PropertyType == typeof(IntPtr))
+            var prop = GetPointerProperty(obj.GetType());
+            if (prop != null)
             {
                 try { return (IntPtr)prop.GetValue(obj, null); } catch { }
             }

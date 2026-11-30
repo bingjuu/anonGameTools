@@ -20,7 +20,7 @@
 
 到 [Releases](https://github.com/bingjuu/anonGameTools/releases) 下载，两种包内容相同，选一个就好：
 
-| | 便携版 `anonGameTools-windows-x64-v1.0.4.zip` | 安装版 `anonGameTools-Setup-1.0.4.exe` |
+| | 便携版 `anonGameTools-windows-x64-v1.1.0.zip` | 安装版 `anonGameTools-Setup-1.1.0.exe` |
 |---|---|---|
 | 怎么用 | 解压到任意可写目录，运行 `anonGameTools.exe` | 双击安装，不需要管理员，默认装到 `%LOCALAPPDATA%\Programs\anonGameTools` |
 | 适合 | 想放 U 盘、想自己挑目录、不想留注册表项 | 想要开始菜单入口，在「应用和功能」里卸载 |
@@ -31,8 +31,8 @@
 **运行要求**
 
 - Windows 10（1809 及以上）或 Windows 11，x64。Qt 和 VC++ 运行库已经随包附带
-- Unity 游戏，Mono 或 IL2CPP 都行，32 / 64 位都行
-- 翻译和 Unity Agent 需要一个大模型接口（云端服务或本地模型都可以）
+- Unity 游戏（Mono / IL2CPP，含 Unity 6000.6 v108 兼容支持，32 / 64 位），以及 Web / RPG Maker MV & MZ / Twine 纯 HTML / Ren'Py / 原生内存修改（Godot、Unreal、KiriKiri、WOLF、GameMaker 等）多引擎游戏
+- 翻译和对话式 Agent 需要一个大模型接口（云端服务或内置本地模型都可以）
 
 ## Unity Agent
 
@@ -74,7 +74,8 @@
 
 ## 功能
 
-- **一键注入启动**：自动识别 Mono / IL2CPP，按需勾选组件后直接启动；IL2CPP 游戏首次启动会先生成注入组件，再自动重启进游戏。
+- **多引擎原生支持（v1.1.0 新增）**：统一 20+ 引擎指纹识别与启动器，除 Unity（含 Unity 6000.6 MetadataVer 108 兼容与全原生 IL2CPP C API 运行时）外，新增 Web / Chromium CDP 桥接（RPG Maker MV/MZ、Twine/SugarCube 纯 HTML、TyranoBuilder、Electron）、Ren'Py 7/8 轻量桥接与原生 C++ 内存修改 / 硬件断点代码补丁引擎（覆盖 Godot、Unreal、KiriKiri、WOLF、GameMaker 等）。
+- **一键注入与低开销模式**：自动识别 Mono / IL2CPP，默认隐藏 BepInEx 控制台黑框并将 RuntimeUnityEditor 设为可选默认关闭，消除基线每帧开销；IL2CPP 首次启动自动生成注入组件并重启进游戏。
 - **大模型实时翻译**：XUnity.AutoTranslator 接你自己的模型，支持 Chat Completions / Responses / Anthropic Messages / Gemini 四种接口和流式输出，附带术语表、游戏内词典和中文字体设置。
 - **去马赛克**：按模块选择，Mono 和 IL2CPP 都支持。
 - **作弊工具**：RuntimeUnityEditor 加内置控制页，可以调游戏速度（Ctrl+Alt+↑ / ↓ 切档，Ctrl+Alt+0 回到 1×）、查找和读写对象、开关当前游戏的翻译。配合 Unity Agent 还能做这些经典作弊：
@@ -103,7 +104,7 @@
 | Unity Mono | BepInEx 5.4.23.6（LGPL-2.1）、XUnity.AutoTranslator 5.6.2 + ResourceRedirector 2.1.0（MIT）、UniversalUnityDemosaics 1.7（GPL-3.0）、RuntimeUnityEditor 6.3.2（GPL-3.0） |
 | Unity IL2CPP | BepInEx 6.0.0-be.788（LGPL-2.1）、XUnity.AutoTranslator 5.6.2 + ResourceRedirector 2.1.0（MIT）、UniversalUnityDemosaics 1.7（GPL-3.0）、Eikanya/UnityDemosaic v1.6.0（MIT）、RuntimeUnityEditor 6.3.2（GPL-3.0） |
 
-不是 Unity 的游戏（虚幻、RPG Maker 等）会被识别出来并提示「不是 Unity 游戏」，不会安装任何东西。
+非 Unity 游戏（RPG Maker MV/MZ、Twine/HTML、Ren'Py、Godot、Unreal、KiriKiri 等）会由引擎识别器自动匹配对应桥接或原生内存修改模式，不会向目录安装 BepInEx。
 
 </details>
 

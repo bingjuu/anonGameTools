@@ -2,6 +2,7 @@
 
 #include "ConfigManager.h"
 #include "ConsolePresentation.h"
+#include "EngineDetector.h"
 #include "LogManager.h"
 #include <QCoreApplication>
 #ifdef Q_OS_WIN
@@ -53,8 +54,8 @@ static const char *URL_XUAT_IL2CPP =
     "https://github.com/bbepis/XUnity.AutoTranslator/releases/download/v5.6.2/XUnity.AutoTranslator-BepInEx-IL2CPP-5.6.2.zip";
 static const char *URL_RR_IL2CPP =
     "https://github.com/bbepis/XUnity.AutoTranslator/releases/download/v5.6.2/XUnity.ResourceRedirector-BepInEx-IL2CPP-2.1.0.zip";
-static const char *URL_UUD_IL2CPP =
-    "https://github.com/ManlyMarco/UniversalUnityDemosaics/releases/download/v1.7/UniversalUnityDemosaics_BepInEx6_IL2CPP_net6_v1.7.zip";
+// TEMPORARY_UPSTREAM_WORKAROUND: UUD v1.7 DumbRendererDemosaic reads renderer.material (cloning/detaching
+// materials in Naninovel/Spine/Live2D); replaced by SafeRendererDemosaic (sharedMaterials-only in UnityToolsBridge).
 // Eikanya/UnityDemosaic（README 声明 MIT）：仅 IL2CPP 构建，官方发布为裸 DLL（非 zip）；
 // Demosaic.IL2CPP.dll 不随发布包提供：vendor/ 里有就用，没有时从下面的官方地址下载并缓存。
 // v1.6.0 的程序集版本仍是 1.7.9（v1.5.3 也是），只能按 sha256 认
@@ -105,10 +106,8 @@ QString findVendorZip(const QString &prefix, const QString &suffix)
 
 bool isIl2CppGame(const QString &gameDir)
 {
-    const QDir d(gameDir);
-    for (const QFileInfo &di : d.entryInfoList(QStringList() << "*_Data", QDir::Dirs))
-        if (QDir(di.absoluteFilePath()).exists("il2cpp_data")) return true;
-    return false;
+    if (gameDir.isEmpty()) return false;
+    return engine::detect(gameDir).kind == engine::EngineKind::UnityIl2Cpp;
 }
 
 bool isPureAscii(const QString &s)
@@ -201,24 +200,7 @@ UnityVersion detectUnityVersion(const QString &gameDir)
 int detectIl2CppMetadataVersion(const QString &gameDir)
 {
     if (gameDir.isEmpty()) return 0;
-    const QDir d(gameDir);
-    for (const QFileInfo &di : d.entryInfoList(QStringList() << QStringLiteral("*_Data"), QDir::Dirs)) {
-        QFile f(di.absoluteFilePath() + QStringLiteral("/il2cpp_data/Metadata/global-metadata.dat"));
-        if (!f.exists()) continue;
-        if (!f.open(QIODevice::ReadOnly)) return 0;
-        const QByteArray head = f.read(8);
-        if (head.size() < 8) return 0;
-        auto u32 = [&head](int off) {
-            return quint32(quint8(head[off]))
-                 | (quint32(quint8(head[off + 1])) << 8)
-                 | (quint32(quint8(head[off + 2])) << 16)
-                 | (quint32(quint8(head[off + 3])) << 24);
-        };
-        if (u32(0) != 0xFAB11BAFu) return 0;
-        const quint32 ver = u32(4);
-        return (ver <= 0x7FFFFFFFu) ? int(ver) : 0;
-    }
-    return 0;
+    return engine::detect(gameDir).il2cppMetadataVersion;
 }
 
 bool isMonoCorlibStripped(const QString &gameDir)
@@ -673,9 +655,30 @@ bool isXuatDeployed(const QString &gameDir)
         && QFile::exists(gameDir + "/BepInEx/config/AutoTranslatorConfig.ini");
 }
 
+static bool isSafeRendererDemosaicEnabled(const QString &gameDir)
+{
+    QFile f(gameDir + "/BepInEx/config/UnityTools.SafeRendererDemosaic.cfg");
+    if (!f.open(QIODevice::ReadOnly)) return false;
+    bool inGeneral = false;
+    for (const QByteArray &raw : f.readAll().split('\n')) {
+        const QString line = QString::fromUtf8(raw).trimmed();
+        if (line.startsWith('[') && line.endsWith(']')) {
+            inGeneral = (line.compare(QStringLiteral("[General]"), Qt::CaseInsensitive) == 0);
+            continue;
+        }
+        if (!inGeneral || line.startsWith('#')) continue;
+        const qsizetype eq = line.indexOf('=');
+        if (eq > 0 && line.left(eq).trimmed().compare(QStringLiteral("Enabled"), Qt::CaseInsensitive) == 0)
+            return line.mid(eq + 1).trimmed().compare(QStringLiteral("true"), Qt::CaseInsensitive) == 0;
+    }
+    return false;
+}
+
 bool isDemosaicDeployed(const QString &gameDir)
 {
-    return hasPluginDll(gameDir, "Demosaic");
+    return hasPluginDll(gameDir, "Demosaic")
+        || (QFile::exists(gameDir + "/BepInEx/plugins/UnityToolsBridge.dll")
+            && isSafeRendererDemosaicEnabled(gameDir));
 }
 
 bool isCheatDeployed(const QString &gameDir)
@@ -810,7 +813,11 @@ Install bepinexInstall(const QString &gameDir, QString *version)
     const bool hasMain = found.contains(main, Qt::CaseInsensitive);
     const QString v = productVersion(core + (hasMain ? main : found.contains("BepInEx.Core.dll", Qt::CaseInsensitive) ? "BepInEx.Core.dll" : found.first()));
     if (version) *version = v;
-    return hasMain && (il2cpp ? v.endsWith("-be.788") : v.startsWith("5.4.")) ? Install::Compatible : Install::Incompatible;
+    // TEMPORARY_UPSTREAM_PATCH: remove when BepInEx BE merges BepInEx#1434 + Il2CppInterop#292/#297
+    const bool il2cppCompatPatched = il2cpp && hasMain
+        && QFile::exists(core + QStringLiteral(".v108_compat_patch"))
+        && v.startsWith(QStringLiteral("6."));
+    return hasMain && (il2cpp ? (v.endsWith("-be.788") || il2cppCompatPatched) : v.startsWith("5.4.")) ? Install::Compatible : Install::Incompatible;
 }
 
 Install xuatInstall(const QString &gameDir, QString *version)
@@ -1210,14 +1217,14 @@ void scanDemosaicLog(const QString &gameDir, DemosaicScan &scan)
     const qsizetype end = chunk.lastIndexOf('\n') + 1; // 未写完的末行留到下次
     scan.offset += end;
     for (const QByteArray &line : chunk.left(end).split('\n')) {
-        if (line.contains("Removing mozaic material") || line.contains("Disabling mozaic renderer") || line.contains("Replacing shared material")) {
+        if (line.contains("Removing mozaic material") || line.contains("Disabling mozaic renderer") || line.contains("Disabling mosaic renderer") || line.contains("Replacing shared material")) {
             ++scan.removed;
             qsizetype at = 0; // 路径 = "from renderer " 之后，否则 "material " / "renderer " 之后
             for (const QByteArray &marker : {QByteArray("from renderer "), QByteArray("material "), QByteArray("renderer ")})
                 if (const qsizetype i = line.indexOf(marker); i >= 0) { at = i + marker.size(); break; }
             scan.lastPaths << QString::fromUtf8(line.mid(at)).trimmed();
             if (scan.lastPaths.size() > 3) scan.lastPaths.removeFirst();
-        } else if (line.contains("Demosaic") && line.contains("Loading [")) {
+        } else if ((line.contains("Demosaic") && line.contains("Loading [")) || line.contains("[SafeRendererDemosaic] Enabled")) {
             scan.loaded = true;
         } else if (line.contains("Demosaic") && line.contains("[Error")) {
             scan.error = true;
@@ -1784,12 +1791,14 @@ bool setXuatIniValue(const QString &gameDir, const QString &section, const QStri
     return true;
 }
 
+static bool setBepInExCfgValue(const QString &gameDir, const QString &sectionName, const QString &key, const QString &value, QString *err);
+
 bool ensureBepInExIl2Cpp(const QString &gameDir, const QString &exePath, QString *err)
 {
     const bool hasCore = QFile::exists(gameDir + "/BepInEx/core/BepInEx.Unity.IL2CPP.dll"); // 6.x IL2CPP 主模块
     if (hasCore && hasDoorstopProxy(gameDir)) {
-        if (isDoorstopEnabled(gameDir)) return true;
-        if (repairDoorstopEnabledOnly(gameDir, err)) return true;
+        if (isDoorstopEnabled(gameDir)) return setConsoleEnabled(gameDir, false, err);
+        if (repairDoorstopEnabledOnly(gameDir, err)) return setConsoleEnabled(gameDir, false, err);
     }
     const quint16 machine = readPEMachineType(exePath); // 0/未知 → x64
     const int idx = (machine == 0x014C) ? 1 : 0;
@@ -1804,6 +1813,157 @@ bool ensureBepInExIl2Cpp(const QString &gameDir, const QString &exePath, QString
                              "Unpacked, but the BepInEx 6 IL2CPP core or Doorstop proxy is incomplete");
         return false;
     }
+    return setConsoleEnabled(gameDir, false, err);
+}
+
+// TEMPORARY_UPSTREAM_PATCH: remove when BepInEx BE merges BepInEx#1434 + Il2CppInterop#292/#297
+bool ensureIl2CppMetadataCompatPatch(const QString &gameDir, int metadataVersion,
+                                     QString *err, bool *appliedOut)
+{
+    if (appliedOut) *appliedOut = false;
+    if (metadataVersion < 107) return true;
+
+    const QString coreDir = gameDir + QStringLiteral("/BepInEx/core");
+    const QString markerPath = coreDir + QStringLiteral("/.v108_compat_patch");
+    const QString cpp2ilPath = coreDir + QStringLiteral("/Cpp2IL.Core.dll");
+    const QString il2cppRuntimePath = coreDir + QStringLiteral("/Il2CppInterop.Runtime.dll");
+    const QString zip = findVendorZip(QStringLiteral("BepInEx-IL2CPP-Metadata108-Patch"), QStringLiteral(".zip"));
+    const QString vendorZipSha = zip.isEmpty() ? QString() : fileSha256(zip);
+
+    if (QFile::exists(markerPath)
+        && QFile::exists(cpp2ilPath)
+        && QFile::exists(il2cppRuntimePath)
+        && QFile::exists(coreDir + QStringLiteral("/TerraFX.Interop.Windows.dll"))) {
+        QFile markerIn(markerPath);
+        if (markerIn.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            QString recordedZipSha;
+            QString recordedLegacyZipSha;
+            QString recordedCpp2ilSha;
+            QString recordedRuntimeSha;
+            while (!markerIn.atEnd()) {
+                const QString line = QString::fromUtf8(markerIn.readLine()).trimmed();
+                if (line.startsWith(QStringLiteral("patch_zip_sha256="))) {
+                    recordedZipSha = line.mid(17).trimmed();
+                } else if (line.startsWith(QStringLiteral("zip_sha256="))) {
+                    recordedLegacyZipSha = line.mid(11).trimmed();
+                } else if (line.startsWith(QStringLiteral("cpp2il_sha256="))) {
+                    recordedCpp2ilSha = line.mid(14).trimmed();
+                } else if (line.startsWith(QStringLiteral("il2cpp_runtime_sha256="))) {
+                    recordedRuntimeSha = line.mid(22).trimmed();
+                }
+            }
+            const QString effectiveRecordedZipSha = !recordedZipSha.isEmpty() ? recordedZipSha : recordedLegacyZipSha;
+            const QString currentCpp2ilSha = fileSha256(cpp2ilPath);
+            const QString currentRuntimeSha = fileSha256(il2cppRuntimePath);
+            const bool cpp2ilMatches = !recordedCpp2ilSha.isEmpty() && !currentCpp2ilSha.isEmpty()
+                && recordedCpp2ilSha.compare(currentCpp2ilSha, Qt::CaseInsensitive) == 0;
+            const bool runtimeMatches = !recordedRuntimeSha.isEmpty() && !currentRuntimeSha.isEmpty()
+                && recordedRuntimeSha.compare(currentRuntimeSha, Qt::CaseInsensitive) == 0;
+            const bool zipMatches = vendorZipSha.isEmpty()
+                || (!effectiveRecordedZipSha.isEmpty()
+                    && effectiveRecordedZipSha.compare(vendorZipSha, Qt::CaseInsensitive) == 0);
+            if (cpp2ilMatches && runtimeMatches && zipMatches) {
+                return true;
+            }
+        }
+    }
+
+    if (zip.isEmpty()) {
+        if (err) {
+            *err = text("未找到 Unity 6000.5+ (Metadata v%1) 临时兼容补丁包（BepInEx-IL2CPP-Metadata108-Patch.zip）",
+                        "Temporary Unity 6000.5+ (Metadata v%1) compatibility patch archive not found (BepInEx-IL2CPP-Metadata108-Patch.zip)")
+                       .arg(metadataVersion);
+        }
+        return false;
+    }
+
+    QTemporaryDir tmp;
+    if (!tmp.isValid()) {
+        if (err) *err = text("无法创建临时解压目录", "Could not create temporary extraction folder");
+        return false;
+    }
+    if (!extractZip(zip, tmp.path(), err)) return false;
+
+    const QDir stageRoot(tmp.path());
+    const QString stageCore = tmp.filePath(QStringLiteral("BepInEx/core"));
+    QList<std::pair<QString, QString>> copies;
+    QSet<QString> plannedDst;
+    QStringList backupList;
+
+    if (QDir(stageCore).exists()) {
+        QDirIterator it(stageCore, QDir::Files | QDir::Hidden, QDirIterator::Subdirectories);
+        while (it.hasNext()) {
+            const QString srcPath = it.next();
+            const QFileInfo fi(srcPath);
+            if (isLink(fi)) continue;
+            const QString rel = stageRoot.relativeFilePath(srcPath);
+            if (!insideGame(rel)) continue;
+            const QString dstPath = gameDir + QLatin1Char('/') + rel;
+            copies.append({srcPath, dstPath});
+            plannedDst.insert(rel.toLower());
+            backupList << dstPath;
+        }
+    }
+
+    if (copies.isEmpty()) {
+        if (err) {
+            *err = text("Unity 6000.5+ 临时兼容补丁包内未找到 BepInEx/core 文件",
+                        "No BepInEx/core files found inside the temporary Unity 6000.5+ compatibility patch archive");
+        }
+        return false;
+    }
+
+    const QString noticeSrc = tmp.filePath(QStringLiteral("THIRD-PARTY-PATCH-NOTICE.txt"));
+    const QString noticeRel = QStringLiteral("BepInEx/core/THIRD-PARTY-PATCH-NOTICE.txt");
+    if (QFileInfo(noticeSrc).isFile() && !isLink(QFileInfo(noticeSrc)) && !plannedDst.contains(noticeRel.toLower())) {
+        const QString noticeDst = gameDir + QLatin1Char('/') + noticeRel;
+        copies.append({noticeSrc, noticeDst});
+        plannedDst.insert(noticeRel.toLower());
+        backupList << noticeDst;
+    }
+
+    backupList << markerPath;
+    if (!backupPaths(gameDir, backupList, err)) return false;
+
+    for (const auto &[srcPath, dstPath] : copies) {
+        if (!QDir().mkpath(QFileInfo(dstPath).absolutePath())) {
+            if (err) *err = text("无法创建目录 %1", "Could not create folder %1").arg(QDir::toNativeSeparators(QFileInfo(dstPath).absolutePath()));
+            return false;
+        }
+        QFile in(srcPath);
+        if (!in.open(QIODevice::ReadOnly)) {
+            if (err) *err = in.errorString();
+            return false;
+        }
+        const QByteArray payload = in.readAll();
+        QSaveFile out(dstPath);
+        if (!out.open(QIODevice::WriteOnly) || out.write(payload) != payload.size() || !out.commit()) {
+            if (err) *err = out.errorString();
+            return false;
+        }
+    }
+
+    if (!QDir().mkpath(coreDir)) {
+        if (err) *err = text("无法创建目录 %1", "Could not create folder %1").arg(QDir::toNativeSeparators(coreDir));
+        return false;
+    }
+    const QString finalZipSha = !vendorZipSha.isEmpty() ? vendorZipSha : fileSha256(zip);
+    const QByteArray markerContent = QStringLiteral(
+        "patch=BepInEx-IL2CPP-Metadata108-Patch\n"
+        "sources=BepInEx#1434@f456ac7+Il2CppInterop#292@72a5fd3+Il2CppInterop#297@bf8b7ea\n"
+        "patch_zip_sha256=%1\n"
+        "zip_sha256=%1\n"
+        "cpp2il_sha256=%2\n"
+        "il2cpp_runtime_sha256=%3\n"
+        "metadata_version=%4\n")
+        .arg(finalZipSha, fileSha256(cpp2ilPath), fileSha256(il2cppRuntimePath)).arg(metadataVersion).toUtf8();
+    QSaveFile markerOut(markerPath);
+    if (!markerOut.open(QIODevice::WriteOnly) || markerOut.write(markerContent) != markerContent.size() || !markerOut.commit()) {
+        if (err) *err = markerOut.errorString();
+        return false;
+    }
+
+    if (appliedOut) *appliedOut = true;
     return true;
 }
 
@@ -1870,6 +2030,75 @@ bool configureTranslationLaunch(const QString &gameDir, const AppConfig &config,
         && setXuatIniValue(gameDir, "Custom", "Url", QStringLiteral("http://127.0.0.1:%1").arg(config.port), err);
 }
 
+static QStringList gameAssemblyDirs(const QString &gameDir)
+{
+    QStringList dirs;
+    const QDir root(gameDir);
+    for (const QFileInfo &di : root.entryInfoList(QStringList() << QStringLiteral("*_Data"), QDir::Dirs)) {
+        const QString managed = di.absoluteFilePath() + QStringLiteral("/Managed");
+        if (QDir(managed).exists() && !QDir(managed).entryList({QStringLiteral("*.dll")}, QDir::Files).isEmpty())
+            dirs << managed;
+    }
+    const QString interop = gameDir + QStringLiteral("/BepInEx/interop");
+    if (QDir(interop).exists() && !QDir(interop).entryList({QStringLiteral("*.dll")}, QDir::Files).isEmpty())
+        dirs << interop;
+    return dirs;
+}
+
+static bool anyDirHasAssemblyMatching(const QStringList &dirs, const QStringList &nameFilters)
+{
+    for (const QString &dir : dirs) {
+        if (!QDir(dir).entryList(nameFilters, QDir::Files).isEmpty())
+            return true;
+    }
+    return false;
+}
+
+static QString buildSmartTextFrameworksSection(const QString &gameDir)
+{
+    const QStringList dirs = gameAssemblyDirs(gameDir);
+    // 首次部署 IL2CPP 时 BepInEx/interop 尚未生成（且无 *_Data/Managed）：
+    // 无法判断游戏是否使用 NGUI / FairyGUI / UIElements，保守开启以免永久丢失翻译
+    const bool canInspect = !dirs.isEmpty();
+    const bool hasNgui = !canInspect || anyDirHasAssemblyMatching(dirs, {QStringLiteral("*NGUI*.dll")});
+    const bool hasFairy = !canInspect || anyDirHasAssemblyMatching(dirs, {QStringLiteral("*FairyGUI*.dll")});
+    const bool hasUiElements = !canInspect || anyDirHasAssemblyMatching(dirs, {QStringLiteral("UnityEngine.UIElementsModule.dll")});
+    return QStringLiteral(
+        "\n[TextFrameworks]\n"
+        "EnableUGUI=True\n"
+        "EnableNGUI=%1\n"
+        "EnableTextMeshPro=True\n"
+        "EnableTextMesh=False\n"
+        "EnableIMGUI=False\n"
+        "EnableFairyGUI=%2\n"
+        "EnableUIElements=%3\n")
+        .arg(hasNgui ? QStringLiteral("True") : QStringLiteral("False"),
+             hasFairy ? QStringLiteral("True") : QStringLiteral("False"),
+             hasUiElements ? QStringLiteral("True") : QStringLiteral("False"));
+}
+
+static bool writeFreshXuatIni(const QString &gameDir, const AppConfig &config, QString *err)
+{
+    const QString ini = gameDir + QStringLiteral("/BepInEx/config/AutoTranslatorConfig.ini");
+    if (!backupPaths(gameDir, {ini}, err)) return false;
+    QDir().mkpath(gameDir + QStringLiteral("/BepInEx/config"));
+    QFile f(ini);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        if (err) *err = f.errorString();
+        return false;
+    }
+    const QString content = QStringLiteral(
+        "[General]\nMaxConcurrentTranslations=%1\nMaxTranslationsPerRequest=%2\n\n"
+        "[Service]\nEndpoint=%3\nFallbackEndpoint=\n\n"
+        "[Custom]\nUrl=http://127.0.0.1:6800\n")
+        .arg(config.max_concurrency)
+        .arg(config.max_batch_lines)
+        .arg(QStringLiteral("anonGameToolsTranslate"))
+        + buildSmartTextFrameworksSection(gameDir);
+    f.write(content.toUtf8());
+    return true;
+}
+
 bool ensureXUATIl2Cpp(const QString &gameDir, const AppConfig &config, QString *err)
 {
     const bool complete = QFile::exists(gameDir + "/BepInEx/core/XUnity.Common.dll")
@@ -1892,17 +2121,7 @@ bool ensureXUATIl2Cpp(const QString &gameDir, const AppConfig &config, QString *
     // 接管配置与 Mono 链路相同（键名见 Mono 版 ensureXUAT）
     const QString ini = gameDir + "/BepInEx/config/AutoTranslatorConfig.ini";
     if (!QFile::exists(ini)) {
-        if (!backupPaths(gameDir, {ini}, err)) return false;
-        QDir().mkpath(gameDir + "/BepInEx/config");
-        QFile f(ini);
-        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-            if (err) *err = f.errorString();
-            return false;
-        }
-        f.write(QString("[General]\nMaxConcurrentTranslations=%1\nMaxTranslationsPerRequest=%2\n\n[Service]\nEndpoint=%3\nFallbackEndpoint=\n\n[Custom]\nUrl=http://127.0.0.1:6800\n")
-                    .arg(config.max_concurrency)
-                    .arg(config.max_batch_lines)
-                    .arg("anonGameToolsTranslate").toUtf8());
+        if (!writeFreshXuatIni(gameDir, config, err)) return false;
     } else {
         // 已有 ini（旧模板建的）可能缺并发键，补齐防串行
         setXuatIniValue(gameDir, "General", "MaxConcurrentTranslations",
@@ -1925,19 +2144,46 @@ QStringList demosaicModules(bool il2cpp)
 
 QStringList defaultDemosaicModules(bool il2cpp)
 {
-    if (il2cpp) return {"DumbRenderer"};
+    if (il2cpp) return {"Eikanya"};
     return {"DumbRenderer", "CombinedMesh"};
 }
 
-// 全新安装第一步：只删本工具发放的确切文件——UUD 各模块 DLL（Mono 平铺 / IL2CPP net6）、Eikanya，
-// 以及它们按插件 GUID 生成的 cfg（manlymarco.<模块>Demosaic / DumbRendererDemosaicPlugin / Eikanya 的 GUID「demosaic」）；
-// 仍选着的模块的 cfg 保留（游戏运行时生成、用户可能调过；删了下次运行又生成，相同的重启就不再是改动）。
+// TEMPORARY_UPSTREAM_WORKAROUND: UUD v1.7 DumbRendererDemosaic reads renderer.material (cloning/detaching
+// materials in Naninovel/Spine/Live2D); replaced by SafeRendererDemosaic (sharedMaterials-only in UnityToolsBridge).
+static constexpr const char *SAFE_RENDERER_CFG_REL = "config/UnityTools.SafeRendererDemosaic.cfg";
+static QByteArray defaultSafeRendererCfg(bool enabled)
+{
+    return QByteArray(
+        "## Settings file was created by plugin SafeRendererDemosaic v1.0.0\r\n"
+        "## Plugin GUID: UnityTools.SafeRendererDemosaic\r\n"
+        "\r\n"
+        "[General]\r\n"
+        "\r\n"
+        "## Enable safe read-only renderer demosaic (reads sharedMaterials only; avoids cloning materials).\r\n"
+        "# Setting type: Boolean\r\n"
+        "# Default value: false\r\n"
+        "Enabled = ") + (enabled ? "true" : "false") + QByteArray(
+        "\r\n"
+        "\r\n"
+        "## Slash-separated case-insensitive keywords matched against renderer name, sharedMaterial name, and shader name.\r\n"
+        "# Setting type: String\r\n"
+        "# Default value: mozaic/mosaic/mozaik/mosaik/pixelate/censor/cenzor/masaco\r\n"
+        "Mozaic search strings = mozaic/mosaic/mozaik/mosaik/pixelate/censor/cenzor/masaco\r\n");
+}
+
+// 全新安装第一步：只删本工具发放的确切文件——UUD 各模块 DLL（含遗留 DumbRendererDemosaic*.dll）、Eikanya，
+// 以及它们按插件 GUID 生成的 cfg（UnityTools.SafeRendererDemosaic / manlymarco.<模块>Demosaic / DumbRendererDemosaicPlugin / Eikanya「demosaic」）；
+// 仍选着的模块的 cfg 保留（游戏运行时生成、用户可能调过；删了下次运行又生成，相同的重启就不再是改动）；
+// 遗留有缺陷的 UUD DumbRendererDemosaic*.dll 及其 cfg 无论是否勾选 DumbRenderer 都清理（由 SafeRendererDemosaic 替代）。
 // 用户自己的同类插件不动。删前先备份；被占用（游戏仍在运行）即报错
-// 本工具发放的去马赛克模块 → {插件 DLL, cfg}（BepInEx/ 下的相对路径；cfg 名 = 插件 GUID）
+// 本工具发放的去马赛克模块 → {插件 DLL（可为空，表示随 UnityToolsBridge 启用）, cfg}（BepInEx/ 下的相对路径；cfg 名 = 插件 GUID）
 static QList<std::pair<QString, QStringList>> shippedDemosaicFiles()
 {
-    QList<std::pair<QString, QStringList>> shipped {{"DumbRenderer", {"plugins/DumbRendererDemosaic_Il2Cpp_net6.dll", "config/DumbRendererDemosaicPlugin.cfg"}},
-                                                    {"Eikanya", {"plugins/Demosaic.IL2CPP.dll", "config/demosaic.cfg"}}};
+    QList<std::pair<QString, QStringList>> shipped {
+        {"DumbRenderer", {"", SAFE_RENDERER_CFG_REL}},
+        {"DumbRenderer", {"plugins/DumbRendererDemosaic_Il2Cpp_net6.dll", "config/DumbRendererDemosaicPlugin.cfg"}},
+        {"Eikanya", {"plugins/Demosaic.IL2CPP.dll", "config/demosaic.cfg"}}
+    };
     for (const QString &module : demosaicModules(false))
         shipped.append({module, {"plugins/" + module + "Demosaic.dll", "config/manlymarco." + module + "Demosaic.cfg"}});
     return shipped;
@@ -1947,9 +2193,14 @@ static bool removeDemosaicFiles(const QString &gameDir, const QStringList &modul
 {
     QStringList present;
     for (const auto &[module, files] : shippedDemosaicFiles())
-        for (const QString &file : files)
-            if (!(file.startsWith("config/") && modules.contains(module)) && QFile::exists(gameDir + "/BepInEx/" + file))
+        for (const QString &file : files) {
+            if (file.isEmpty()) continue;
+            const bool keepCfg = file.startsWith("config/") && (
+                (modules.contains(module) && (module != "DumbRenderer" || file == QLatin1String(SAFE_RENDERER_CFG_REL)))
+                || (!modules.isEmpty() && file == QLatin1String(SAFE_RENDERER_CFG_REL)));
+            if (!keepCfg && QFile::exists(gameDir + "/BepInEx/" + file))
                 present << gameDir + "/BepInEx/" + file;
+        }
     if (!backupPaths(gameDir, present, err)) return false;
     for (const QString &path : present) {
         if (QFile::remove(path)) continue;
@@ -1966,9 +2217,112 @@ static QStringList cfgLines(const QString &cfg, QString *eol)
     const QString text = file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll()) : QString();
     *eol = text.contains("\r\n") || text.isEmpty() ? "\r\n" : "\n";
     QStringList lines = text.split('\n');
-    if (lines.last().isEmpty()) lines.removeLast();
+    if (!lines.isEmpty() && lines.last().isEmpty()) lines.removeLast();
     for (QString &line : lines) if (line.endsWith('\r')) line.chop(1);
     return lines;
+}
+
+// 原位改写 BepInEx 插件 cfg（保留注释与行尾；已全部匹配目标值时幂等早退，不动文件、不登记还原点）
+static bool patchBepInExPluginCfg(const QString &gameDir, const QString &cfg,
+                                  const QList<std::pair<QString, QString>> &changes, QString *err)
+{
+    const bool existed = QFile::exists(cfg);
+    QString eol;
+    QStringList lines = cfgLines(cfg, &eol);
+    bool changed = !existed;
+    for (const auto &[key, value] : changes) {
+        const QString section = key.section('/', 0, 0), name = key.section('/', 1);
+        qsizetype begin = lines.indexOf("[" + section + "]"), at = -1, last = begin;
+        for (qsizetype i = begin + 1; begin >= 0 && i < lines.size() && !lines[i].trimmed().startsWith('['); ++i) {
+            const QString line = lines[i].trimmed();
+            if (!line.isEmpty()) last = i;
+            if (!line.startsWith('#') && line.indexOf('=') > 0 && line.left(line.indexOf('=')).trimmed() == name) at = i;
+        }
+        const QString entry = name + " = " + value;
+        if (at >= 0) {
+            const qsizetype eq = lines[at].indexOf('=');
+            if (eq > 0 && lines[at].mid(eq + 1).trimmed() == value) continue;
+            lines[at] = entry;
+            changed = true;
+        } else if (begin >= 0) {
+            lines.insert(last + 1, entry);
+            changed = true;
+        } else {
+            if (!lines.isEmpty() && !lines.last().trimmed().isEmpty()) lines << QString();
+            lines << "[" + section + "]" << entry;
+            changed = true;
+        }
+    }
+    if (!changed) return true;
+    if (!backupPaths(gameDir, {cfg}, err)) return false;
+    QDir().mkpath(QFileInfo(cfg).absolutePath());
+    QSaveFile out(cfg);
+    if (out.open(QIODevice::WriteOnly) && out.write((lines.join(eol) + eol).toUtf8()) >= 0 && out.commit())
+        return true;
+    if (err) *err = text("无法写入 %1（%2）", "Could not write %1 (%2)").arg(QDir::toNativeSeparators(cfg), out.errorString());
+    return false;
+}
+
+static bool ensureSafeRendererDemosaicCfg(const QString &gameDir, bool enabled, QString *err)
+{
+    const QString path = gameDir + "/BepInEx/" + QLatin1String(SAFE_RENDERER_CFG_REL);
+    if (QFile::exists(path)) {
+        return patchBepInExPluginCfg(gameDir, path,
+                                     {{QStringLiteral("General/Enabled"), enabled ? QStringLiteral("true") : QStringLiteral("false")}},
+                                     err);
+    }
+    if (!backupPaths(gameDir, {path}, err)) return false;
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QSaveFile out(path);
+    if (out.open(QIODevice::WriteOnly) && out.write(defaultSafeRendererCfg(enabled)) >= 0 && out.commit())
+        return true;
+    if (err) *err = text("无法写入 %1（%2）", "Could not write %1 (%2)").arg(QDir::toNativeSeparators(path), out.errorString());
+    return false;
+}
+
+static QString readCfgValue(const QStringList &lines, const QString &section, const QString &name)
+{
+    const QString header = QLatin1Char('[') + section + QLatin1Char(']');
+    bool inSection = false;
+    for (const QString &raw : lines) {
+        const QString line = raw.trimmed();
+        if (line.startsWith(QLatin1Char('[')) && line.endsWith(QLatin1Char(']'))) {
+            inSection = (line == header);
+            continue;
+        }
+        if (!inSection || line.isEmpty() || line.startsWith(QLatin1Char('#'))) continue;
+        const qsizetype eq = line.indexOf(QLatin1Char('='));
+        if (eq > 0 && line.left(eq).trimmed() == name)
+            return line.mid(eq + 1).trimmed();
+    }
+    return QString();
+}
+
+static bool isUntunedEikanyaStockCfg(const QString &cfgPath)
+{
+    QString eol;
+    const QStringList lines = cfgLines(cfgPath, &eol);
+    const QString switchOff = readCfgValue(lines, QStringLiteral("Advanced"), QStringLiteral("EnableMosaicSwitchOff"));
+    const QString interval = readCfgValue(lines, QStringLiteral("Scan"), QStringLiteral("PeriodicScanInterval"));
+    const QString reverify = readCfgValue(lines, QStringLiteral("Scan"), QStringLiteral("ReverifyProcessedRenderers"));
+    bool intervalOk = false;
+    const double intervalVal = interval.toDouble(&intervalOk);
+    return switchOff.compare(QStringLiteral("true"), Qt::CaseInsensitive) == 0
+        && intervalOk && intervalVal == 10.0
+        && reverify.compare(QStringLiteral("true"), Qt::CaseInsensitive) == 0;
+}
+
+static bool tuneEikanyaDemosaicCfg(const QString &gameDir, QString *err)
+{
+    const QString path = gameDir + "/BepInEx/config/demosaic.cfg";
+    if (QFile::exists(path) && !isUntunedEikanyaStockCfg(path))
+        return true;
+    return patchBepInExPluginCfg(gameDir, path, {
+        {QStringLiteral("Advanced/EnableMosaicSwitchOff"), QStringLiteral("false")},
+        {QStringLiteral("Scan/PeriodicScanInterval"), QStringLiteral("30")},
+        {QStringLiteral("Scan/ReverifyProcessedRenderers"), QStringLiteral("false")},
+        {QStringLiteral("Scan/WatchlistRecheckInterval"), QStringLiteral("5")}
+    }, err);
 }
 
 QJsonArray demosaicConfigs(const QString &gameDir)
@@ -1979,11 +2333,12 @@ QJsonArray demosaicConfigs(const QString &gameDir)
     QJsonArray modules;
     const QString root = gameDir + "/BepInEx/";
     for (const auto &[module, files] : shippedDemosaicFiles()) {
+        const QString dll = files[0].isEmpty() ? QString() : root + files[0];
         const QString cfg = root + files[1];
-        if (!QFile::exists(root + files[0]) && !QFile::exists(cfg)) continue;
+        if ((dll.isEmpty() || !QFile::exists(dll)) && !QFile::exists(cfg)) continue;
         QJsonObject item{{"module", module}, {"guid", QFileInfo(cfg).completeBaseName()}, {"cfg", QDir::toNativeSeparators(cfg)}, {"cfgExists", QFile::exists(cfg)}};
         if (module == "Eikanya") { // v1.5.3 与 v1.6.0 的程序集版本都是 1.7.9：按 sha256 认
-            const QString sha = fileSha256(root + files[0]);
+            const QString sha = fileSha256(dll);
             item["build"] = sha == "544e34ce1a3149bf4cd5ad89d504b6a86cc4992ae910ce7ec249ac2f20b21a09" ? "v1.6.0"
                           : sha == "dacb9d4ebb0da1a6b3d18fdca6945edd43e5b627564a6acbd123d7ea93b8b718" ? "v1.5.3" : "unknown";
         }
@@ -2023,27 +2378,8 @@ QString normalizeDemosaicValue(const QString &key, const QString &value)
 
 bool writeDemosaicConfig(const QString &gameDir, const QString &cfg, const QList<std::pair<QString, QString>> &changes, QString *err)
 {
-    if (!backupPaths(gameDir, {cfg}, err)) return false; // 还原点「去马赛克设置」：还原到它之前 = 改之前的 cfg（原来没有就删掉）
-    QString eol;
-    QStringList lines = cfgLines(cfg, &eol);
-    for (const auto &[key, value] : changes) {
-        const QString section = key.section('/', 0, 0), name = key.section('/', 1);
-        qsizetype begin = lines.indexOf("[" + section + "]"), at = -1, last = begin;
-        for (qsizetype i = begin + 1; begin >= 0 && i < lines.size() && !lines[i].trimmed().startsWith('['); ++i) {
-            const QString line = lines[i].trimmed();
-            if (!line.isEmpty()) last = i;
-            if (!line.startsWith('#') && line.indexOf('=') > 0 && line.left(line.indexOf('=')).trimmed() == name) at = i;
-        }
-        const QString entry = name + " = " + value;
-        if (at >= 0) lines[at] = entry;                      // 只换值这一行，说明注释原样
-        else if (begin >= 0) lines.insert(last + 1, entry);  // 节里没有这个键：接在该节最后一行后
-        else lines << "[" + section + "]" << entry;          // 没有这个节：追加到文件末尾
-    }
-    QDir().mkpath(QFileInfo(cfg).absolutePath());
-    QSaveFile out(cfg);
-    const bool ok = out.open(QIODevice::WriteOnly) && out.write((lines.join(eol) + eol).toUtf8()) >= 0 && out.commit();
+    const bool ok = patchBepInExPluginCfg(gameDir, cfg, changes, err);
     finishRestorePoint(gameDir, QStringLiteral("去马赛克设置"), QStringLiteral("Demosaic settings"));
-    if (!ok && err) *err = text("无法写入 %1（%2）", "Could not write %1 (%2)").arg(QDir::toNativeSeparators(cfg), out.errorString());
     return ok;
 }
 
@@ -2072,33 +2408,99 @@ bool ensureDemosaicIl2Cpp(const QString &gameDir, const QStringList &modules, QS
         if (err) *err = text("需要先部署 BepInEx 6 IL2CPP 框架", "Install the BepInEx 6 IL2CPP framework first");
         return false;
     }
+    // TEMPORARY_UPSTREAM_WORKAROUND: UUD v1.7 DumbRendererDemosaic reads renderer.material (cloning/detaching
+    // materials in Naninovel/Spine/Live2D); replaced by SafeRendererDemosaic (sharedMaterials-only in UnityToolsBridge).
+    const bool wantSafeRenderer = modules.contains("DumbRenderer");
+    if (wantSafeRenderer && findToolFile("bridge/UnityToolsBridge-il2cpp.dll").isEmpty()) {
+        if (err) *err = text("缺少 %1 Bridge 产物", "The %1 bridge build is missing").arg("IL2CPP");
+        return false;
+    }
     // 先取得所选模块再删旧文件：下载失败时已装模块原样保留。Eikanya 官方发布即裸 DLL，直接复制
-    QString uud, eikanya;
-    if (modules.contains("DumbRenderer") && !obtainZip("UniversalUnityDemosaics_BepInEx6_IL2CPP_net6_", URL_UUD_IL2CPP, &uud, err)) return false;
+    QString eikanya;
     if (modules.contains("Eikanya") && !obtainZip("Demosaic.IL2CPP", URL_EIKANYA_IL2CPP, &eikanya, err, ".dll")) return false;
     return removeDemosaicFiles(gameDir, modules, err)
-        && (uud.isEmpty() || copyFromZip(uud, {"DumbRendererDemosaic_Il2Cpp_net6.dll"}, gameDir, err))
-        && (eikanya.isEmpty() || copyPlugin(gameDir, eikanya, gameDir + "/BepInEx/plugins/Demosaic.IL2CPP.dll", err));
+        && (!wantSafeRenderer || ensureBridge(gameDir, true, err))
+        && (modules.isEmpty() || ensureSafeRendererDemosaicCfg(gameDir, wantSafeRenderer, err))
+        && (eikanya.isEmpty() || (copyPlugin(gameDir, eikanya, gameDir + "/BepInEx/plugins/Demosaic.IL2CPP.dll", err)
+                                  && tuneEikanyaDemosaicCfg(gameDir, err)));
 }
 
-bool ensureCheatSupportIl2Cpp(const QString &gameDir, QString *err)
+// 当未勾选可选 RuntimeUnityEditor (F12) 时，干净移除先前部署的 RUE 目录及散落 DLL/XML（带还原点备份），
+// 让旧注入的游戏下次启动即刻消除 RUE 每帧 Update/OnGUI/FrameEndCo 开销。
+static bool removeRuntimeUnityEditor(const QString &gameDir, QString *err)
 {
-    if (!hasPluginDll(gameDir, "Bepin6.IL2CPP")) {
-        if (!QFile::exists(gameDir + "/BepInEx/core/BepInEx.Unity.IL2CPP.dll")) {
-            if (err) *err = text("需要先部署 BepInEx 6 IL2CPP 框架", "Install the BepInEx 6 IL2CPP framework first");
-            return false;
+    const QString pluginsDir = gameDir + QStringLiteral("/BepInEx/plugins");
+    if (!QDir(pluginsDir).exists()) return true;
+
+    QStringList targets;
+    QSet<QString> seen;
+    const QString rueDir = pluginsDir + QStringLiteral("/RuntimeUnityEditor");
+    const QFileInfo rueDirFi(rueDir);
+    const QString ruePrefix = QDir::cleanPath(rueDir).toLower() + QLatin1Char('/');
+    if (rueDirFi.exists() || isLink(rueDirFi)) {
+        targets << rueDir;
+        seen.insert(QDir::cleanPath(rueDir).toLower());
+    }
+
+    QStringList tree;
+    listTree(pluginsDir, &tree);
+    for (const QString &path : tree) {
+        const QString norm = QDir::cleanPath(path).toLower();
+        if (seen.contains(norm) || norm.startsWith(ruePrefix)) continue;
+        const QFileInfo fi(path);
+        if (fi.isDir() && !isLink(fi)) continue;
+        const QString name = fi.fileName();
+        if (name.startsWith(QStringLiteral("RuntimeUnityEditor"), Qt::CaseInsensitive)
+            && (name.endsWith(QStringLiteral(".dll"), Qt::CaseInsensitive)
+                || name.endsWith(QStringLiteral(".xml"), Qt::CaseInsensitive)
+                || name.endsWith(QStringLiteral(".pdb"), Qt::CaseInsensitive))) {
+            targets << path;
+            seen.insert(norm);
         }
-        QString zip;
-        if (!obtainZip("RuntimeUnityEditor.Bepin6.IL2CPP_", URL_RUE_IL2CPP, &zip, err)) return false;
-        if (!extractIntoGame(zip, gameDir, err)) return false; // zip 自带 BepInEx/plugins 前缀
+    }
+    if (targets.isEmpty()) return true;
+
+    QStringList backupList;
+    for (const QString &target : targets) {
+        const QFileInfo fi(target);
+        backupList << target;
+        if (fi.isDir() && !isLink(fi)) {
+            QStringList sub;
+            listTree(target, &sub);
+            backupList << sub;
+        }
+    }
+    if (!backupPaths(gameDir, backupList, err)) return false;
+    for (const QString &target : targets) {
+        if (removeTree(target)) continue;
+        if (err) *err = text("无法删除 %1（游戏是否仍在运行？）", "Could not delete %1 (is the game still running?)").arg(QDir::toNativeSeparators(target));
+        return false;
+    }
+    return true;
+}
+
+bool ensureCheatSupportIl2Cpp(const QString &gameDir, QString *err, bool includeRue)
+{
+    if (includeRue) {
         if (!hasPluginDll(gameDir, "Bepin6.IL2CPP")) {
-            if (err) *err = text("解压完成但未找到 RuntimeUnityEditor IL2CPP", "Unpacked, but RuntimeUnityEditor IL2CPP is missing");
-            return false;
+            if (!QFile::exists(gameDir + "/BepInEx/core/BepInEx.Unity.IL2CPP.dll")) {
+                if (err) *err = text("需要先部署 BepInEx 6 IL2CPP 框架", "Install the BepInEx 6 IL2CPP framework first");
+                return false;
+            }
+            QString zip;
+            if (!obtainZip("RuntimeUnityEditor.Bepin6.IL2CPP_", URL_RUE_IL2CPP, &zip, err)) return false;
+            if (!extractIntoGame(zip, gameDir, err)) return false; // zip 自带 BepInEx/plugins 前缀
+            if (!hasPluginDll(gameDir, "Bepin6.IL2CPP")) {
+                if (err) *err = text("解压完成但未找到 RuntimeUnityEditor IL2CPP", "Unpacked, but RuntimeUnityEditor IL2CPP is missing");
+                return false;
+            }
         }
+    } else {
+        if (!removeRuntimeUnityEditor(gameDir, err)) return false;
     }
     // IL2CPP chain uses the dedicated BepInEx 6 bridge; never deploy the Mono DLL.
     if (!ensureBridge(gameDir, true, err)) return false;
-    return writeConsoleEnabled(gameDir, err);
+    return setConsoleEnabled(gameDir, false, err);
 }
 
 bool ensureBepInEx(const QString &gameDir, const QString &exePath, QString *err)
@@ -2106,8 +2508,8 @@ bool ensureBepInEx(const QString &gameDir, const QString &exePath, QString *err)
     const bool hasCore = QFile::exists(gameDir + "/BepInEx/core/BepInEx.dll")
                       || QFile::exists(gameDir + "/BepInEx/core/BepInEx.Core.dll"); // 5.x=BepInEx.dll, 6.x=BepInEx.Core.dll
     if (hasCore && hasDoorstopProxy(gameDir)) {
-        if (isDoorstopEnabled(gameDir)) return true;
-        if (repairDoorstopEnabledOnly(gameDir, err)) return true;
+        if (isDoorstopEnabled(gameDir)) return setConsoleEnabled(gameDir, false, err);
+        if (repairDoorstopEnabledOnly(gameDir, err)) return setConsoleEnabled(gameDir, false, err);
     }
     const quint16 machine = readPEMachineType(exePath); // 0/未知 → x64（Review Focus #2）
     const int idx = (machine == 0x014C) ? 1 : 0;
@@ -2122,7 +2524,7 @@ bool ensureBepInEx(const QString &gameDir, const QString &exePath, QString *err)
                              "Unpacked, but the BepInEx core or Doorstop proxy is incomplete; the zip looks wrong");
         return false;
     }
-    return true;
+    return setConsoleEnabled(gameDir, false, err);
 }
 
 bool ensureXUAT(const QString &gameDir, const AppConfig &config, QString *err)
@@ -2148,17 +2550,7 @@ bool ensureXUAT(const QString &gameDir, const AppConfig &config, QString *err)
     // 接管：让 XUAT 走本工具内置翻译代理（键名即 XUAT AutoTranslatorConfig.ini 的标准键）
     const QString ini = gameDir + "/BepInEx/config/AutoTranslatorConfig.ini";
     if (!QFile::exists(ini)) {
-        if (!backupPaths(gameDir, {ini}, err)) return false;
-        QDir().mkpath(gameDir + "/BepInEx/config");
-        QFile f(ini);
-        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-            if (err) *err = f.errorString();
-            return false;
-        }
-        f.write(QString("[General]\nMaxConcurrentTranslations=%1\nMaxTranslationsPerRequest=%2\n\n[Service]\nEndpoint=%3\nFallbackEndpoint=\n\n[Custom]\nUrl=http://127.0.0.1:6800\n")
-                    .arg(config.max_concurrency)
-                    .arg(config.max_batch_lines)
-                    .arg("anonGameToolsTranslate").toUtf8());
+        if (!writeFreshXuatIni(gameDir, config, err)) return false;
     }
     // 字体：uGUI 覆盖 + TMP 中文回退（Mono/IL2CPP 共用逻辑，见 ensureFont）+ Mono Bridge（提供通用 TMP 字体回退）
     ensureFont(gameDir, config, nullptr);
@@ -2167,24 +2559,38 @@ bool ensureXUAT(const QString &gameDir, const AppConfig &config, QString *err)
         && ensureBridge(gameDir, false, err);
 }
 
-static bool setBepInExCfgValue(const QString &gameDir, const QString &sectionName, const QString &key, const QString &value, QString *err);
-
 bool ensureDemosaic(const QString &gameDir, const QStringList &modules, QString *err)
 {
+    // TEMPORARY_UPSTREAM_WORKAROUND: UUD v1.7 DumbRendererDemosaic reads renderer.material (cloning/detaching
+    // materials in Naninovel/Spine/Live2D); replaced by SafeRendererDemosaic (sharedMaterials-only in UnityToolsBridge).
+    const bool wantSafeRenderer = modules.contains("DumbRenderer");
     QStringList dlls;
-    for (const QString &module : modules) dlls << module + "Demosaic.dll"; // UUD zip 内 dll 平铺
+    for (const QString &module : modules)
+        if (module != "DumbRenderer") dlls << module + "Demosaic.dll"; // UUD zip 内 dll 平铺
+    if (wantSafeRenderer && findToolFile("bridge/UnityToolsBridge.dll").isEmpty()) {
+        if (err) *err = text("缺少 %1 Bridge 产物", "The %1 bridge build is missing").arg("Mono");
+        return false;
+    }
     QString zip; // 先取得再删旧文件：下载失败时已装模块原样保留
     if (!dlls.isEmpty() && !obtainZip("UniversalUnityDemosaics_BepInEx5_", URL_UUD, &zip, err)) return false;
     // 有的游戏会清掉场景里的陌生对象，连 BepInEx 管理对象一起（UUD 模块挂在它上面、在 Start() 里才初始化 → 加载无错却不运行，
     // 实机：魔性の少女）。BepInEx 官方排障：「Plugins are loaded without errors but do not work afterwards」→ HideManagerGameObject = true
     // （docs.bepinex.dev/articles/user_guide/troubleshooting.html；它给管理对象设 HideAndDontSave）。只在 Mono 部署去马赛克时设
-    return removeDemosaicFiles(gameDir, modules, err) && (dlls.isEmpty() || copyFromZip(zip, dlls, gameDir, err))
-        && (dlls.isEmpty() || setBepInExCfgValue(gameDir, "Chainloader", "HideManagerGameObject", "true", err));
+    return removeDemosaicFiles(gameDir, modules, err)
+        && (dlls.isEmpty() || copyFromZip(zip, dlls, gameDir, err))
+        && (!wantSafeRenderer || ensureBridge(gameDir, false, err))
+        && (modules.isEmpty() || ensureSafeRendererDemosaicCfg(gameDir, wantSafeRenderer, err))
+        && (modules.isEmpty() || setBepInExCfgValue(gameDir, "Chainloader", "HideManagerGameObject", "true", err));
+}
+
+bool setConsoleEnabled(const QString &gameDir, bool enabled, QString *err)
+{
+    return setBepInExCfgValue(gameDir, "Logging.Console", "Enabled", enabled ? "true" : "false", err);
 }
 
 bool writeConsoleEnabled(const QString &gameDir, QString *err)
 {
-    return setBepInExCfgValue(gameDir, "Logging.Console", "Enabled", "true", err);
+    return setConsoleEnabled(gameDir, true, err);
 }
 
 bool configureMonoBepInExCompat(const QString &gameDir, const UnityVersion &ver,
@@ -2228,8 +2634,13 @@ static bool setBepInExCfgValue(const QString &gameDir, const QString &sectionNam
         if (err) *err = f.errorString();
         return false;
     }
-    QStringList lines = QString::fromUtf8(f.readAll()).split("\n");
+    const QString raw = QString::fromUtf8(f.readAll());
     f.close();
+    const QString eol = raw.contains(QStringLiteral("\r\n")) ? QStringLiteral("\r\n") : QStringLiteral("\n");
+    QStringList lines = raw.split(QLatin1Char('\n'));
+    if (!lines.isEmpty() && lines.last().isEmpty()) lines.removeLast();
+    for (QString &line : lines)
+        if (line.endsWith(QLatin1Char('\r'))) line.chop(1);
 
     // 定位节内的键（兼容 "Enabled=true" / "Enabled = false" 两种真实格式）
     int section = -1, keyLine = -1;
@@ -2244,36 +2655,40 @@ static bool setBepInExCfgValue(const QString &gameDir, const QString &sectionNam
     if (section >= 0 && keyLine >= 0) {
         if (QString(lines[keyLine]).remove(' ').trimmed() == entry)
             return true; // 已是目标状态（BepInEx 自己写的是 CRLF）：幂等早退，不动文件、不留还原点（审查 F8）
-        lines[keyLine] = entry + (lines[keyLine].endsWith('\r') ? "\r" : ""); // 行尾不变
+        lines[keyLine] = entry;
     } else if (section >= 0) {
-        lines.insert(section + 1, entry + (lines[section].endsWith('\r') ? "\r" : "")); // 节存在无键 → 紧跟节头插入
+        lines.insert(section + 1, entry); // 节存在无键 → 紧跟节头插入
     } else {
-        if (!lines.isEmpty() && !lines.last().trimmed().isEmpty()) lines << "";
-        lines << "[" + sectionName + "]" << entry; // 无节 → 追加
+        if (!lines.isEmpty() && !lines.last().trimmed().isEmpty()) lines << QString();
+        lines << ("[" + sectionName + "]") << entry; // 无节 → 追加
     }
     if (!backupPaths(gameDir, {path}, err)) return false;
     if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         if (err) *err = f.errorString();
         return false;
     }
-    f.write(lines.join("\n").toUtf8());
+    f.write((lines.join(eol) + eol).toUtf8());
     return true;
 }
 
-bool ensureCheatSupport(const QString &gameDir, QString *err)
+bool ensureCheatSupport(const QString &gameDir, QString *err, bool includeRue)
 {
-    const bool hasRue = hasPluginDll(gameDir, "RuntimeUnityEditor");
-    if (!hasRue) {
-        QString zip;
-        if (!obtainZip("RuntimeUnityEditor.Bepin5_", URL_RUE, &zip, err)) return false;
-        if (!extractIntoGame(zip, gameDir, err)) return false; // zip 自带 BepInEx/plugins 前缀
-        if (!hasPluginDll(gameDir, "RuntimeUnityEditor")) {
-            if (err) *err = text("解压完成但未找到 RuntimeUnityEditor", "Unpacked, but RuntimeUnityEditor is missing");
-            return false;
+    if (includeRue) {
+        const bool hasRue = hasPluginDll(gameDir, "RuntimeUnityEditor");
+        if (!hasRue) {
+            QString zip;
+            if (!obtainZip("RuntimeUnityEditor.Bepin5_", URL_RUE, &zip, err)) return false;
+            if (!extractIntoGame(zip, gameDir, err)) return false; // zip 自带 BepInEx/plugins 前缀
+            if (!hasPluginDll(gameDir, "RuntimeUnityEditor")) {
+                if (err) *err = text("解压完成但未找到 RuntimeUnityEditor", "Unpacked, but RuntimeUnityEditor is missing");
+                return false;
+            }
         }
+    } else {
+        if (!removeRuntimeUnityEditor(gameDir, err)) return false;
     }
     if (!ensureBridge(gameDir, false, err)) return false;
-    return writeConsoleEnabled(gameDir, err);
+    return setConsoleEnabled(gameDir, false, err);
 }
 
 } // namespace deployment

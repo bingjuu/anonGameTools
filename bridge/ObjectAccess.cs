@@ -462,13 +462,19 @@ namespace UnityTools
                 if (target is Type && (field != null ? !field.IsStatic : property != null ? !((property.GetGetMethod(true) ?? property.GetSetMethod(true)).IsStatic) : member is MethodInfo && !((MethodInfo)member).IsStatic)) continue;
                 if (field != null || (property != null && property.GetIndexParameters().Length == 0))
                 {
+                    var declared = field != null ? field.FieldType : property.PropertyType;
                     var item = new JSONObject();
                     item["name"] = member.Name;
                     item["kind"] = field != null ? "field" : "property";
-                    item["type"] = (field != null ? field.FieldType : property.PropertyType).AssemblyQualifiedName;
+                    item["type"] = declared.AssemblyQualifiedName;
                     item["readable"] = field != null || property.CanRead;
                     item["writable"] = field != null ? !(field.IsLiteral || field.IsInitOnly) : property.CanWrite;
                     if (member.DeclaringType != type) item["declaringType"] = member.DeclaringType.FullName ?? member.DeclaringType.Name;
+                    if (field != null && NullableValue.IsInlinePreviewType(declared))
+                    {
+                        try { item["value"] = NullableValue.FormatInlinePreview(field.GetValue(Instance(target)), declared); }
+                        catch { }
+                    }
                     members.Add(item);
                 }
                 var method = member as MethodInfo;

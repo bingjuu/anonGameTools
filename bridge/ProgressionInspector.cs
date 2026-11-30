@@ -24,6 +24,8 @@ namespace UnityTools
         public Func<IEnumerable<object>> FindScriptableObjects;
         public Func<IEnumerable<object>> FindTextAssets;
         public Func<IEnumerable<Type>> FindStaticTypes;
+        public Func<object, int, List<KeyValuePair<object, object>>> TryReadDictionary;
+        public Func<object, int, List<object>> TryReadList;
         public GameEntries Entries;
         public Func<JSONObject> SceneSummary;
     }
@@ -97,18 +99,30 @@ namespace UnityTools
 
             var clock = Stopwatch.StartNew();
 
+            // 只枚举一次活体 MonoBehaviour，供 PlayData 提供者发现与进度管理器扫描共用
+            List<object> monoBehaviours = null;
+            if (host.FindMonoBehaviours != null && ((includePlayData && host.Entries != null) || includeManagers))
+            {
+                monoBehaviours = new List<object>();
+                foreach (var raw in host.FindMonoBehaviours())
+                {
+                    if (clock.ElapsedMilliseconds >= 4) { yield return null; clock = Stopwatch.StartNew(); }
+                    monoBehaviours.Add(raw);
+                }
+            }
+
             // 1. PlayData 提供者（复用 GameEntries.ReadPlayData；IL2CPP 下顺带发现尚未观察的 GetCurrentPlayData 宿主）
             var playDataArr = new JSONArray();
             if (includePlayData && host.Entries != null)
             {
-                if (host.FindMonoBehaviours != null)
+                if (monoBehaviours != null)
                 {
-                    foreach (var raw in host.FindMonoBehaviours())
+                    for (int i = 0; i < monoBehaviours.Count; ++i)
                     {
                         if (clock.ElapsedMilliseconds >= 4) { yield return null; clock = Stopwatch.StartNew(); }
                         try
                         {
-                            var projected = host.Project(raw);
+                            var projected = host.Project(monoBehaviours[i]);
                             if (projected != null && host.IsAlive(projected))
                                 host.Entries.RegisterProvider(projected, null);
                         }
@@ -149,12 +163,12 @@ namespace UnityTools
             if (includeManagers)
             {
                 var seen = new HashSet<object>(ReferenceComparer.Instance);
-                if (host.FindMonoBehaviours != null)
+                if (monoBehaviours != null)
                 {
-                    foreach (var raw in host.FindMonoBehaviours())
+                    for (int i = 0; i < monoBehaviours.Count; ++i)
                     {
                         if (clock.ElapsedMilliseconds >= 4) { yield return null; clock = Stopwatch.StartNew(); }
-                        ScanProgressionRoot(raw, false, "component", query, queryTokens, maxDepth, host, seen, stateCandidates);
+                        ScanProgressionRoot(monoBehaviours[i], false, "component", query, queryTokens, maxDepth, host, seen, stateCandidates);
                     }
                 }
 
@@ -508,6 +522,14 @@ namespace UnityTools
         private static JSONNode ExpandValue(object value, int depth, int maxDepth, ProgressionHost host, HashSet<object> visited, ref int budget)
         {
             if (value == null) return new JSONString("");
+            object unwrapped;
+            Type unwrappedType;
+            bool hasNullable;
+            if (NullableValue.TryUnwrap(value, value.GetType(), out unwrapped, out unwrappedType, out hasNullable))
+            {
+                if (!hasNullable || unwrapped == null) return JSONNull.CreateOrGet();
+                value = unwrapped;
+            }
             var type = value.GetType();
 
             if (value is bool) return new JSONBool((bool)value);
@@ -526,6 +548,12 @@ namespace UnityTools
                 if (projected == null || !host.IsAlive(projected)) return new JSONString("<destroyed>");
             }
             catch { return new JSONString("<unreadable>"); }
+
+            if (!ReferenceEquals(projected, value) && NullableValue.TryUnwrap(projected, projected.GetType(), out unwrapped, out unwrappedType, out hasNullable))
+            {
+                if (!hasNullable || unwrapped == null) return JSONNull.CreateOrGet();
+                return ExpandValue(unwrapped, depth, maxDepth, host, visited, ref budget);
+            }
 
             type = projected.GetType();
             if (IsUnityObjectType(type))
@@ -547,7 +575,8 @@ namespace UnityTools
                 {
                     var obj = new JSONObject();
                     int count = 0;
-                    foreach (var entry in EnumerateDictionary(projected))
+                    IEnumerable<KeyValuePair<object, object>> dictItems = host.TryReadDictionary != null ? host.TryReadDictionary(projected, MaxDictEntries) : null;
+                    foreach (var entry in dictItems ?? EnumerateDictionary(projected))
                     {
                         if (++count > MaxDictEntries || budget <= 0) break;
                         var keyText = Convert.ToString(entry.Key, CultureInfo.InvariantCulture) ?? "";
@@ -569,7 +598,8 @@ namespace UnityTools
                 {
                     var arr = new JSONArray();
                     int count = 0;
-                    foreach (var item in EnumerateSequence(projected))
+                    IEnumerable<object> seqItems = host.TryReadList != null ? host.TryReadList(projected, MaxListEntries) : null;
+                    foreach (var item in seqItems ?? EnumerateSequence(projected))
                     {
                         if (++count > MaxListEntries || budget <= 0) break;
                         arr.Add(ExpandValue(item, depth + 1, maxDepth, host, visited, ref budget));
@@ -957,7 +987,7 @@ namespace UnityTools
                 || full.StartsWith("SimpleJSON.", StringComparison.Ordinal))
                 return false;
             var asmName = type.Assembly != null ? (type.Assembly.GetName().Name ?? "") : "";
-            return !TypeSearch.Excluded(asmName);
+            return !TypeSearch.ExcludedFromValueScan(asmName);
         }
 
         private static int Clamp(int value, int min, int max)

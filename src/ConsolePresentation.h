@@ -94,7 +94,13 @@ inline QString toolDisplayName(const QString &tool, int language = 1)
         {"get_app_state", {"Read app state", QStringLiteral("读取应用状态")}}, {"set_deploy_options", {"Set deploy options", QStringLiteral("设置部署选项")}},
         {"launch_game", {"Launch game", QStringLiteral("启动游戏")}}, {"set_translation", {"Switch translation", QStringLiteral("开关翻译")}},
         {"set_settings", {"Change settings", QStringLiteral("修改设置")}}, {"request_key_input", {"Enter key", QStringLiteral("输入密钥")}},
-        {"read_run_log", {"Read run log", QStringLiteral("读取运行日志")}}, {"ask_user", {"Ask you", QStringLiteral("询问你")}}};
+        {"read_run_log", {"Read run log", QStringLiteral("读取运行日志")}}, {"ask_user", {"Ask you", QStringLiteral("询问你")}},
+        {"mem_attach_game", {"Attach game process", QStringLiteral("附加游戏进程")}},
+        {"mem_locate_value", {"Locate memory value", QStringLiteral("定位内存数值")}},
+        {"mem_apply_value_cheat", {"Apply memory cheat", QStringLiteral("修改内存数值")}},
+        {"mem_inspect_memory", {"Inspect process memory", QStringLiteral("检查进程内存")}},
+        {"mem_analyze_value_writer", {"Analyze memory writer", QStringLiteral("分析内存改写指令")}},
+        {"mem_apply_code_patch", {"Apply code patch", QStringLiteral("应用代码补丁")}}};
     const auto name = names.value(tool);
     return name.isEmpty() ? tool : name.at(language == 1 ? 1 : 0);
 }
@@ -234,6 +240,107 @@ inline QString confirmationText(const QJsonObject &summary, int language = 1)
                 lines << text(language, "• 清除全部修改器状态（冻结、穿墙、拦截与传送记录）", "• Clear all active cheats (freezes, noclip, hooks, teleport history)");
             else
                 lines << QStringLiteral("• ") + type;
+        }
+        return lines.join(QLatin1Char('\n'));
+    }
+    if (tool == "mem_apply_value_cheat") {
+        const auto action = summary.value("action").toString().trimmed().toLower();
+        const auto procName = summary.value("processName").toString();
+        const auto pid = summary.value("pid").toInteger();
+        QStringList lines;
+        if (!procName.isEmpty() || pid > 0) {
+            lines << text(language, "目标进程：%1（PID %2）", "Target process: %1 (PID %2)")
+                         .arg(procName.isEmpty() ? text(language, "未知进程", "Unknown") : procName)
+                         .arg(pid);
+        }
+        const auto targets = summary.value("targets").toArray();
+        if (action == "revert") {
+            lines << text(language, "撤销最近一次内存数值修改", "Revert the latest memory value change");
+            return lines.join(QLatin1Char('\n'));
+        }
+        if (action == "clear_all") {
+            lines << text(language, "停止全部内存冻结并撤销全部本次会话修改", "Stop all memory freezes and revert all changes from this session");
+            return lines.join(QLatin1Char('\n'));
+        }
+        if (action == "freeze") {
+            lines << text(language, "冻结 %1 处内存数值（每 %2 ms）：", "Freeze %1 memory value(s) (every %2 ms):")
+                         .arg(targets.size()).arg(summary.value("intervalMs").toInt(50));
+        } else if (action == "unfreeze") {
+            lines << text(language, "解除 %1 处内存冻结：", "Unfreeze %1 memory address(es):").arg(targets.size());
+        } else {
+            lines << text(language, "修改 %1 处内存数值：", "Set %1 memory value(s):").arg(targets.size());
+        }
+        for (const auto &item : targets) {
+            const auto row = item.toObject();
+            const auto modOff = row.value("moduleOffset").toString();
+            const auto addr = modOff.isEmpty() ? row.value("address").toString()
+                                               : QStringLiteral("%1 (%2)").arg(row.value("address").toString(), modOff);
+            const auto type = row.value("type").toString();
+            if (action == "unfreeze") {
+                lines << QStringLiteral("• %1").arg(addr);
+            } else {
+                const auto before = row.contains("before") ? formatVal(row.value("before")) : text(language, "?", "?");
+                const auto next = formatVal(row.value("value"));
+                lines << (action == "freeze"
+                    ? text(language, "• %1（%2）：%3 → 锁定 %4", "• %1 (%2): %3 → freeze %4")
+                    : text(language, "• %1（%2）：%3 → %4", "• %1 (%2): %3 → %4"))
+                    .arg(addr, type, before, next);
+            }
+        }
+        return lines.join(QLatin1Char('\n'));
+    }
+    if (tool == "mem_apply_code_patch") {
+        const auto action = summary.value("action").toString().trimmed().toLower();
+        const auto procName = summary.value("processName").toString();
+        const auto pid = summary.value("pid").toInteger();
+        QStringList lines;
+        if (!procName.isEmpty() || pid > 0) {
+            lines << text(language, "目标进程：%1（PID %2）", "Target process: %1 (PID %2)")
+                         .arg(procName.isEmpty() ? text(language, "未知进程", "Unknown") : procName)
+                         .arg(pid);
+        }
+        if (action == "revert_all") {
+            const auto patches = summary.value("patches").toArray();
+            const int cnt = summary.contains("activePatchCount") ? summary.value("activePatchCount").toInt() : int(patches.size());
+            lines << text(language, "还原本次会话的全部代码补丁（共 %1 处）", "Revert all active code patches from this session (%1 total)").arg(cnt);
+            for (const auto &item : patches) {
+                const auto p = item.toObject();
+                const auto pId = p.value("patchId").toString();
+                const auto pModOff = p.value("moduleOffset").toString();
+                const auto pAddr = p.value("address").toString();
+                const auto pLoc = pModOff.isEmpty() ? pAddr : QStringLiteral("%1 (%2)").arg(pModOff, pAddr);
+                const auto pOld = p.value("oldAsm").toString();
+                const auto pNew = p.value("newAsm").toString();
+                const QString prefix = pId.isEmpty() ? pLoc : QStringLiteral("%1 · %2").arg(pId, pLoc);
+                if (!pOld.isEmpty() || !pNew.isEmpty()) {
+                    lines << QStringLiteral("• %1: %2 → %3").arg(prefix, pOld, pNew);
+                } else {
+                    lines << QStringLiteral("• %1").arg(prefix);
+                }
+            }
+            return lines.join(QLatin1Char('\n'));
+        }
+        const auto modOff = summary.value("moduleOffset").toString();
+        const auto addr = summary.value("address").toString();
+        const auto loc = modOff.isEmpty() ? addr : QStringLiteral("%1 (%2)").arg(modOff, addr);
+        const auto oldAsm = summary.value("oldAsm").toString();
+        const auto newAsm = summary.value("newAsm").toString();
+        const auto oldHex = summary.value("oldBytesHex").toString();
+        const auto newHex = summary.value("newBytesHex").toString();
+        const int byteLen = summary.value("byteLength").toInt();
+        if (action == "revert_patch") {
+            lines << text(language, "还原代码补丁 %1（%2）：", "Revert code patch %1 (%2):")
+                         .arg(summary.value("patchId").toString(), loc);
+        } else if (action == "custom_asm") {
+            lines << text(language, "写入自定义汇编补丁（%1）：", "Apply custom assembly patch (%1):").arg(loc);
+        } else {
+            lines << text(language, "NOP 屏蔽指令（%1）：", "NOP instruction (%1):").arg(loc);
+        }
+        if (!oldAsm.isEmpty() || !newAsm.isEmpty()) {
+            lines << text(language, "• 原汇编 → 新汇编：%1 → %2", "• Original asm → New asm: %1 → %2").arg(oldAsm, newAsm);
+        }
+        if (!oldHex.isEmpty() || !newHex.isEmpty()) {
+            lines << text(language, "• 字节变更：%1 → %2（%3 字节）", "• Bytes: %1 → %2 (%3 bytes)").arg(oldHex, newHex).arg(byteLen);
         }
         return lines.join(QLatin1Char('\n'));
     }

@@ -41,7 +41,11 @@ namespace UnityTools
             InitializeFromEnvironment();
             if (_open != enabled) { _open = enabled; ++_epoch; }
             TranslationSuppressor.EnsurePatched(); // 成员只解析一次
-            if (enabled) TranslationSuppressor.Reopen(); // 每次开启都做：已毒化的会话也恢复
+            if (enabled)
+            {
+                TranslationSuppressor.Reopen(); // 每次开启都做：已毒化的会话也恢复
+                FontFallback.EnsureAttachedNow(); // 若启动时因翻译关闭而跳过 TMP 字体挂载，开启时立即补挂
+            }
             else TranslationSuppressor.DropQueuedJobs();
             return State();
         }
@@ -49,6 +53,15 @@ namespace UnityTools
 
     public static class TranslationState
     {
+        public static bool HasXuat()
+        {
+            foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                if (assembly.GetName().Name == "XUnity.AutoTranslator.Plugin.Core") return true;
+            }
+            return false;
+        }
+
         public static JSONObject Read()
         {
             var result = new JSONObject();

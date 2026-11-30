@@ -179,12 +179,8 @@ void TranslationServer::configureServer(httplib::Server &server, int threads)
         const quint64 id = ++m_requestSequence;
         QElapsedTimer elapsed; elapsed.start();
         // 会话身份头：带身份的游戏请求必须通过该会话的开启闸门；无身份 = anonGameTools 自身/人工路径，不走闸门
-        const auto sessionHeader = [&](const char *name) {
-            for (const auto &header : req.headers) if (header.first == name) return header.second;
-            return std::string{};
-        };
-        const std::string sessionId = sessionHeader("X-UnityTools-Translation-Session");
-        const std::string sessionToken = sessionHeader("X-UnityTools-Translation-Token");
+        const std::string sessionId = req.get_header_value("X-UnityTools-Translation-Session");
+        const std::string sessionToken = req.get_header_value("X-UnityTools-Translation-Token");
         std::shared_ptr<TranslationSession> gate;
         if (!sessionId.empty() || !sessionToken.empty()) {
             // 只在进入时核对；已进入的请求不因之后的关闭/翻转被拒（拒绝会计入 XUAT 失败并毒化会话）

@@ -88,7 +88,7 @@ bool ensureMonoUnstrippedCorlibs(const QString &gameDir, const UnityVersion &ver
 bool configureMonoBepInExCompat(const QString &gameDir, const UnityVersion &ver,
                                 bool enableHideManager, QString *err = nullptr);
 bool ensureXUAT(const QString &gameDir, const AppConfig &config, QString *err);
-// 去马赛克模块（按运行时可选）：Mono = UUD 6 个；IL2CPP = UUD DumbRenderer + Eikanya/UnityDemosaic（MIT，官方发布裸 DLL）
+// 去马赛克模块（按运行时可选）：Mono = SafeRendererDemosaic(DumbRenderer) + UUD 其余 5 个；IL2CPP = SafeRendererDemosaic(DumbRenderer) + Eikanya/UnityDemosaic（默认 Eikanya）
 QStringList demosaicModules(bool il2cpp);
 QStringList defaultDemosaicModules(bool il2cpp);
 // 每次启动全新安装：只删本工具发放的确切文件（各模块 DLL 及其 cfg），再只装所选模块（DLL 被占用 → 报错）
@@ -104,7 +104,7 @@ QString normalizeDemosaicValue(const QString &key, const QString &value);
 bool writeDemosaicConfig(const QString &gameDir, const QString &cfg, const QList<std::pair<QString, QString>> &changes, QString *err);
 // BepInEx/LogOutput.log 里去马赛克相关的条目（含多行条目的续行）
 QStringList demosaicLogLines(const QString &gameDir);
-bool ensureCheatSupport(const QString &gameDir, QString *err);
+bool ensureCheatSupport(const QString &gameDir, QString *err, bool includeRue = false);
 bool ensureBridge(const QString &gameDir, bool il2cpp, QString *err);
 
 // —— 部署状态检测（与 ensure* 的幂等判定一致，供启动页拖入后 ✓/✗ 展示）——
@@ -154,9 +154,12 @@ bool ensureIl2CppUnityLibs(const QString &gameDir, const UnityVersion &ver,
                            const UnityLibsSources &sources = {});
 QString parseBestMinorPatchFromIndex(const QByteArray &html, int major, int minor);
 bool ensureBepInExIl2Cpp(const QString &gameDir, const QString &exePath, QString *err);
+// TEMPORARY_UPSTREAM_PATCH: remove when BepInEx BE merges BepInEx#1434 + Il2CppInterop#292/#297
+bool ensureIl2CppMetadataCompatPatch(const QString &gameDir, int metadataVersion,
+                                     QString *err = nullptr, bool *appliedOut = nullptr);
 bool ensureXUATIl2Cpp(const QString &gameDir, const AppConfig &config, QString *err);
 bool ensureDemosaicIl2Cpp(const QString &gameDir, const QStringList &modules, QString *err);
-bool ensureCheatSupportIl2Cpp(const QString &gameDir, QString *err);
+bool ensureCheatSupportIl2Cpp(const QString &gameDir, QString *err, bool includeRue = false);
 
 // —— XUAT 外部端点插件（真并发）部署：把 bridge 产物复制进游戏 Translators 目录 ——
 bool ensureTranslatorPlugin(const QString &gameDir, const QString &sourceDllName,
@@ -170,7 +173,8 @@ bool extractZip(const QString &zipPath, const QString &destDir, QString *err = n
 bool downloadFileSync(const QString &url, const QString &dest, QString *err);
 bool hasPluginDll(const QString &gameDir, const QString &nameContains); // BepInEx/plugins 递归查找
 QString findToolFile(const QString &relPath); // 从 applicationDirPath 向上找随包工具文件（如 bridge/UnityToolsBridge.dll）
-bool writeConsoleEnabled(const QString &gameDir, QString *err); // BepInEx.cfg [Logging.Console] Enabled=true
+bool setConsoleEnabled(const QString &gameDir, bool enabled, QString *err); // BepInEx.cfg [Logging.Console] Enabled=true/false
+bool writeConsoleEnabled(const QString &gameDir, QString *err); // 兼容旧测试：等价于 setConsoleEnabled(gameDir, true, err)
 bool ensureFont(const QString &gameDir, const AppConfig &config, QString *err); // 内置字体部署（复制+安装+ini 写 OverrideFont/FallbackFontTextMeshPro）
 QString pickMachineFontName(const QString &fontsDir);  // 机器级字体名选择（Unity 只枚举机器级；测试用可传自定义目录）
 bool installFontMachineWide(); // Maple 机器级安装（需管理员；--install-font 提权模式与部署时静默尝试共用）

@@ -4,23 +4,34 @@
 #include <QJsonArray>
 #include <QNetworkAccessManager>
 #include <QPointer>
+#include <QFutureWatcher>
 #include <QHash>
 #include <QSet>
 #include <QTimer>
+#include <atomic>
 #include <functional>
+#include <memory>
 #include "CheatBridgeClient.h"
+#include "EngineDetector.h"
 #include "GameWindowCapture.h"
 #include "LlmApi.h"
+#include "MemoryCheatEngine.h"
 
 // Task 44（用户批准的上限）：命令输出与 get_capabilities 查询结果进模型前的唯一截断点。
 // 逐行 2000 字 → 超 200 行留头 50 / 尾 150 行 → 总 20000 字兜底，中间插一行省略说明；未超限原样返回。纯函数。
 QStringList boundToolOutput(const QStringList &output);
 
+class MemoryCheatEngine;
+class WebCdpBridge;
+class RenPyBridge;
+
 // 应用级工具的宿主（MainWindow 实现，测试用 lambda）：state = get_app_state / 提示词快照；
-// apply = set_deploy_options、launch_game、set_translation、set_settings 与内部的 store_key，返回值即工具结果（带 error 按工具错误处理）
+// apply = set_deploy_options、launch_game、set_translation、set_settings 与内部的 store_key，返回值即工具结果（带 error 按工具错误处理）；
+// memoryEngine = 原生单机内存修改引擎（可选；提供时暴露 mem_* 组合工具，不依赖 Unity Bridge）
 struct AgentAppHost {
     std::function<QJsonObject()> state;
     std::function<QJsonObject(const QString &tool, const QJsonObject &args)> apply;
+    MemoryCheatEngine *memoryEngine = nullptr;
 };
 
 class UnityAgentController : public QObject
@@ -28,6 +39,7 @@ class UnityAgentController : public QObject
     Q_OBJECT
 public:
     explicit UnityAgentController(QObject *parent = nullptr);
+    ~UnityAgentController() override;
     // 返回是否换了地址 / 模型 / 格式（换了即重新开启自动整理）
     bool configure(const QString &address, const QString &key, const QString &model,
                    int contextWindow = 128000, double temperature = 0.2, int timeoutMs = 120000, bool sendTemperature = true,
@@ -37,11 +49,18 @@ public:
     QString start(const QString &request, const GameSession &session);
     void cancel();
     void cancel(const QString &requestId);
+    void shutdownSync(); // cancel and synchronously join any in-flight native writer analysis before MemoryCheatEngine::detach() / destruction
     void answerQuestion(const QString &answer);
     void confirm();
     void rejectConfirmation();
     void submitKeyInput(const QString &key);   // 密钥输入卡的「确定」：密钥只交给 host，模型只得到 saved / cancelled
-    void setAppHost(AgentAppHost host) { m_host = std::move(host); }
+    void setAppHost(AgentAppHost host) { m_host = std::move(host); m_memoryEngine = m_host.memoryEngine; }
+    void setMemoryEngine(MemoryCheatEngine *engine) { m_host.memoryEngine = engine; m_memoryEngine = engine; }
+    void setWebCdpBridge(WebCdpBridge *bridge);
+    void setRenPyBridge(RenPyBridge *bridge);
+    void setActiveEngineProfile(const engine::EngineProfile &profile, qint64 pid = 0);
+    engine::EngineProfile activeEngineProfile() const { return m_activeEngineProfile; }
+    qint64 activeEnginePid() const { return m_activeEnginePid; }
     void setPlayerPrefsRootOverride(const QString &root) { m_playerPrefsRootOverride = root; }
     using ScreenCapturer = std::function<CapturedFrame(qint64 pid, int maxWidth, int jpegQuality)>;
     void setScreenCapturer(ScreenCapturer capturer) { m_screenCapturer = std::move(capturer); }
@@ -98,8 +117,26 @@ private:
     void applyDemosaicConfig();
     void completeDemosaicConfig(const QJsonObject &live, const QString &status, const QString &detail = {});   // status: read-back / not-loaded / reload-failed / unknown
     void applyAppTool(const QString &tool);
+    void applyMemoryCheat();
+    void applyMemoryCodePatch();
+
+    enum class ActiveBackend : quint8 {
+        None = 0,
+        Unity,
+        WebCdp,
+        RenPy
+    };
+    void sendWebCdpBridge(const QString &path, const QJsonObject &args, const QString &stage);
+    void sendRenPyBridge(const QString &path, const QJsonObject &args, const QString &stage);
+    QJsonObject normalizeNonUnityCapabilities(ActiveBackend backend, const QJsonObject &rawCaps) const;
 
     QPointer<CheatBridgeClient> m_client;
+    QPointer<WebCdpBridge> m_webCdpBridge;
+    QPointer<RenPyBridge> m_renPyBridge;
+    engine::EngineProfile m_activeEngineProfile;
+    qint64 m_activeEnginePid = 0;
+    qint64 m_preAttachedPid = 0;
+    ActiveBackend m_turnBackend = ActiveBackend::None;
     QNetworkAccessManager m_network;
     QPointer<QNetworkReply> m_modelReply;
     llm::SseAccumulator m_stream{llm::ApiFormat::Chat};   // 当前流式回复的累加器（askModel 重置）
@@ -158,7 +195,10 @@ private:
     QJsonObject m_appState;     // 请求快照：host.state()
     QJsonObject m_demosaic;     // get/set_demosaic_config 进行中：读到的模块（get）或要改的模块与各项改动（set，确认卡与读回对照用）
     QJsonObject m_requestCaps;  // 请求快照：连着游戏时的能力，否则为空（中途连上/断开的游戏不改本请求的工具表）
-    AgentAppHost m_host{[] { return QJsonObject{}; }, [](const QString &, const QJsonObject &) { return QJsonObject{}; }};
+    AgentAppHost m_host{[] { return QJsonObject{}; }, [](const QString &, const QJsonObject &) { return QJsonObject{}; }, nullptr};
+    QPointer<MemoryCheatEngine> m_memoryEngine;
+    QFutureWatcher<QJsonObject> *m_memAnalyzeWatcher = nullptr;
+    std::shared_ptr<std::atomic<bool>> m_memAnalyzeCancel;
     QString m_playerPrefsRootOverride;
     ScreenCapturer m_screenCapturer;
     int m_lang = 1;
