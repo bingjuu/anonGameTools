@@ -1,5 +1,6 @@
 #include "TranslationServer.h"
 #include "LocalModelServer.h"
+#include "MToolTranslationStore.h"
 #include "ShutdownDiagnostics.h"
 #include "json.hpp"
 #include "GlossaryStore.h"
@@ -43,6 +44,24 @@ QString statusLine(int language, const char *color, const QString &english, cons
     return QString("<span style='color:%1'><b>%2</b></span>").arg(QLatin1String(color), language == 0 ? english : chinese);
 }
 
+// Fast-path ASCII/CJK check: returns true if the UTF-8 string definitely contains
+// at least one non-punctuation/non-symbol/non-whitespace character (so regex & UTF-16 conversion can be skipped).
+bool hasDefiniteNonPunctuationUtf8(const std::string &s)
+{
+    const size_t n = s.size();
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))
+            return true;
+        // CJK Unified Ideographs U+4E00..U+9FFF -> UTF-8: E4 B8..BF xx, or E5..E9 xx xx
+        if (c >= 0xE5 && c <= 0xE9 && i + 2 < n)
+            return true;
+        if (c == 0xE4 && i + 2 < n && static_cast<unsigned char>(s[i + 1]) >= 0xB8)
+            return true;
+    }
+    return false;
+}
+
 } // namespace
 
 TranslationServer::TranslationServer(QObject *owner) : QObject(owner)
@@ -81,6 +100,18 @@ AppConfig TranslationServer::getConfig() const
 {
     std::lock_guard<std::mutex> hold(m_settingsLock);
     return m_settings;
+}
+
+void TranslationServer::setMToolDictionary(std::shared_ptr<const MToolDictionary> dict)
+{
+    std::lock_guard<std::mutex> lock(m_mtoolMutex);
+    m_mtoolDict = std::move(dict);
+}
+
+void TranslationServer::setTranslationRecorder(std::function<void(const std::string &, const std::string &)> recorder)
+{
+    std::lock_guard<std::mutex> lock(m_mtoolMutex);
+    m_translationRecorder = std::move(recorder);
 }
 
 void TranslationServer::startServer() {
@@ -198,23 +229,50 @@ void TranslationServer::configureServer(httplib::Server &server, int threads)
             if (!input.is_object() || !input.contains("texts") || !input["texts"].is_array() || input["texts"].empty()) {
                 res.status = 400; res.set_content("Missing nonempty texts array", "text/plain"); return;
             }
+            std::shared_ptr<const MToolDictionary> localDict;
+            std::function<void(const std::string &, const std::string &)> localRecorder;
+            {
+                std::lock_guard<std::mutex> lock(m_mtoolMutex);
+                localDict = m_mtoolDict;
+                localRecorder = m_translationRecorder;
+            }
             json output = input["texts"], pending = json::array();
             std::vector<size_t> positions;
+            size_t mtoolHits = 0;
             for (size_t i = 0; i < output.size(); ++i) {
                 if (!output[i].is_string()) { res.status=400; res.set_content("texts must contain strings", "text/plain"); return; }
-                const QString text = QString::fromStdString(output[i].get<std::string>());
-                if (text.isEmpty() || isPunctuationOnly(text)) continue;
+                const std::string &raw = output[i].get_ref<const std::string &>();
+                if (raw.empty()) continue;
+                if (!hasDefiniteNonPunctuationUtf8(raw)
+                    && isPunctuationOnly(QString::fromUtf8(raw.data(), static_cast<qsizetype>(raw.size()))))
+                    continue;
+                if (localDict) {
+                    std::string hit;
+                    if (localDict->lookupUtf8(raw, hit)) {
+                        output[i] = std::move(hit);
+                        ++mtoolHits;
+                        continue;
+                    }
+                }
                 positions.push_back(i); pending.push_back(output[i]);
             }
-            trace(id, 0, QString("Batch input items=%1 model-items=%2 payload=%3")
-                  .arg(output.size()).arg(pending.size()).arg(QString::fromStdString(input["texts"].dump())));
+            trace(id, 0, QString("Batch input items=%1 mtool-hits=%2 model-items=%3 payload=%4")
+                  .arg(output.size()).arg(mtoolHits).arg(pending.size()).arg(QString::fromStdString(input["texts"].dump())));
             if (!pending.empty()) {
                 emit workStarted();
                 const QString result=performTranslation(QString::fromStdString(pending.dump()), QString::fromStdString(req.remote_addr), int(pending.size()), id);
                 emit workFinished(!result.isNull());
                 if (result.isNull()) {res.status=502;res.set_content("Translation request failed; see correlated request log", "text/plain");return;}
                 auto translated=json::parse(result.toStdString());
-                for(size_t i=0;i<positions.size();++i) output[positions[i]]=translated[i];
+                for(size_t i=0;i<positions.size();++i) {
+                    const std::string orig = pending[i].get<std::string>();
+                    output[positions[i]]=translated[i];
+                    if (localRecorder && translated[i].is_string()) {
+                        const std::string &trans = translated[i].get_ref<const std::string &>();
+                        if (!trans.empty() && trans != orig)
+                            localRecorder(orig, trans);
+                    }
+                }
             }
             trace(id,0,QString("Batch output items=%1 elapsed=%2ms payload=%3")
                   .arg(output.size()).arg(elapsed.elapsed()).arg(QString::fromStdString(output.dump())));

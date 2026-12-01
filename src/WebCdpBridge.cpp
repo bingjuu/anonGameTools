@@ -633,6 +633,10 @@ void WebCdpBridge::setRuntimeConfig(bool translationEnabled, bool demosaicEnable
 {
     m_translationEnabled = translationEnabled;
     m_demosaicEnabled = demosaicEnabled;
+    if (!m_capabilities.isEmpty()) {
+        m_capabilities.insert(QStringLiteral("translationEnabled"), m_translationEnabled);
+        m_capabilities.insert(QStringLiteral("demosaicEnabled"), m_demosaicEnabled);
+    }
     if (isConnected()) {
         pushRuntimeConfigUpdate();
     }
@@ -641,6 +645,9 @@ void WebCdpBridge::setRuntimeConfig(bool translationEnabled, bool demosaicEnable
 void WebCdpBridge::setTranslationEnabled(bool enabled)
 {
     m_translationEnabled = enabled;
+    if (!m_capabilities.isEmpty()) {
+        m_capabilities.insert(QStringLiteral("translationEnabled"), m_translationEnabled);
+    }
     if (isConnected()) {
         pushRuntimeConfigUpdate();
     }
@@ -649,6 +656,9 @@ void WebCdpBridge::setTranslationEnabled(bool enabled)
 void WebCdpBridge::setDemosaicEnabled(bool enabled)
 {
     m_demosaicEnabled = enabled;
+    if (!m_capabilities.isEmpty()) {
+        m_capabilities.insert(QStringLiteral("demosaicEnabled"), m_demosaicEnabled);
+    }
     if (isConnected()) {
         pushRuntimeConfigUpdate();
     }

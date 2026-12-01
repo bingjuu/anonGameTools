@@ -5,6 +5,9 @@
 
   const root = typeof window !== 'undefined' ? window : globalThis;
   const bootCfg = root.__agtBootstrapConfig || {};
+  // Capture unscaled host timers before speed.set can wrap root.setTimeout / root.clearTimeout
+  const nativeSetTimeout = typeof root.setTimeout === 'function' ? root.setTimeout.bind(root) : null;
+  const nativeClearTimeout = typeof root.clearTimeout === 'function' ? root.clearTimeout.bind(root) : null;
 
   if (root.__agtRuntimeInstalled) {
     if (typeof root.__agtUpdateConfig === 'function') {
@@ -28,10 +31,13 @@
     mosaicSeq: 1,
     mosaicEntries: new Map(), // id -> entry
     mosaicTargetMap: new WeakMap(), // targetObj -> id
+    mosaicKeyMap: new Map(), // stableKey -> id
+    mosaicSwitchUndo: new Map(), // switchId -> originalBool
+    mosaicPictureUndo: new Map(), // pictureId -> originalOpacity
     speedMultiplier: 1.0,
     origSceneUpdateMain: null,
-    origRaf: null,
-    rafAccum: 0,
+    speedClockInstalled: false,
+    speedClock: null,
     translateSeq: 1,
     pendingTranslations: new Map(), // reqId -> { resolve, timer, origTexts }
     translationCache: new Map(), // src -> dst
@@ -75,8 +81,18 @@
     ['score', 'point', 'points', 'pts', '分数', '积分', '点数']
   ];
 
-  const MOSAIC_RE = /mosaic|censor|pixelat|モザイク|修正|馬賽克|马赛克|censored/i;
-  const FILTER_MOSAIC_RE = /pixelat|mosaic|censor|blur/i;
+  const MOSAIC_STRONG_RE = /mosaic|mozaic|censor|uncensor|decensor|demosaic|モザイク|無修正|无修正|馬賽克|马赛克|去码|去马|无码/i;
+  const UI_BLUR_NOISE_RE = /dialogue_blur|dialog_blur|bg_blur|background_blur|ui_blur|menu_blur|screen_blur|fade_blur|motion_blur|背景ぼかし|shop背景/i;
+  const MOSAIC_RE = /mosaic|mozaic|censor(?:ed)?_blur|censor|uncensor|decensor|demosaic|pixelat|blurfilter|モザイク|無修正|无修正|局部修正|局部ぼかし|ぼかし|馬賽克|马赛克|去码|去马|无码|反和谐|圣光|聖光|黒海苔|白消し/i;
+  const UNCENSOR_POSITIVE_RE = /uncensor|decensor|demosaic|no[\s_-]?mosaic|no[\s_-]?censor|(?:mosaic|mozaic|censor)[\s_-]?(?:off|disabled?|cut|remove)|(?:disable|remove|cut)[\s_-]?(?:mosaic|mozaic|censor)|(?:^|[\s_-])(?:cut|remove|disable)(?:$|[\s_-])|無修正|无修正|无码|去码|去马|反和谐|緩和|缓解|薄く|無し|カット|(?:モザイク|马赛克|馬賽克)[\s_-]?(?:off|なし|無し|無|消|切|オフ|解除|除去|無効|カット|緩和|缓解|薄く|cut|remove|disable)/i;
+  const FILTER_MOSAIC_RE = /pixelat|mosaic|mozaic|censor|blur/i;
+
+  function isMosaicMatch(text) {
+    const s = String(text || '');
+    if (!s) return false;
+    if (UI_BLUR_NOISE_RE.test(s) && !MOSAIC_STRONG_RE.test(s)) return false;
+    return MOSAIC_RE.test(s);
+  }
 
   function detectAdapter() {
     if (root.$gameParty && root.$gameVariables) return 'rpgmaker';
@@ -873,7 +889,7 @@
     });
   }
 
-  // ---- Lossless Demosaic (PixiJS + DOM/CSS, NEVER touches disk files) ----
+  // ---- Lossless Demosaic (PixiJS + RPG Maker switches/pictures + DOM/CSS, NEVER touches disk files) ----
   function registerMosaicEntry(kind, target, name, extra) {
     if (target && typeof target === 'object') {
       const existingId = state.mosaicTargetMap.get(target);
@@ -895,6 +911,53 @@
       state.mosaicTargetMap.set(target, entry.id);
     }
     return entry;
+  }
+
+  function registerMosaicEntryByKey(stableKey, kind, target, name, extra) {
+    const existingId = state.mosaicKeyMap.get(stableKey);
+    if (existingId && state.mosaicEntries.has(existingId)) {
+      const existing = state.mosaicEntries.get(existingId);
+      existing.target = target;
+      existing.name = String(name || kind);
+      if (extra) Object.assign(existing, extra);
+      return existing;
+    }
+    const id = 'm_' + (state.mosaicSeq++);
+    const entry = Object.assign({
+      id,
+      kind,
+      target,
+      name: String(name || kind),
+      hidden: false,
+      saved: null
+    }, extra || {});
+    state.mosaicEntries.set(id, entry);
+    state.mosaicKeyMap.set(stableKey, id);
+    if (target && typeof target === 'object') {
+      state.mosaicTargetMap.set(target, id);
+    }
+    return entry;
+  }
+
+  function readRpgSwitchValue(switchId) {
+    if (!root.$gameSwitches) return false;
+    if (typeof root.$gameSwitches.value === 'function') {
+      return !!root.$gameSwitches.value(switchId);
+    }
+    return !!(Array.isArray(root.$gameSwitches._data) && root.$gameSwitches._data[switchId]);
+  }
+
+  function writeRpgSwitchValue(switchId, val) {
+    if (!root.$gameSwitches) return false;
+    if (typeof root.$gameSwitches.setValue === 'function') {
+      root.$gameSwitches.setValue(switchId, !!val);
+      return true;
+    }
+    if (Array.isArray(root.$gameSwitches._data)) {
+      root.$gameSwitches._data[switchId] = !!val;
+      return true;
+    }
+    return false;
   }
 
   function scanPixiNode(node, visited, depth) {
@@ -921,7 +984,7 @@
       node.texture && node.texture.baseTexture && node.texture.baseTexture.resource && node.texture.baseTexture.resource.url
         ? node.texture.baseTexture.resource.url : ''
     ].filter(Boolean).join(' ');
-    if (parts && MOSAIC_RE.test(parts)) {
+    if (parts && isMosaicMatch(parts)) {
       registerMosaicEntry('pixi-sprite', node, parts);
     }
 
@@ -940,11 +1003,56 @@
     if (root.Graphics && root.Graphics._app && root.Graphics._app.stage) {
       scanPixiNode(root.Graphics._app.stage, visited, 0);
     }
+    // RPG Maker MV/MZ built-in mosaic/censor/uncensor switches in $dataSystem.switches
+    if (root.$dataSystem && Array.isArray(root.$dataSystem.switches)) {
+      const swNames = root.$dataSystem.switches;
+      for (let i = 1; i < swNames.length; i++) {
+        const swName = String(swNames[i] || '').trim();
+        if (!swName || !isMosaicMatch(swName)) continue;
+        const currentValue = readRpgSwitchValue(i);
+        const suggestedValue = UNCENSOR_POSITIVE_RE.test(swName);
+        const confidence = MOSAIC_STRONG_RE.test(swName) ? 0.95 : 0.80;
+        const entry = registerMosaicEntryByKey('rpgmaker-switch:' + i, 'rpgmaker-switch', null, swName, {
+          switchId: i,
+          currentValue,
+          suggestedValue,
+          confidence
+        });
+        entry.hidden = state.mosaicSwitchUndo.has(i);
+      }
+    }
+    // RPG Maker MV/MZ active pictures in $gameScreen._pictures
+    const activePictureIds = new Set();
     if (root.$gameScreen && Array.isArray(root.$gameScreen._pictures)) {
       for (let i = 1; i < root.$gameScreen._pictures.length; i++) {
         const pic = root.$gameScreen._pictures[i];
-        if (pic && pic._name && MOSAIC_RE.test(pic._name)) {
-          registerMosaicEntry('rpg-picture', pic, 'Picture[' + i + ']:' + pic._name);
+        if (pic && pic._name && isMosaicMatch(pic._name)) {
+          activePictureIds.add(i);
+          const opacity = typeof pic._opacity === 'number' ? pic._opacity : 255;
+          const undoRec = state.mosaicPictureUndo.get(i);
+          const isTrackedHidden = !!(undoRec && undoRec.targetRef === pic);
+          const entry = registerMosaicEntryByKey('rpgmaker-picture:' + i, 'rpgmaker-picture', pic, pic._name, {
+            pictureId: i,
+            opacity,
+            visible: opacity > 0
+          });
+          entry.hidden = isTrackedHidden;
+          entry.saved = isTrackedHidden ? { opacity: undoRec.opacity } : null;
+        }
+      }
+    }
+    // Prune stale rpgmaker-picture entries whose live picture was erased or replaced
+    for (const [id, entry] of Array.from(state.mosaicEntries.entries())) {
+      if (entry.kind !== 'rpgmaker-picture') continue;
+      const picId = entry.pictureId;
+      const livePic = (root.$gameScreen && Array.isArray(root.$gameScreen._pictures)) ? root.$gameScreen._pictures[picId] : null;
+      const undoRec = state.mosaicPictureUndo.get(picId);
+      const trackedLive = !!(undoRec && livePic && undoRec.targetRef === livePic);
+      if (!activePictureIds.has(picId) && !trackedLive) {
+        state.mosaicEntries.delete(id);
+        state.mosaicKeyMap.delete('rpgmaker-picture:' + picId);
+        if (undoRec && (!livePic || undoRec.targetRef !== livePic)) {
+          state.mosaicPictureUndo.delete(picId);
         }
       }
     }
@@ -972,7 +1080,7 @@
           } catch (_) {}
         }
         const filterStr = inlineFilter || computedFilter;
-        if (desc && MOSAIC_RE.test(desc)) {
+        if (desc && isMosaicMatch(desc)) {
           registerMosaicEntry('dom-overlay', el, desc.slice(0, 120));
         } else if (filterStr && FILTER_MOSAIC_RE.test(filterStr)) {
           registerMosaicEntry('css-filter', el, (el.tagName || 'EL') + ' filter:' + filterStr);
@@ -982,17 +1090,152 @@
 
     const out = [];
     for (const entry of state.mosaicEntries.values()) {
-      out.push({
+      const row = {
         id: entry.id,
         kind: entry.kind,
         name: entry.name,
         hidden: entry.hidden
-      });
+      };
+      if (entry.kind === 'rpgmaker-switch') {
+        row.switchId = entry.switchId;
+        row.currentValue = readRpgSwitchValue(entry.switchId);
+        row.suggestedValue = !!entry.suggestedValue;
+        row.confidence = entry.confidence;
+      } else if (entry.kind === 'rpgmaker-picture') {
+        const liveOpacity = (entry.target && typeof entry.target._opacity === 'number') ? entry.target._opacity : entry.opacity;
+        row.pictureId = entry.pictureId;
+        row.opacity = liveOpacity;
+        row.visible = liveOpacity > 0;
+      }
+      out.push(row);
     }
     return out;
   }
 
-  function hideMosaicEntry(entry) {
+  function applyRpgSwitchToggle(switchId, targetVal) {
+    const idNum = Number(switchId);
+    if (!Number.isInteger(idNum) || idNum <= 0) return { ok: false, error: 'invalid-switch-id' };
+    if (!root.$gameSwitches) return { ok: false, error: 'game-switches-unavailable' };
+    const previousValue = readRpgSwitchValue(idNum);
+    const newValue = !!targetVal;
+    const entryId = state.mosaicKeyMap.get('rpgmaker-switch:' + idNum);
+    const entry = (entryId && state.mosaicEntries.has(entryId)) ? state.mosaicEntries.get(entryId) : null;
+
+    if (!state.mosaicSwitchUndo.has(idNum)) {
+      if (previousValue === newValue) {
+        if (entry) {
+          entry.currentValue = newValue;
+          entry.hidden = false;
+        }
+        return {
+          ok: true,
+          switchId: idNum,
+          previousValue,
+          newValue,
+          changed: false,
+          alreadyInTargetState: true,
+          affectedCount: 0
+        };
+      }
+      state.mosaicSwitchUndo.set(idNum, previousValue);
+      writeRpgSwitchValue(idNum, newValue);
+      if (entry) {
+        entry.currentValue = newValue;
+        entry.hidden = true;
+      }
+      return {
+        ok: true,
+        switchId: idNum,
+        previousValue,
+        newValue,
+        changed: true,
+        alreadyInTargetState: false,
+        affectedCount: 1
+      };
+    }
+
+    const origValue = state.mosaicSwitchUndo.get(idNum);
+    if (previousValue === newValue) {
+      if (entry) {
+        entry.currentValue = newValue;
+        entry.hidden = (newValue !== origValue);
+      }
+      return {
+        ok: true,
+        switchId: idNum,
+        previousValue,
+        newValue,
+        changed: false,
+        alreadyInTargetState: true,
+        affectedCount: 0
+      };
+    }
+
+    writeRpgSwitchValue(idNum, newValue);
+    if (newValue === origValue) {
+      state.mosaicSwitchUndo.delete(idNum);
+      if (entry) {
+        entry.currentValue = newValue;
+        entry.hidden = false;
+      }
+      return {
+        ok: true,
+        switchId: idNum,
+        previousValue,
+        newValue,
+        changed: true,
+        alreadyInTargetState: false,
+        affectedCount: 1
+      };
+    }
+
+    if (entry) {
+      entry.currentValue = newValue;
+      entry.hidden = true;
+    }
+    return {
+      ok: true,
+      switchId: idNum,
+      previousValue,
+      newValue,
+      changed: true,
+      alreadyInTargetState: false,
+      affectedCount: 1
+    };
+  }
+
+  function applyRpgPictureHide(pictureId) {
+    const idNum = Number(pictureId);
+    if (!Number.isInteger(idNum) || idNum <= 0) return { ok: false, error: 'invalid-picture-id' };
+    if (!root.$gameScreen || !Array.isArray(root.$gameScreen._pictures)) {
+      return { ok: false, error: 'game-screen-unavailable' };
+    }
+    const pic = root.$gameScreen._pictures[idNum];
+    if (!pic) return { ok: false, error: 'picture-not-found' };
+    const previousOpacity = typeof pic._opacity === 'number' ? pic._opacity : 255;
+    const existingUndo = state.mosaicPictureUndo.get(idNum);
+    if (!existingUndo || existingUndo.targetRef !== pic) {
+      state.mosaicPictureUndo.set(idNum, { targetRef: pic, opacity: previousOpacity });
+    }
+    pic._opacity = 0;
+    const entryId = state.mosaicKeyMap.get('rpgmaker-picture:' + idNum);
+    if (entryId && state.mosaicEntries.has(entryId)) {
+      const e = state.mosaicEntries.get(entryId);
+      e.target = pic;
+      e.hidden = true;
+      e.opacity = 0;
+      e.visible = false;
+      e.saved = { opacity: state.mosaicPictureUndo.get(idNum).opacity };
+    }
+    return { ok: true, pictureId: idNum, previousOpacity, newOpacity: 0 };
+  }
+
+  function hideMosaicEntry(entry, explicit) {
+    if (entry.kind === 'rpgmaker-switch') {
+      if (!explicit) return false; // Never auto-flip switches unless explicitly targeted
+      const r = applyRpgSwitchToggle(entry.switchId, entry.suggestedValue);
+      return !!(r.ok && r.changed);
+    }
     if (entry.hidden) return false;
     const t = entry.target;
     if (!t) return false;
@@ -1002,9 +1245,18 @@
     } else if (entry.kind === 'pixi-sprite') {
       entry.saved = { visible: t.visible, alpha: t.alpha };
       t.visible = false;
-    } else if (entry.kind === 'rpg-picture') {
-      entry.saved = { opacity: t._opacity };
+    } else if (entry.kind === 'rpgmaker-picture' || entry.kind === 'rpg-picture') {
+      const prevOp = typeof t._opacity === 'number' ? t._opacity : 255;
+      if (entry.pictureId) {
+        const existingUndo = state.mosaicPictureUndo.get(entry.pictureId);
+        if (!existingUndo || existingUndo.targetRef !== t) {
+          state.mosaicPictureUndo.set(entry.pictureId, { targetRef: t, opacity: prevOp });
+        }
+      }
+      entry.saved = { opacity: prevOp };
       t._opacity = 0;
+      entry.opacity = 0;
+      entry.visible = false;
     } else if (entry.kind === 'dom-overlay') {
       entry.saved = { visibility: t.style ? t.style.visibility : '', filter: t.style ? t.style.filter : '' };
       if (t.style) {
@@ -1022,6 +1274,15 @@
   }
 
   function restoreMosaicEntry(entry) {
+    if (entry.kind === 'rpgmaker-switch') {
+      if (!state.mosaicSwitchUndo.has(entry.switchId)) return false;
+      const orig = state.mosaicSwitchUndo.get(entry.switchId);
+      writeRpgSwitchValue(entry.switchId, orig);
+      state.mosaicSwitchUndo.delete(entry.switchId);
+      entry.currentValue = orig;
+      entry.hidden = false;
+      return true;
+    }
     if (!entry.hidden || !entry.saved) return false;
     const t = entry.target;
     if (!t) return false;
@@ -1030,8 +1291,21 @@
     } else if (entry.kind === 'pixi-sprite') {
       t.visible = entry.saved.visible;
       if (entry.saved.alpha !== undefined) t.alpha = entry.saved.alpha;
-    } else if (entry.kind === 'rpg-picture') {
-      t._opacity = entry.saved.opacity;
+    } else if (entry.kind === 'rpgmaker-picture' || entry.kind === 'rpg-picture') {
+      const undoRec = entry.pictureId ? state.mosaicPictureUndo.get(entry.pictureId) : null;
+      const livePic = (entry.pictureId && root.$gameScreen && Array.isArray(root.$gameScreen._pictures))
+        ? root.$gameScreen._pictures[entry.pictureId] : null;
+      if (entry.pictureId) state.mosaicPictureUndo.delete(entry.pictureId);
+      entry.hidden = false;
+      entry.saved = null;
+      // Only restore if the exact same picture object is still mounted in this slot
+      if (undoRec && livePic && livePic === undoRec.targetRef) {
+        livePic._opacity = undoRec.opacity;
+        entry.opacity = undoRec.opacity;
+        entry.visible = undoRec.opacity > 0;
+        return true;
+      }
+      return false;
     } else if (entry.kind === 'dom-overlay') {
       if (t.style) {
         t.style.visibility = entry.saved.visibility;
@@ -1045,12 +1319,100 @@
     return true;
   }
 
+  function countActiveHiddenMosaics() {
+    let n = 0;
+    for (const entry of state.mosaicEntries.values()) {
+      if (entry.hidden && entry.kind !== 'rpgmaker-switch' && entry.kind !== 'rpgmaker-picture') n++;
+    }
+    n += state.mosaicSwitchUndo.size + state.mosaicPictureUndo.size;
+    return n;
+  }
+
   function handleMosaicApply(args) {
     const action = String((args && args.action) || 'hide');
+    const isRestore = (action === 'restore' || action === 'restoreAll');
+
+    if (action === 'set-switch') {
+      let swId = args && args.switchId !== undefined ? Number(args.switchId) : 0;
+      let val = args ? args.value : undefined;
+      if ((!Number.isInteger(swId) || swId <= 0) && args && args.id) {
+        const e = state.mosaicEntries.get(String(args.id));
+        if (e && e.kind === 'rpgmaker-switch') {
+          swId = e.switchId;
+          if (val === undefined) val = e.suggestedValue;
+        }
+      }
+      if (val === undefined) val = !readRpgSwitchValue(swId);
+      const r = applyRpgSwitchToggle(swId, val);
+      if (!r.ok) return errResult(r.error);
+      return okResult({
+        action: 'set-switch',
+        switchId: r.switchId,
+        previousValue: r.previousValue,
+        newValue: r.newValue,
+        changed: !!r.changed,
+        alreadyInTargetState: !!r.alreadyInTargetState,
+        affectedCount: r.affectedCount,
+        activeHiddenCount: countActiveHiddenMosaics()
+      });
+    }
+
+    if (action === 'hide-picture') {
+      let picId = args && args.pictureId !== undefined ? Number(args.pictureId) : 0;
+      if ((!Number.isInteger(picId) || picId <= 0) && args && args.id) {
+        const e = state.mosaicEntries.get(String(args.id));
+        if (e && e.kind === 'rpgmaker-picture') picId = e.pictureId;
+      }
+      const r = applyRpgPictureHide(picId);
+      if (!r.ok) return errResult(r.error);
+      return okResult({
+        action: 'hide-picture',
+        pictureId: r.pictureId,
+        previousOpacity: r.previousOpacity,
+        newOpacity: r.newOpacity,
+        affectedCount: 1,
+        activeHiddenCount: countActiveHiddenMosaics()
+      });
+    }
+
+    // Batch actions array (used by AnonAgent apply_demosaic_live for mixed switch/picture/overlay ops)
+    // Check !isRestore first so a restore request never executes stale actions!
+    if (!isRestore && args && Array.isArray(args.actions) && args.actions.length > 0) {
+      const results = [];
+      let affectedCount = 0;
+      for (const item of args.actions) {
+        if (!item || typeof item !== 'object') continue;
+        const subAct = String(item.action || item.mode || 'hide').toLowerCase();
+        if (subAct === 'set-switch') {
+          const r = handleMosaicApply({ action: 'set-switch', id: item.id || item.objectId, switchId: item.switchId, value: item.value });
+          results.push(r);
+          if (r.ok) affectedCount += (typeof r.result.affectedCount === 'number' ? r.result.affectedCount : 0);
+        } else if (subAct === 'hide-picture') {
+          const r = handleMosaicApply({ action: 'hide-picture', id: item.id || item.objectId, pictureId: item.pictureId });
+          results.push(r);
+          if (r.ok) affectedCount += (typeof r.result.affectedCount === 'number' ? r.result.affectedCount : 0);
+        } else {
+          const oid = String(item.id || item.objectId || '');
+          const r = handleMosaicApply({ action: 'hide', ids: oid ? [oid] : [] });
+          results.push(r);
+          if (r.ok) affectedCount += (typeof r.result.affectedCount === 'number' ? r.result.affectedCount : 0);
+        }
+      }
+      const allAlready = results.length > 0 && results.every(r => r && r.ok && r.result && r.result.alreadyInTargetState === true);
+      return okResult({
+        action: 'batch',
+        affectedCount,
+        alreadyInTargetState: affectedCount === 0 && allAlready,
+        results,
+        activeHiddenCount: countActiveHiddenMosaics()
+      });
+    }
+
     if (action === 'hide') {
       scanMosaicCandidates();
     }
-    const targetIds = (args && Array.isArray(args.ids) && args.ids.length > 0)
+    const explicitIds = (args && Array.isArray(args.ids) && args.ids.length > 0);
+    const targetIds = explicitIds
       ? args.ids.map(String)
       : Array.from(state.mosaicEntries.keys());
 
@@ -1058,30 +1420,237 @@
     for (const id of targetIds) {
       const entry = state.mosaicEntries.get(id);
       if (!entry) continue;
-      const changed = (action === 'restore' || action === 'restoreAll')
+      const changed = isRestore
         ? restoreMosaicEntry(entry)
-        : hideMosaicEntry(entry);
+        : hideMosaicEntry(entry, explicitIds);
       if (changed) affectedIds.push(id);
     }
 
-    let activeHiddenCount = 0;
-    for (const entry of state.mosaicEntries.values()) {
-      if (entry.hidden) activeHiddenCount++;
+    const restoredSwitches = [];
+    const restoredPictures = [];
+    if (isRestore && !explicitIds) {
+      for (const [swId, origVal] of Array.from(state.mosaicSwitchUndo.entries())) {
+        writeRpgSwitchValue(swId, origVal);
+        state.mosaicSwitchUndo.delete(swId);
+        restoredSwitches.push({ switchId: swId, value: origVal });
+        const eid = state.mosaicKeyMap.get('rpgmaker-switch:' + swId);
+        if (eid && state.mosaicEntries.has(eid)) {
+          const e = state.mosaicEntries.get(eid);
+          e.currentValue = origVal;
+          e.hidden = false;
+        }
+      }
+      for (const [picId, undoRec] of Array.from(state.mosaicPictureUndo.entries())) {
+        state.mosaicPictureUndo.delete(picId);
+        const livePic = (root.$gameScreen && Array.isArray(root.$gameScreen._pictures))
+          ? root.$gameScreen._pictures[picId] : null;
+        if (livePic && undoRec && livePic === undoRec.targetRef) {
+          livePic._opacity = undoRec.opacity;
+          restoredPictures.push({ pictureId: picId, opacity: undoRec.opacity });
+          const eid = state.mosaicKeyMap.get('rpgmaker-picture:' + picId);
+          if (eid && state.mosaicEntries.has(eid)) {
+            const e = state.mosaicEntries.get(eid);
+            e.opacity = undoRec.opacity;
+            e.visible = undoRec.opacity > 0;
+            e.hidden = false;
+            e.saved = null;
+          }
+        }
+      }
     }
-    return okResult({ action, affectedCount: affectedIds.length, affectedIds, activeHiddenCount });
+
+    const totalAffected = affectedIds.length + restoredSwitches.length + restoredPictures.length;
+    return okResult({
+      action,
+      affectedCount: totalAffected,
+      affectedIds,
+      restoredSwitches,
+      restoredPictures,
+      activeHiddenCount: countActiveHiddenMosaics()
+    });
   }
 
-  // ---- Speed control ----
-  function handleSpeedSet(args) {
-    const mult = Number(args && args.multiplier !== undefined ? args.multiplier : 1.0);
-    if (!Number.isFinite(mult) || mult <= 0) return errResult('invalid-multiplier');
-    const prev = state.speedMultiplier;
-    state.speedMultiplier = mult;
-    let mode = 'noop';
+  // ---- Speed control (monotonic piecewise-linear JS clocks + optional RPG Maker SceneManager) ----
+  function installMonotonicSpeedClocks() {
+    if (state.speedClockInstalled) return;
+    const origPerfNow = (root.performance && typeof root.performance.now === 'function')
+      ? root.performance.now.bind(root.performance)
+      : null;
+    const origDateNow = (root.Date && typeof root.Date.now === 'function')
+      ? root.Date.now.bind(root.Date)
+      : null;
+    const origRaf = (typeof root.requestAnimationFrame === 'function')
+      ? root.requestAnimationFrame.bind(root)
+      : null;
+    const origSetTimeout = (typeof root.setTimeout === 'function')
+      ? root.setTimeout.bind(root)
+      : null;
+    const origSetInterval = (typeof root.setInterval === 'function')
+      ? root.setInterval.bind(root)
+      : null;
 
+    const p0 = origPerfNow ? origPerfNow() : 0;
+    const d0 = origDateNow ? origDateNow() : 0;
+
+    const clk = {
+      origPerfNow,
+      origDateNow,
+      origRaf,
+      origSetTimeout,
+      origSetInterval,
+      perfRealBase: p0,
+      perfVirtBase: p0,
+      perfLast: p0,
+      dateRealBase: d0,
+      dateVirtBase: d0,
+      dateLast: d0,
+      rafInitialized: false,
+      rafRealBase: 0,
+      rafVirtBase: 0,
+      rafLast: 0,
+      rafSeenMult: state.speedMultiplier,
+      lastRafReal: 0
+    };
+    state.speedClock = clk;
+    state.speedClockInstalled = true;
+
+    function computePerfNow() {
+      const realNow = clk.origPerfNow();
+      const delta = Math.max(0, realNow - clk.perfRealBase);
+      let virt = clk.perfVirtBase + delta * state.speedMultiplier;
+      if (virt < clk.perfLast) virt = clk.perfLast;
+      clk.perfLast = virt;
+      return virt;
+    }
+
+    function computeDateNow() {
+      const realNow = clk.origDateNow();
+      const delta = Math.max(0, realNow - clk.dateRealBase);
+      let virt = Math.floor(clk.dateVirtBase + delta * state.speedMultiplier);
+      if (virt < clk.dateLast) virt = clk.dateLast;
+      clk.dateLast = virt;
+      return virt;
+    }
+
+    function computeRafTs(realTs) {
+      if (!clk.rafInitialized) {
+        clk.rafInitialized = true;
+        clk.rafRealBase = realTs;
+        clk.rafVirtBase = realTs;
+        clk.rafLast = realTs;
+        clk.rafSeenMult = state.speedMultiplier;
+        clk.lastRafReal = realTs;
+        return realTs;
+      }
+      const delta = Math.max(0, realTs - clk.rafRealBase);
+      let virt = clk.rafVirtBase + delta * clk.rafSeenMult;
+      if (virt < clk.rafLast) virt = clk.rafLast;
+      if (clk.rafSeenMult !== state.speedMultiplier) {
+        clk.rafRealBase = realTs;
+        clk.rafVirtBase = virt;
+        clk.rafSeenMult = state.speedMultiplier;
+      }
+      clk.rafLast = virt;
+      clk.lastRafReal = realTs;
+      return virt;
+    }
+
+    clk.reanchor = function (nextMult) {
+      if (clk.origPerfNow) {
+        const realP = clk.origPerfNow();
+        const virtP = computePerfNow();
+        clk.perfRealBase = realP;
+        clk.perfVirtBase = virtP;
+        clk.perfLast = virtP;
+      }
+      if (clk.origDateNow) {
+        const realD = clk.origDateNow();
+        const virtD = computeDateNow();
+        clk.dateRealBase = realD;
+        clk.dateVirtBase = virtD;
+        clk.dateLast = virtD;
+      }
+      if (clk.rafInitialized && clk.origPerfNow) {
+        // Re-anchor rAF smoothly at current real performance timestamp so subsequent frames use nextMult cleanly
+        const realNow = clk.origPerfNow();
+        const anchorReal = Math.max(realNow, clk.lastRafReal);
+        const delta = Math.max(0, anchorReal - clk.rafRealBase);
+        let virtR = clk.rafVirtBase + delta * clk.rafSeenMult;
+        if (virtR < clk.rafLast) virtR = clk.rafLast;
+        clk.rafRealBase = anchorReal;
+        clk.rafVirtBase = virtR;
+        clk.rafLast = virtR;
+        clk.rafSeenMult = nextMult;
+      }
+    };
+
+    if (origPerfNow) {
+      try { root.performance.now = computePerfNow; } catch (_) {}
+    }
+    if (origDateNow) {
+      try { root.Date.now = computeDateNow; } catch (_) {}
+    }
+    if (origRaf) {
+      try {
+        root.requestAnimationFrame = function (cb) {
+          return origRaf(function (ts) {
+            cb(computeRafTs(ts));
+          });
+        };
+      } catch (_) {}
+    }
+    if (origSetTimeout) {
+      try {
+        root.setTimeout = function (fn, delay) {
+          const rest = Array.prototype.slice.call(arguments, 2);
+          let scaled = delay;
+          if (typeof delay === 'number' && Number.isFinite(delay) && delay > 0 && state.speedMultiplier !== 1.0) {
+            scaled = Math.max(1, Math.round(delay / state.speedMultiplier));
+          }
+          return origSetTimeout.apply(null, [fn, scaled].concat(rest));
+        };
+      } catch (_) {}
+    }
+    if (origSetInterval) {
+      try {
+        root.setInterval = function (fn, delay) {
+          const rest = Array.prototype.slice.call(arguments, 2);
+          let scaled = delay;
+          if (typeof delay === 'number' && Number.isFinite(delay) && delay > 0 && state.speedMultiplier !== 1.0) {
+            scaled = Math.max(1, Math.round(delay / state.speedMultiplier));
+          }
+          return origSetInterval.apply(null, [fn, scaled].concat(rest));
+        };
+      } catch (_) {}
+    }
+  }
+
+  function handleSpeedSet(args) {
+    const raw = (args && args.multiplier !== undefined)
+      ? args.multiplier
+      : (args && args.scale !== undefined ? args.scale : 1.0);
+    const mult = Number(raw);
+    if (!Number.isFinite(mult) || mult <= 0) return errResult('invalid-multiplier');
+    const clamped = Math.min(10.0, Math.max(0.1, mult));
+    const prev = state.speedMultiplier;
+
+    // Zero wrapping overhead if speed has never left 1.0x
+    if (!state.speedClockInstalled && clamped === 1.0 && !state.origSceneUpdateMain) {
+      return okResult({ multiplier: 1.0, previousMultiplier: prev, mode: 'noop' });
+    }
+
+    if (!state.speedClockInstalled) {
+      installMonotonicSpeedClocks();
+    }
+    if (state.speedClock && typeof state.speedClock.reanchor === 'function') {
+      state.speedClock.reanchor(clamped);
+    }
+    state.speedMultiplier = clamped;
+
+    let mode = 'js-monotonic';
     if (root.SceneManager && typeof root.SceneManager.updateMain === 'function') {
       mode = 'rpgmaker-scene';
-      if (mult === 1.0) {
+      if (clamped === 1.0) {
         if (state.origSceneUpdateMain) {
           root.SceneManager.updateMain = state.origSceneUpdateMain;
           state.origSceneUpdateMain = null;
@@ -1095,29 +1664,11 @@
         root.SceneManager.updateMain = function () {
           accum += state.speedMultiplier;
           const steps = Math.min(Math.floor(accum), 8);
-          accum -= steps;
+          accum = Math.min(accum - steps, 8);
           if (steps <= 0) return;
           for (let i = 0; i < steps; i++) {
             orig.apply(this, arguments);
           }
-        };
-      }
-    } else if (typeof root.requestAnimationFrame === 'function') {
-      mode = 'raf';
-      if (mult === 1.0) {
-        if (state.origRaf) {
-          root.requestAnimationFrame = state.origRaf;
-          state.origRaf = null;
-        }
-      } else {
-        if (!state.origRaf) {
-          state.origRaf = root.requestAnimationFrame.bind(root);
-        }
-        const orig = state.origRaf;
-        root.requestAnimationFrame = function (cb) {
-          return orig(function (ts) {
-            cb(ts * state.speedMultiplier);
-          });
         };
       }
     }
@@ -1134,7 +1685,9 @@
     }
     const reqId = 'tr_' + (state.translateSeq++);
     return new Promise((resolve) => {
-      const timer = setTimeout(() => {
+      const schedTimeout = nativeSetTimeout || setTimeout;
+      const cancelTimeout = nativeClearTimeout || clearTimeout;
+      const timer = schedTimeout(() => {
         if (state.pendingTranslations.has(reqId)) {
           state.pendingTranslations.delete(reqId);
           resolve({ ok: false, translations: list.slice() });
@@ -1149,7 +1702,7 @@
           targetLang: targetLang || state.config.targetLang
         }));
       } catch (_) {
-        clearTimeout(timer);
+        cancelTimeout(timer);
         state.pendingTranslations.delete(reqId);
         resolve({ ok: false, translations: list.slice() });
       }
@@ -1164,7 +1717,7 @@
     const key = String(requestId || '');
     const pending = state.pendingTranslations.get(key);
     if (!pending) return;
-    clearTimeout(pending.timer);
+    (nativeClearTimeout || clearTimeout)(pending.timer);
     state.pendingTranslations.delete(key);
     if (!error && Array.isArray(translations) && translations.length === pending.origTexts.length) {
       pending.resolve({ ok: true, translations });
@@ -1188,7 +1741,7 @@
     }
     if (typeof onDone === 'function') item.callbacks.push(onDone);
     if (state.translationFlushTimer === null) {
-      state.translationFlushTimer = setTimeout(flushTranslationQueue, 25);
+      state.translationFlushTimer = (nativeSetTimeout || setTimeout)(flushTranslationQueue, 25);
     }
   }
 
@@ -1198,7 +1751,7 @@
     const batch = state.translationQueue.splice(0, 20);
     for (const item of batch) state.translationQueueMap.delete(item.text);
     if (state.translationQueue.length > 0) {
-      state.translationFlushTimer = setTimeout(flushTranslationQueue, 25);
+      state.translationFlushTimer = (nativeSetTimeout || setTimeout)(flushTranslationQueue, 25);
     }
     const texts = batch.map(i => i.text);
     requestTranslateWithStatus(texts).then((res) => {
@@ -1348,6 +1901,8 @@
           return okResult({ adapter: detectAdapter(), candidates: scanMosaicCandidates() });
         case 'mosaic.apply':
           return handleMosaicApply(args || {});
+        case 'mosaic.restore':
+          return handleMosaicApply(Object.assign({}, args || {}, { action: 'restore' }));
         case 'speed.set':
           return handleSpeedSet(args || {});
         case 'translation.status':

@@ -2,7 +2,7 @@
 
 <h1>anonGameTools</h1>
 
-<p><b>Unity 游戏的翻译、插件与对话式修改工具</b></p>
+<p><b>多引擎单机游戏的翻译、插件与对话式修改工具</b></p>
 
 <p><b>简体中文</b> · <a href="README.en.md">English</a></p>
 
@@ -13,14 +13,14 @@
 
 </div>
 
-把游戏 exe 拖进来，勾一勾要装的东西，点「启动游戏」：BepInEx、大模型实时翻译、去马赛克、作弊工具就都装好了。
-想开无敌、问谜题答案、改掉落率？直接跟 Unity Agent 说一声就行。
+把游戏文件（`.exe` / `.html`）拖进来，勾一勾要启用的功能，点「启动游戏」：自动识别 Unity、Web / RPG Maker、Ren'Py 与原生内存修改模式，BepInEx、大模型实时翻译、去马赛克与作弊工具就都配好了。
+想开无敌、问谜题答案、改掉落率？直接跟 AnonAgent 说一声就行。
 
 ## 下载
 
 到 [Releases](https://github.com/bingjuu/anonGameTools/releases) 下载，两种包内容相同，选一个就好：
 
-| | 便携版 `anonGameTools-windows-x64-v1.1.0.zip` | 安装版 `anonGameTools-Setup-1.1.0.exe` |
+| | 便携版 `anonGameTools-windows-x64-v1.2.0.zip` | 安装版 `anonGameTools-Setup-1.2.0.exe` |
 |---|---|---|
 | 怎么用 | 解压到任意可写目录，运行 `anonGameTools.exe` | 双击安装，不需要管理员，默认装到 `%LOCALAPPDATA%\Programs\anonGameTools` |
 | 适合 | 想放 U 盘、想自己挑目录、不想留注册表项 | 想要开始菜单入口，在「应用和功能」里卸载 |
@@ -34,7 +34,7 @@
 - Unity 游戏（Mono / IL2CPP，含 Unity 6000.6 v108 兼容支持，32 / 64 位），以及 Web / RPG Maker MV & MZ / Twine 纯 HTML / Ren'Py / 原生内存修改（Godot、Unreal、KiriKiri、WOLF、GameMaker 等）多引擎游戏
 - 翻译和对话式 Agent 需要一个大模型接口（云端服务或内置本地模型都可以）
 
-## Unity Agent
+## AnonAgent
 
 用大白话让它查看、修改正在运行的游戏；没开游戏时，它也能帮你操作 anonGameTools 本身（选部署组件、改设置、启动游戏、看运行日志）。
 
@@ -74,11 +74,13 @@
 
 ## 功能
 
-- **多引擎原生支持（v1.1.0 新增）**：统一 20+ 引擎指纹识别与启动器，除 Unity（含 Unity 6000.6 MetadataVer 108 兼容与全原生 IL2CPP C API 运行时）外，新增 Web / Chromium CDP 桥接（RPG Maker MV/MZ、Twine/SugarCube 纯 HTML、TyranoBuilder、Electron）、Ren'Py 7/8 轻量桥接与原生 C++ 内存修改 / 硬件断点代码补丁引擎（覆盖 Godot、Unreal、KiriKiri、WOLF、GameMaker 等）。
+- **多引擎原生支持**：统一 20+ 引擎指纹识别与启动器，涵盖 Unity（含 Unity 6000.6 MetadataVer 108 兼容与全原生 IL2CPP C API 运行时）、Web / Chromium CDP 桥接（RPG Maker MV/MZ、Twine/SugarCube 纯 HTML、TyranoBuilder、Electron）、Ren'Py 7/8 轻量桥接与原生 C++ 内存修改 / 硬件断点代码补丁引擎（覆盖 Godot、Unreal、KiriKiri、WOLF、GameMaker 等）。
+- **四大阵营统一控制面板与全引擎变速（v1.2.0 新增）**：Unity / Web / Ren'Py / Native 四大阵营共享统一控制面板，实时开关去码与翻译；调速采用原生优先策略（兼容老版 NW.js 精简版降级），并支持按需注入 x64/x86 MinHook Speedhack。
+- **MTool JSON 译文库与主机侧游戏数据库索引（v1.2.0 新增）**：支持 `ManualTransFile.json` 流式导入、0ms 翻译命中拦截、O(1) 实时录制导出与 XUAT 双向同步；主机侧自动预解析 RPG Maker MV/MZ、Ruby Marshal/RGSS、Twine、Tyrano/ASAR、WOLF 游戏数据库，AnonAgent 可直接通过 `query_game_database` 精准检索数值、物品、技能与剧情线索。
 - **一键注入与低开销模式**：自动识别 Mono / IL2CPP，默认隐藏 BepInEx 控制台黑框并将 RuntimeUnityEditor 设为可选默认关闭，消除基线每帧开销；IL2CPP 首次启动自动生成注入组件并重启进游戏。
-- **大模型实时翻译**：XUnity.AutoTranslator 接你自己的模型，支持 Chat Completions / Responses / Anthropic Messages / Gemini 四种接口和流式输出，附带术语表、游戏内词典和中文字体设置。
-- **去马赛克**：按模块选择，Mono 和 IL2CPP 都支持。
-- **作弊工具**：RuntimeUnityEditor 加内置控制页，可以调游戏速度（Ctrl+Alt+↑ / ↓ 切档，Ctrl+Alt+0 回到 1×）、查找和读写对象、开关当前游戏的翻译。配合 Unity Agent 还能做这些经典作弊：
+- **大模型实时翻译**：XUnity.AutoTranslator 及多引擎翻译服务接你自己的模型，支持 Chat Completions / Responses / Anthropic Messages / Gemini 四种接口和流式输出，附带术语表、游戏内词典和中文字体设置。
+- **零误报多引擎去马赛克**：按模块选择，覆盖 Unity（Mono / IL2CPP / SafeRendererDemosaic）、Web / RPG Maker MV & MZ（含图片层扫描、撤销与持久化）及 Ren'Py 遮罩去码。
+- **作弊工具**：RuntimeUnityEditor 加内置控制页，可以调游戏速度（Ctrl+Alt+↑ / ↓ 切档，Ctrl+Alt+0 回到 1×）、查找和读写对象、开关当前游戏的翻译。配合 AnonAgent 还能做这些经典作弊：
   - **无敌**：拦截受伤方法，让它直接跳过
   - **改 HP、攻击力 999**：找到角色对象直接改数值
   - **穿墙**：可尝试关掉角色的碰撞体，或者直接把角色传送到墙后；能不能成视游戏而定
@@ -114,7 +116,7 @@
 本工具会往游戏目录写 BepInEx 的 `winhttp.dll` 加载器和插件、建目录联接、下载组件，在线更新时还会运行 PowerShell 脚本，程序也没有代码签名，所以可能被误报。请只从本项目的 Releases 下载并核对 SHA256；必要时把程序目录和游戏目录加进排除项，或者自己从源码构建。
 
 **用什么模型？本地模型行不行？**
-只要是上面四种接口格式之一就行，云端服务和本地模型（比如本地跑的 Sakura）都可以。翻译和 Unity Agent 可以分别配置不同的模型。Agent 需要支持工具调用（function calling）的模型。
+只要是上面四种接口格式之一就行，云端服务和本地模型（比如本地跑的 Sakura）都可以。翻译和 AnonAgent 可以分别配置不同的模型。Agent 需要支持工具调用（function calling）的模型。
 
 **第一次部署为什么要联网？**
 发布包里不带任何游戏侧组件，BepInEx、XUAT、去马赛克插件等都在第一次用到时从官方地址（GitHub、builds.bepinex.dev）下载。网络不通时可以在「设置 → 通用 → 网络」里配代理。

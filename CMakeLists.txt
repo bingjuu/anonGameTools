@@ -126,6 +126,7 @@ add_library(unityTools_core STATIC
     "${RENPY_BRIDGE_RPY_HEADER}"
     src/MainWindow.h src/MainWindow.cpp src/MainWindowGlossary.cpp src/MainWindowSettings.cpp
     src/TranslationServer.cpp src/TranslationServer.h src/ConfigManager.cpp src/ConfigManager.h
+    src/MToolTranslationStore.h src/MToolTranslationStore.cpp
     src/LocalModelServer.h src/LocalModelServer.cpp
     src/GameSessionCoordinator.h src/GameSessionCoordinator.cpp
     src/ThemeOverlays.h src/GlossaryHighlighter.h src/ClassicPresetDialog.h
@@ -143,6 +144,11 @@ add_library(unityTools_core STATIC
     src/UnityAgentController.h src/UnityAgentController.cpp
     src/MemoryCheatEngine.h src/MemoryCheatEngine.cpp
     src/MemoryCodePatcher.h src/MemoryCodePatcher.cpp
+    src/NativeSpeedhack.h src/NativeSpeedhack.cpp
+    src/GameDataIndex.h src/GameDataIndex.cpp
+    src/parsers/RubyMarshal.h src/parsers/RubyMarshal.cpp
+    src/parsers/RgssArchive.h src/parsers/RgssArchive.cpp
+    src/parsers/WolfDatParser.h src/parsers/WolfDatParser.cpp
     src/GameHostInspector.h src/GameHostInspector.cpp
     src/GameWindowCapture.h src/GameWindowCapture.cpp
     src/AppVersion.h
@@ -173,6 +179,93 @@ if(WIN32)
         target_compile_features(muted_runner PRIVATE cxx_std_20)
         target_compile_definitions(muted_runner PRIVATE UNICODE _UNICODE _WIN32_WINNT=0x0A00 WIN32_LEAN_AND_MEAN NOMINMAX)
         target_link_libraries(muted_runner PRIVATE ole32 user32 kernel32 advapi32 psapi)
+    endif()
+
+    # 按需原生 Speedhack DLL（x64 + WOW64 x86，纯 Win32 + BSD-2-Clause MinHook，零 UI / 零图形钩子）
+    if(MSVC)
+        get_filename_component(_ut_msvc_bin_arch "${CMAKE_CXX_COMPILER}" DIRECTORY)
+        get_filename_component(_ut_msvc_bin_host "${_ut_msvc_bin_arch}" DIRECTORY)
+        get_filename_component(_ut_msvc_bin "${_ut_msvc_bin_host}" DIRECTORY)
+        get_filename_component(_ut_msvc_ver_dir "${_ut_msvc_bin}" DIRECTORY)
+        get_filename_component(_ut_msvc_root "${_ut_msvc_ver_dir}" DIRECTORY)
+        get_filename_component(_ut_vc_tools "${_ut_msvc_root}" DIRECTORY)
+        get_filename_component(_ut_vc_dir "${_ut_vc_tools}" DIRECTORY)
+        find_file(MSVC_VCVARS_X86
+            NAMES vcvarsamd64_x86.bat
+            PATHS "${_ut_vc_dir}/Auxiliary/Build"
+                  "C:/Program Files/Microsoft Visual Studio/18/Community/VC/Auxiliary/Build"
+                  "C:/Program Files/Microsoft Visual Studio/2022/Community/VC/Auxiliary/Build"
+                  "C:/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Auxiliary/Build"
+                  "C:/Program Files/Microsoft Visual Studio/2022/Professional/VC/Auxiliary/Build"
+            NO_DEFAULT_PATH)
+    endif()
+
+    set(_ut_speedhack_out_dir "${CMAKE_CURRENT_BINARY_DIR}$<$<BOOL:${CMAKE_CONFIGURATION_TYPES}>:/$<CONFIG>>/speedhack")
+
+    add_library(speedhack_x64 SHARED
+        src/speedhack/speedhack_dll.cpp
+        src/speedhack/speedhack_shared.h
+        third_party/minhook/src/buffer.c
+        third_party/minhook/src/hook.c
+        third_party/minhook/src/trampoline.c
+        third_party/minhook/src/hde/hde64.c
+    )
+    set_target_properties(speedhack_x64 PROPERTIES
+        AUTOMOC OFF AUTORCC OFF AUTOUIC OFF
+        OUTPUT_NAME "speedhack_x64"
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    )
+    target_include_directories(speedhack_x64 PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/speedhack"
+    )
+    target_compile_definitions(speedhack_x64 PRIVATE UNICODE _UNICODE _WIN32_WINNT=0x0A00 WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_link_libraries(speedhack_x64 PRIVATE kernel32)
+    add_custom_command(TARGET speedhack_x64 POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${_ut_speedhack_out_dir}"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "$<TARGET_FILE:speedhack_x64>"
+                "${_ut_speedhack_out_dir}/speedhack_x64.dll"
+        COMMENT "Staging speedhack_x64.dll"
+    )
+    add_dependencies(anonGameTools speedhack_x64)
+
+    if(MSVC AND MSVC_VCVARS_X86)
+        set(_ut_sh_x86_obj "${CMAKE_CURRENT_BINARY_DIR}/speedhack_x86_obj/$<CONFIG>")
+        set(_ut_sh_x86_dll "${_ut_speedhack_out_dir}/speedhack_x86.dll")
+        set(_ut_sh_x86_rsp "${CMAKE_CURRENT_BINARY_DIR}/speedhack_x86_$<CONFIG>.rsp")
+        file(GENERATE OUTPUT "${_ut_sh_x86_rsp}" CONTENT
+"/O2 /MT /LD /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /DWIN32_LEAN_AND_MEAN /DNOMINMAX\n\"/I${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/include\"\n\"/I${CMAKE_CURRENT_SOURCE_DIR}/src/speedhack\"\n\"/Fo${_ut_sh_x86_obj}/\"\n\"/Fe${_ut_sh_x86_dll}\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/src/speedhack/speedhack_dll.cpp\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/buffer.c\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/hook.c\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/trampoline.c\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/hde/hde32.c\"\n/link /DLL kernel32.lib\n")
+        add_custom_target(speedhack_x86 ALL
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${_ut_speedhack_out_dir}" "${_ut_sh_x86_obj}"
+            COMMAND cmd.exe /c call "${CMAKE_CURRENT_SOURCE_DIR}/cmake/build_x86_msvc.cmd" "${MSVC_VCVARS_X86}" "${_ut_sh_x86_rsp}"
+            DEPENDS
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/speedhack/speedhack_dll.cpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/speedhack/speedhack_shared.h"
+                "${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/buffer.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/hook.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/trampoline.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/hde/hde32.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/cmake/build_x86_msvc.cmd"
+            COMMENT "Building 32-bit speedhack_x86.dll"
+        )
+
+        set(_ut_inj_x86_obj "${CMAKE_CURRENT_BINARY_DIR}/speedhack_inject_x86_obj/$<CONFIG>")
+        set(_ut_inj_x86_exe "${_ut_speedhack_out_dir}/speedhack_inject_x86.exe")
+        set(_ut_inj_x86_rsp "${CMAKE_CURRENT_BINARY_DIR}/speedhack_inject_x86_$<CONFIG>.rsp")
+        file(GENERATE OUTPUT "${_ut_inj_x86_rsp}" CONTENT
+"/O2 /MT /EHsc /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /DWIN32_LEAN_AND_MEAN /DNOMINMAX\n\"/Fo${_ut_inj_x86_obj}/\"\n\"/Fe${_ut_inj_x86_exe}\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/src/speedhack/speedhack_inject_x86.cpp\"\n/link kernel32.lib\n")
+        add_custom_target(speedhack_inject_x86 ALL
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${_ut_speedhack_out_dir}" "${_ut_inj_x86_obj}"
+            COMMAND cmd.exe /c call "${CMAKE_CURRENT_SOURCE_DIR}/cmake/build_x86_msvc.cmd" "${MSVC_VCVARS_X86}" "${_ut_inj_x86_rsp}"
+            DEPENDS
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/speedhack/speedhack_inject_x86.cpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/cmake/build_x86_msvc.cmd"
+            COMMENT "Building 32-bit speedhack_inject_x86.exe"
+        )
+        add_dependencies(anonGameTools speedhack_x86 speedhack_inject_x86)
+    else()
+        message(STATUS "x86 MSVC toolchain (vcvarsamd64_x86.bat) not found; skipping speedhack_x86.dll and speedhack_inject_x86.exe")
     endif()
 endif()
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/src/UpdateHelper.ps1 ${CMAKE_CURRENT_BINARY_DIR}/UpdateHelper.ps1 COPYONLY)
@@ -225,6 +318,14 @@ add_test(NAME server_concurrency COMMAND unityToolsServerTests)
 add_executable(unityToolsLocalModelTests tests/test_local_model_server.cpp)
 target_link_libraries(unityToolsLocalModelTests PRIVATE unityTools_core Qt6::Test)
 add_test(NAME local_model_server COMMAND unityToolsLocalModelTests)
+
+add_executable(unityToolsMToolTranslationTests tests/test_mtool_translation.cpp)
+target_link_libraries(unityToolsMToolTranslationTests PRIVATE unityTools_core Qt6::Test)
+add_test(NAME mtool_translation COMMAND unityToolsMToolTranslationTests)
+
+add_executable(unityToolsGameDataIndexTests tests/test_game_data_index.cpp)
+target_link_libraries(unityToolsGameDataIndexTests PRIVATE unityTools_core Qt6::Test)
+add_test(NAME game_data_index COMMAND unityToolsGameDataIndexTests)
 endif()
 
 # ==========================================
@@ -357,6 +458,42 @@ target_link_libraries(unityToolsMemoryCheatTests PRIVATE unityTools_core Qt6::Te
 add_dependencies(unityToolsMemoryCheatTests memory_test_target)
 add_test(NAME memory_cheat_engine COMMAND unityToolsMemoryCheatTests)
 
+if(WIN32)
+    add_executable(speedhack_probe_x64 tests/speedhack_probe.cpp)
+    set_target_properties(speedhack_probe_x64 PROPERTIES AUTOMOC OFF AUTORCC OFF AUTOUIC OFF)
+    target_compile_definitions(speedhack_probe_x64 PRIVATE UNICODE _UNICODE _WIN32_WINNT=0x0A00 WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_link_libraries(speedhack_probe_x64 PRIVATE kernel32)
+
+    set(_ut_speedhack_probe_x86_exe "$<TARGET_FILE_DIR:anonGameTools>/speedhack_probe_x86.exe")
+    if(MSVC AND MSVC_VCVARS_X86)
+        set(_ut_probe_x86_obj_dir "${CMAKE_CURRENT_BINARY_DIR}/speedhack_probe_x86_obj/$<CONFIG>")
+        set(_ut_probe_x86_rsp "${CMAKE_CURRENT_BINARY_DIR}/speedhack_probe_x86_$<CONFIG>.rsp")
+        file(GENERATE OUTPUT "${_ut_probe_x86_rsp}" CONTENT
+"/O2 /MT /EHsc /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /DWIN32_LEAN_AND_MEAN /DNOMINMAX\n\"/Fo${_ut_probe_x86_obj_dir}/\"\n\"/Fe${_ut_speedhack_probe_x86_exe}\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/tests/speedhack_probe.cpp\"\n/link kernel32.lib\n")
+        add_custom_target(speedhack_probe_x86
+            COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:anonGameTools>" "${_ut_probe_x86_obj_dir}"
+            COMMAND cmd.exe /c call "${CMAKE_CURRENT_SOURCE_DIR}/cmake/build_x86_msvc.cmd" "${MSVC_VCVARS_X86}" "${_ut_probe_x86_rsp}"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/speedhack_probe.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/build_x86_msvc.cmd"
+            COMMENT "Building 32-bit speedhack_probe_x86.exe"
+        )
+    else()
+        message(STATUS "x86 MSVC toolchain (vcvarsamd64_x86.bat) not found; skipping speedhack_probe_x86.exe")
+    endif()
+
+    add_executable(unityToolsNativeSpeedhackTests tests/test_native_speedhack.cpp)
+    target_link_libraries(unityToolsNativeSpeedhackTests PRIVATE unityTools_core Qt6::Test)
+    add_dependencies(unityToolsNativeSpeedhackTests speedhack_x64 speedhack_probe_x64)
+    target_compile_definitions(unityToolsNativeSpeedhackTests PRIVATE SPEEDHACK_PROBE_X64_EXE="$<TARGET_FILE:speedhack_probe_x64>")
+    if(TARGET speedhack_x86)
+        add_dependencies(unityToolsNativeSpeedhackTests speedhack_x86 speedhack_inject_x86)
+    endif()
+    if(TARGET speedhack_probe_x86)
+        add_dependencies(unityToolsNativeSpeedhackTests speedhack_probe_x86)
+        target_compile_definitions(unityToolsNativeSpeedhackTests PRIVATE SPEEDHACK_PROBE_X86_EXE="${_ut_speedhack_probe_x86_exe}")
+    endif()
+    add_test(NAME native_speedhack COMMAND unityToolsNativeSpeedhackTests)
+endif()
+
 if(TARGET muted_runner)
     add_executable(test_muted_runner tests/test_muted_runner.cpp)
     target_link_libraries(test_muted_runner PRIVATE Qt6::Core Qt6::Test ole32)
@@ -393,6 +530,8 @@ set(_ut_qt_test_targets
     unityToolsUpdateTests
     unityToolsServerTests
     unityToolsLocalModelTests
+    unityToolsMToolTranslationTests
+    unityToolsGameDataIndexTests
     unityToolsUiTests
     unityToolsLiveConsoleTests
     unityToolsTranslationToggleTests
@@ -402,6 +541,7 @@ set(_ut_qt_test_targets
     unityToolsAgentTests
     unityToolsAgentContextTests
     unityToolsMemoryCheatTests
+    unityToolsNativeSpeedhackTests
     test_muted_runner
 )
 if(WIN32)
@@ -420,9 +560,9 @@ if(WIN32)
 endif()
 foreach(_ut_test_name
     deployment engine_detector web_cdp_bridge renpy_bridge api_url llm_api
-    update_checker server_concurrency local_model_server ui_startup live_console
+    update_checker server_concurrency local_model_server mtool_translation game_data_index ui_startup live_console
     translation_toggle cheat_center cheat_operations cheat_client agent_controller
-    agent_context memory_cheat_engine muted_runner)
+    agent_context memory_cheat_engine native_speedhack muted_runner)
     if(TEST ${_ut_test_name})
         set_tests_properties(${_ut_test_name} PROPERTIES
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")

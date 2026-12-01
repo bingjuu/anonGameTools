@@ -56,6 +56,11 @@ public:
                             const QJsonObject &body,
                             int timeoutMs = 10000);
 
+    void setSpeed(double scale,
+                  std::function<void(const QJsonObject &)> cb = {},
+                  int timeoutMs = 5000);
+    QJsonObject setSpeedSync(double scale, int timeoutMs = 5000);
+
 signals:
     void connected(const QJsonObject &capabilities);
     void disconnected();

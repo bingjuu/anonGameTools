@@ -1,7 +1,7 @@
 #pragma once
 #include <QString>
 
-// 模型 API 地址统一规范化：所有模型请求（翻译 / Unity Agent / 拉取模型 / 测试配置）共用。
+// 模型 API 地址统一规范化：所有模型请求（翻译 / AnonAgent / 拉取模型 / 测试配置）共用。
 // 规则：路径中没有版本段（v1/v2/v1beta…，不区分大小写）就自动补 defaultVersion（按接口格式：/v1，Gemini 为 /v1beta）；
 // 已有版本段或已是完整 chat/completions 地址则原样保留，绝不重复拼接。
 inline QString apiUrlEnsureVersion(const QString &raw, const QString &defaultVersion = "/v1")

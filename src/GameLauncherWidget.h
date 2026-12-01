@@ -67,9 +67,12 @@ public:
     static bool validateGameExe(const QString &exePath);
     void updateDeployStatus();                // 依据 m_exePath 刷新各部署项 ✓/✗ 与去马赛克模块行（Agent 改模块后也调用）
     void setLanguage(int language);           // 0 = English，1 = 中文；重刷静态文案与当前游戏的检测结果
+    void setMToolStatus(int fileCount, quint64 entryCount);
 
 signals:
     void engineDetected(const engine::EngineProfile &profile);
+    void mtoolImportRequested(const QString &gameDir);
+    void mtoolClearRequested(const QString &gameDir);
     void aboutToLaunch(const QString &gameDir, bool xuat); // 部署前发出（同步直连），主窗口落盘当前 UI 配置；xuat = 本次部署/启用 XUAT
     void gameLaunched();                      // 游戏进程成功拉起
     void nonUnityGameLaunched(const engine::EngineProfile &profile, qint64 pid);
@@ -106,8 +109,15 @@ private:
     void showStatus(const QString &chinese, const QString &english, const char *tone = "secondary"); // 记两种语言，切语言时重显
     void reportFailure(const QString &chinese, const QString &english); // 红字状态 + 运行日志 + launchFailed
     void refreshDropLabel(); // 未选游戏 = 提示文案，否则 = 当前游戏路径
+    void refreshMToolRowText();
 
     int m_lang = 1;
+    int m_mtoolFileCount = 0;
+    quint64 m_mtoolEntryCount = 0;
+    QWidget *m_mtoolRow = nullptr;
+    QLabel *m_mtoolStatus = nullptr;
+    QPushButton *m_mtoolImportBtn = nullptr;
+    QPushButton *m_mtoolClearBtn = nullptr;
     QList<QPair<QString, int>> m_saveDirs;
     QLabel *m_dropLabel = nullptr;
     QLabel *m_engineLabel = nullptr;

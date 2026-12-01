@@ -41,6 +41,11 @@ init -999 python:
             import urllib2 as _urllib_request
 
         try:
+            from urllib.parse import parse_qs as _parse_qs
+        except ImportError:
+            from urlparse import parse_qs as _parse_qs
+
+        try:
             import queue as _queue
         except ImportError:
             import Queue as _queue
@@ -163,7 +168,19 @@ init -999 python:
             u"list", u"dict", u"set", u"object",
         ])
 
-        _MOSAIC_RE = re.compile(u"mosaic|censor|pixelat|モザイク|修正|馬賽克|马赛克|censored", re.IGNORECASE)
+        _MOSAIC_STRONG_RE = re.compile(u"mosaic|mozaic|censor|uncensor|decensor|demosaic|モザイク|無修正|无修正|馬賽克|马赛克|去码|去马|无码", re.IGNORECASE)
+        _UI_BLUR_NOISE_RE = re.compile(u"dialogue_blur|dialog_blur|bg_blur|background_blur|ui_blur|menu_blur|screen_blur|fade_blur|motion_blur|背景ぼかし|shop背景", re.IGNORECASE)
+        _MOSAIC_RE = re.compile(u"mosaic|mozaic|censor(?:ed)?_blur|censor|uncensor|decensor|demosaic|pixelat|blurfilter|モザイク|無修正|无修正|局部修正|局部ぼかし|ぼかし|馬賽克|马赛克|去码|去马|无码|反和谐|圣光|聖光|黒海苔|白消し", re.IGNORECASE)
+        _UNCENSOR_POSITIVE_RE = re.compile(
+            u"uncensor|decensor|demosaic|no[\\s_\\-]?mosaic|no[\\s_\\-]?censor|"
+            u"(?:mosaic|mozaic|censor)[\\s_\\-]?(?:off|disabled?|cut|remove)|"
+            u"(?:disable|remove|cut)[\\s_\\-]?(?:mosaic|mozaic|censor)|"
+            u"(?:^|[\\s_\\-])(?:cut|remove|disable)(?:$|[\\s_\\-])|"
+            u"無修正|无修正|无码|去码|去马|反和谐|緩和|缓解|薄く|無し|カット|"
+            u"(?:モザイク|马赛克|馬賽克)[\\s_\\-]?(?:off|なし|無し|無|消|切|オフ|解除|除去|無効|カット|緩和|缓解|薄く|cut|remove|disable)",
+            re.IGNORECASE,
+        )
+        _MOSAIC_HIGH_CONF_RE = _MOSAIC_STRONG_RE
         _TAG_INTERP_RE = re.compile(u"(\\{\\{|\\[\\[|\\{[^{}]*\\}|\\[[^\\[\\]]*\\])")
         _NO_TEXT_RE = re.compile(u"^[\\s\\W_]*$", re.UNICODE)
 
@@ -177,6 +194,8 @@ init -999 python:
             u"cheats.apply",
             u"mosaic.candidates",
             u"mosaic.apply",
+            u"speed.set",
+            u"database.summary",
         ]
 
         _state = _PY_DICT(
@@ -193,8 +212,13 @@ init -999 python:
             search_order=_PY_LIST(),
             hidden_mosaics=_PY_DICT(),
             restored_mosaics=_PY_SET(),
+            mosaic_var_undo=_PY_DICT(),
             translation_cache=_PY_DICT(),
             wrapped_text_filter=None,
+            speed_scale=1.0,
+            speed_saved=False,
+            speed_orig_text_cps=None,
+            speed_orig_afm_time=None,
         )
 
         _main_queue = _queue.Queue()
@@ -483,12 +507,24 @@ init -999 python:
             ok, val = _get_child(parent, last)
             return ok, parent, last, val, _format_path(root_name, segments)
 
-        def _iter_scalar_entries(max_depth=2):
+        def _iter_scalar_entries(max_depth=2, max_store=None, max_persistent=None):
             results = _PY_LIST()
             visited = _PY_SET()
+            counts = _PY_DICT(store=0, persistent=0)
+
+            def _at_cap(root_name):
+                cap = max_persistent if root_name == u"persistent" else max_store
+                return cap is not None and counts[root_name] >= cap
+
+            def _append_entry(root_name, path, ks, v):
+                if _at_cap(root_name):
+                    return False
+                results.append((path, ks, v))
+                counts[root_name] += 1
+                return True
 
             def _walk_container(obj, root_name, segs, depth):
-                if obj is None or depth > max_depth:
+                if obj is None or depth > max_depth or _at_cap(root_name):
                     return
                 oid = id(obj)
                 if oid in visited:
@@ -496,80 +532,152 @@ init -999 python:
                 visited.add(oid)
                 try:
                     if isinstance(obj, _PY_DICT):
-                        for k, v in _PY_LIST(obj.items()):
-                            if not isinstance(k, _STRING_TYPES + _INT_TYPES):
-                                continue
-                            ks = _to_text(k)
-                            if ks.startswith(u"_"):
-                                continue
-                            if _is_skippable_value(v):
-                                continue
-                            child_segs = segs + _PY_LIST([k])
-                            if _is_scalar(v):
-                                results.append((_format_path(root_name, child_segs), ks, v))
-                            elif depth < max_depth:
-                                _walk_container(v, root_name, child_segs, depth + 1)
-                    elif isinstance(obj, (_PY_LIST, _PY_TUPLE)):
-                        limit = min(len(obj), 64)
-                        for idx in range(limit):
-                            v = obj[idx]
-                            if _is_skippable_value(v):
-                                continue
-                            child_segs = segs + _PY_LIST([idx])
-                            if _is_scalar(v):
-                                results.append((_format_path(root_name, child_segs), u"[%d]" % idx, v))
-                            elif depth < max_depth:
-                                _walk_container(v, root_name, child_segs, depth + 1)
-                    else:
-                        d = getattr(obj, "__dict__", None)
-                        if isinstance(d, _PY_DICT):
-                            for k, v in _PY_LIST(d.items()):
+                        try:
+                            items = _PY_LIST(obj.items())
+                        except Exception:
+                            return
+                        for k, v in items:
+                            if _at_cap(root_name):
+                                return
+                            try:
+                                if not isinstance(k, _STRING_TYPES + _INT_TYPES):
+                                    continue
                                 ks = _to_text(k)
                                 if ks.startswith(u"_"):
                                     continue
                                 if _is_skippable_value(v):
                                     continue
-                                child_segs = segs + _PY_LIST([ks])
+                                child_segs = segs + _PY_LIST([k])
                                 if _is_scalar(v):
-                                    results.append((_format_path(root_name, child_segs), ks, v))
+                                    _append_entry(root_name, _format_path(root_name, child_segs), ks, v)
                                 elif depth < max_depth:
                                     _walk_container(v, root_name, child_segs, depth + 1)
+                            except Exception:
+                                continue
+                    elif isinstance(obj, (_PY_LIST, _PY_TUPLE)):
+                        try:
+                            limit = min(len(obj), 64)
+                        except Exception:
+                            return
+                        for idx in range(limit):
+                            if _at_cap(root_name):
+                                return
+                            try:
+                                v = obj[idx]
+                                if _is_skippable_value(v):
+                                    continue
+                                child_segs = segs + _PY_LIST([idx])
+                                if _is_scalar(v):
+                                    _append_entry(root_name, _format_path(root_name, child_segs), u"[%d]" % idx, v)
+                                elif depth < max_depth:
+                                    _walk_container(v, root_name, child_segs, depth + 1)
+                            except Exception:
+                                continue
+                    else:
+                        try:
+                            d = getattr(obj, "__dict__", None)
+                        except Exception:
+                            return
+                        if isinstance(d, _PY_DICT):
+                            try:
+                                items = _PY_LIST(d.items())
+                            except Exception:
+                                return
+                            for k, v in items:
+                                if _at_cap(root_name):
+                                    return
+                                try:
+                                    ks = _to_text(k)
+                                    if ks.startswith(u"_"):
+                                        continue
+                                    if _is_skippable_value(v):
+                                        continue
+                                    child_segs = segs + _PY_LIST([ks])
+                                    if _is_scalar(v):
+                                        _append_entry(root_name, _format_path(root_name, child_segs), ks, v)
+                                    elif depth < max_depth:
+                                        _walk_container(v, root_name, child_segs, depth + 1)
+                                except Exception:
+                                    continue
+                except Exception:
+                    pass
                 finally:
                     visited.discard(oid)
 
-            st = _get_store()
-            if st is not None:
-                sd = getattr(st, "__dict__", None)
-                if isinstance(sd, _PY_DICT):
-                    visited.add(id(st))
-                    visited.add(id(sd))
-                    for k, v in _PY_LIST(sd.items()):
-                        ks = _to_text(k)
-                        if ks.startswith(u"_") or ks in _SKIP_STORE_KEYS:
-                            continue
-                        if _is_skippable_value(v):
-                            continue
-                        if _is_scalar(v):
-                            results.append((_format_path(u"store", _PY_LIST([ks])), ks, v))
-                        else:
-                            _walk_container(v, u"store", _PY_LIST([ks]), 1)
-
+            # Scan persistent FIRST so large store namespaces can never starve persistent.* variables/flags.
+            # Within each namespace, emit ALL top-level scalars before walking nested containers so large
+            # dicts/objects never starve top-level switches or flags (especially in Python 2.7 unordered dicts).
             pers = _get_persistent()
             if pers is not None:
-                pd = getattr(pers, "__dict__", None)
+                try:
+                    pd = getattr(pers, "__dict__", None)
+                except Exception:
+                    pd = None
                 if isinstance(pd, _PY_DICT):
                     visited.add(id(pers))
                     visited.add(id(pd))
-                    for k, v in _PY_LIST(pd.items()):
-                        ks = _to_text(k)
-                        if ks.startswith(u"_"):
+                    try:
+                        p_items = _PY_LIST(pd.items())
+                    except Exception:
+                        p_items = _PY_LIST()
+                    p_nested = _PY_LIST()
+                    for k, v in p_items:
+                        try:
+                            ks = _to_text(k)
+                            if ks.startswith(u"_"):
+                                continue
+                            if _is_skippable_value(v):
+                                continue
+                            if _is_scalar(v):
+                                results.append((_format_path(u"persistent", _PY_LIST([ks])), ks, v))
+                                counts[u"persistent"] += 1
+                            elif max_depth >= 1:
+                                p_nested.append((ks, v))
+                        except Exception:
                             continue
-                        if _is_skippable_value(v):
-                            continue
-                        if _is_scalar(v):
-                            results.append((_format_path(u"persistent", _PY_LIST([ks])), ks, v))
-                        else:
+                    for ks, v in p_nested:
+                        if _at_cap(u"persistent"):
+                            break
+                        try:
                             _walk_container(v, u"persistent", _PY_LIST([ks]), 1)
+                        except Exception:
+                            continue
+
+            st = _get_store()
+            if st is not None:
+                try:
+                    sd = getattr(st, "__dict__", None)
+                except Exception:
+                    sd = None
+                if isinstance(sd, _PY_DICT):
+                    visited.add(id(st))
+                    visited.add(id(sd))
+                    try:
+                        s_items = _PY_LIST(sd.items())
+                    except Exception:
+                        s_items = _PY_LIST()
+                    s_nested = _PY_LIST()
+                    for k, v in s_items:
+                        try:
+                            ks = _to_text(k)
+                            if ks.startswith(u"_") or ks in _SKIP_STORE_KEYS:
+                                continue
+                            if _is_skippable_value(v):
+                                continue
+                            if _is_scalar(v):
+                                results.append((_format_path(u"store", _PY_LIST([ks])), ks, v))
+                                counts[u"store"] += 1
+                            elif max_depth >= 1:
+                                s_nested.append((ks, v))
+                        except Exception:
+                            continue
+                    for ks, v in s_nested:
+                        if _at_cap(u"store"):
+                            break
+                        try:
+                            _walk_container(v, u"store", _PY_LIST([ks]), 1)
+                        except Exception:
+                            continue
             return results
 
         def _expand_keywords(raw_terms):
@@ -667,9 +775,17 @@ init -999 python:
                         _add(ly, tg, attrs)
             return found
 
+        def _is_mosaic_name(text):
+            s = _to_text(text)
+            if not s:
+                return False
+            if _UI_BLUR_NOISE_RE.search(s) and (not _MOSAIC_STRONG_RE.search(s)):
+                return False
+            return bool(_MOSAIC_RE.search(s))
+
         def _is_mosaic_image(tag, attrs):
             full_name = u" ".join(_PY_LIST([_to_text(tag)]) + _PY_LIST([_to_text(a) for a in (attrs or ())]))
-            return bool(_MOSAIC_RE.search(full_name))
+            return _is_mosaic_name(full_name)
 
         def _hide_image_tag(layer, tag):
             fn = getattr(_renpy_api, "hide", None)
@@ -1038,6 +1154,76 @@ init -999 python:
                 (u"freezesCount", len(_state["freezes"])),
             ])
 
+        def _suggest_demosaic_value(name, cur_val):
+            positive = bool(_UNCENSOR_POSITIVE_RE.search(_to_text(name)))
+            if isinstance(cur_val, _py_builtins.bool):
+                return positive
+            return 1 if positive else 0
+
+        def _scan_mosaic_var_candidates():
+            out = _PY_LIST()
+            for path, name, val in _iter_scalar_entries(max_depth=1):
+                if not isinstance(val, (_py_builtins.bool,) + _INT_TYPES):
+                    continue
+                if not _is_mosaic_name(name):
+                    continue
+                scope = u"persistent" if path.startswith(u"persistent.") else u"store"
+                conf = 0.95 if _MOSAIC_HIGH_CONF_RE.search(name) else 0.80
+                out.append(_PY_DICT([
+                    (u"id", path),
+                    (u"kind", u"renpy-switch"),
+                    (u"scope", scope),
+                    (u"name", name),
+                    (u"path", path),
+                    (u"currentValue", _json_safe_value(val)),
+                    (u"suggestedValue", _suggest_demosaic_value(name, val)),
+                    (u"confidence", conf),
+                    (u"hidden", path in _state["mosaic_var_undo"]),
+                ]))
+            out.sort(key=lambda item: (-item[u"confidence"], item[u"path"]))
+            return out
+
+        def _toggle_mosaic_var(path_str, raw_value, has_value):
+            ok, parent, last_seg, before, canonical = _resolve_path(path_str)
+            if not ok or parent is None:
+                raise KeyError(u"Mosaic switch not found: %s" % path_str)
+            name = _to_text(last_seg)
+            if has_value:
+                target = _coerce_value(before, raw_value)
+            else:
+                target = _suggest_demosaic_value(name, before)
+            scope = u"persistent" if canonical.startswith(u"persistent.") else u"store"
+            in_undo = canonical in _state["mosaic_var_undo"]
+            if _values_equal(before, target):
+                return _PY_DICT([
+                    (u"path", canonical),
+                    (u"scope", scope),
+                    (u"name", name),
+                    (u"previousValue", _json_safe_value(before)),
+                    (u"newValue", _json_safe_value(target)),
+                    (u"changed", False),
+                    (u"alreadyInTargetState", True),
+                    (u"affectedCount", 0),
+                ])
+            if not in_undo:
+                _state["mosaic_var_undo"][canonical] = before
+            if not _set_child(parent, last_seg, target):
+                if not in_undo:
+                    _state["mosaic_var_undo"].pop(canonical, None)
+                raise RuntimeError(u"Failed to write mosaic switch: %s" % canonical)
+            if in_undo and _values_equal(target, _state["mosaic_var_undo"][canonical]):
+                _state["mosaic_var_undo"].pop(canonical, None)
+            return _PY_DICT([
+                (u"path", canonical),
+                (u"scope", scope),
+                (u"name", name),
+                (u"previousValue", _json_safe_value(before)),
+                (u"newValue", _json_safe_value(target)),
+                (u"changed", True),
+                (u"alreadyInTargetState", False),
+                (u"affectedCount", 1),
+            ])
+
         def _handle_mosaic_candidates(_body):
             candidates = _PY_LIST()
             seen_keys = _PY_SET()
@@ -1047,6 +1233,7 @@ init -999 python:
                     seen_keys.add(key)
                     candidates.append(_PY_DICT([
                         (u"id", key),
+                        (u"kind", u"image-layer"),
                         (u"layer", ly),
                         (u"tag", tg),
                         (u"attributes", _PY_LIST(attrs)),
@@ -1057,11 +1244,14 @@ init -999 python:
                     continue
                 candidates.append(_PY_DICT([
                     (u"id", key),
+                    (u"kind", u"image-layer"),
                     (u"layer", info["layer"]),
                     (u"tag", info["tag"]),
                     (u"attributes", _PY_LIST(info["attrs"])),
                     (u"hidden", True),
                 ]))
+            for var_cand in _scan_mosaic_var_candidates():
+                candidates.append(var_cand)
             return _PY_DICT([(u"candidates", candidates), (u"total", len(candidates))])
 
         def _handle_mosaic_apply(body):
@@ -1071,6 +1261,140 @@ init -999 python:
                     action = u"hide" if body.get(u"enable") else u"restore"
                 else:
                     action = u"hide"
+
+            is_restore = action in (u"restore", u"restoreall")
+
+            # Batch actions array (check !is_restore FIRST so restore never replays stale actions)
+            batch_actions = body.get(u"actions")
+            if (not is_restore) and isinstance(batch_actions, _PY_LIST) and batch_actions:
+                results = _PY_LIST()
+                hidden_tags = _PY_LIST()
+                toggled_vars = _PY_LIST()
+                affected_count = 0
+                for item in batch_actions:
+                    if not isinstance(item, _PY_DICT):
+                        continue
+                    sub_act = _to_text(item.get(u"action") or item.get(u"mode") or u"hide").strip().lower()
+                    if sub_act in (u"set-var", u"set-switch"):
+                        try:
+                            raw_path = _to_text(item.get(u"path") or item.get(u"id") or item.get(u"objectId") or u"").strip()
+                            if not raw_path:
+                                scope = _to_text(item.get(u"scope") or u"store").strip().lower()
+                                name = _to_text(item.get(u"name") or item.get(u"member") or u"").strip()
+                                if not name:
+                                    raise ValueError(u"Missing path or scope+name for set-switch")
+                                raw_path = u"%s.%s" % (u"persistent" if scope == u"persistent" else u"store", name)
+                            has_val = (u"value" in item) and (item.get(u"value") is not None)
+                            info = _toggle_mosaic_var(raw_path, item.get(u"value"), has_val)
+                            if info[u"changed"]:
+                                toggled_vars.append(info)
+                                affected_count += 1
+                            results.append(_PY_DICT([
+                                (u"ok", True),
+                                (u"action", sub_act),
+                                (u"path", info[u"path"]),
+                                (u"previousValue", info[u"previousValue"]),
+                                (u"newValue", info[u"newValue"]),
+                                (u"changed", info[u"changed"]),
+                                (u"alreadyInTargetState", info[u"alreadyInTargetState"]),
+                                (u"affectedCount", info[u"affectedCount"]),
+                            ]))
+                        except Exception as exc:
+                            results.append(_PY_DICT([
+                                (u"ok", False),
+                                (u"action", sub_act),
+                                (u"error", _to_text(exc)),
+                            ]))
+                    else:
+                        oid = _to_text(item.get(u"id") or item.get(u"objectId") or item.get(u"tag") or item.get(u"target") or u"").strip()
+                        if oid.startswith(u"store.") or oid.startswith(u"persistent."):
+                            try:
+                                info = _toggle_mosaic_var(oid, None, False)
+                                if info[u"changed"]:
+                                    toggled_vars.append(info)
+                                    affected_count += 1
+                                results.append(_PY_DICT([
+                                    (u"ok", True),
+                                    (u"action", u"set-switch"),
+                                    (u"path", info[u"path"]),
+                                    (u"previousValue", info[u"previousValue"]),
+                                    (u"newValue", info[u"newValue"]),
+                                    (u"changed", info[u"changed"]),
+                                    (u"alreadyInTargetState", info[u"alreadyInTargetState"]),
+                                    (u"affectedCount", info[u"affectedCount"]),
+                                ]))
+                            except Exception as exc:
+                                results.append(_PY_DICT([(u"ok", False), (u"action", u"hide"), (u"target", oid), (u"error", _to_text(exc))]))
+                        else:
+                            hid_here = False
+                            for ly, tg, attrs in _iter_showing_images():
+                                key = u"%s:%s" % (ly, tg)
+                                if oid and (tg != oid) and (key != oid):
+                                    continue
+                                if (not oid) and (not _is_mosaic_image(tg, attrs)):
+                                    continue
+                                if _hide_image_tag(ly, tg):
+                                    _state["hidden_mosaics"][key] = _PY_DICT(layer=ly, tag=tg, attrs=attrs)
+                                    _state["restored_mosaics"].discard(key)
+                                    hidden_tags.append(tg)
+                                    affected_count += 1
+                                    hid_here = True
+                            if hid_here:
+                                results.append(_PY_DICT([(u"ok", True), (u"action", u"hide"), (u"target", oid)]))
+                            else:
+                                results.append(_PY_DICT([(u"ok", False), (u"action", u"hide"), (u"target", oid), (u"error", u"mosaic-target-not-found")]))
+                if affected_count > 0:
+                    _safe_restart_interaction()
+                all_already = bool(results) and all(
+                    isinstance(r, _PY_DICT) and r.get(u"ok") and r.get(u"alreadyInTargetState")
+                    for r in results
+                )
+                return _PY_DICT([
+                    (u"action", u"batch"),
+                    (u"affectedCount", affected_count),
+                    (u"alreadyInTargetState", (affected_count == 0) and all_already),
+                    (u"results", results),
+                    (u"hiddenTags", hidden_tags),
+                    (u"hiddenCount", len(hidden_tags)),
+                    (u"toggledVars", toggled_vars),
+                    (u"toggledCount", len(toggled_vars)),
+                    (u"restoredTags", _PY_LIST()),
+                    (u"restoredVars", _PY_LIST()),
+                    (u"restoredCount", 0),
+                    (u"activeHiddenCount", len(_state["hidden_mosaics"]) + len(_state["mosaic_var_undo"])),
+                ])
+
+            if action in (u"set-var", u"set-switch"):
+                raw_path = _to_text(body.get(u"path") or body.get(u"id") or u"").strip()
+                if not raw_path:
+                    scope = _to_text(body.get(u"scope") or u"store").strip().lower()
+                    name = _to_text(body.get(u"name") or body.get(u"member") or u"").strip()
+                    if not name:
+                        raise ValueError(u"Missing path or scope+name for set-switch")
+                    raw_path = u"%s.%s" % (u"persistent" if scope == u"persistent" else u"store", name)
+                has_val = (u"value" in body) and (body.get(u"value") is not None)
+                info = _toggle_mosaic_var(raw_path, body.get(u"value"), has_val)
+                if info[u"changed"]:
+                    _safe_restart_interaction()
+                return _PY_DICT([
+                    (u"action", action),
+                    (u"affectedCount", info[u"affectedCount"]),
+                    (u"changed", info[u"changed"]),
+                    (u"alreadyInTargetState", info[u"alreadyInTargetState"]),
+                    (u"path", info[u"path"]),
+                    (u"scope", info[u"scope"]),
+                    (u"name", info[u"name"]),
+                    (u"previousValue", info[u"previousValue"]),
+                    (u"newValue", info[u"newValue"]),
+                    (u"toggledVars", _PY_LIST([info]) if info[u"changed"] else _PY_LIST()),
+                    (u"toggledCount", 1 if info[u"changed"] else 0),
+                    (u"hiddenTags", _PY_LIST()),
+                    (u"hiddenCount", 0),
+                    (u"restoredTags", _PY_LIST()),
+                    (u"restoredVars", _PY_LIST()),
+                    (u"restoredCount", 0),
+                    (u"activeHiddenCount", len(_state["hidden_mosaics"]) + len(_state["mosaic_var_undo"])),
+                ])
 
             requested = _PY_SET()
             for key_name in (u"tags", u"ids", u"targets"):
@@ -1083,7 +1407,9 @@ init -999 python:
                 requested.add(_to_text(single_target))
 
             hidden_tags = _PY_LIST()
+            toggled_vars = _PY_LIST()
             restored_tags = _PY_LIST()
+            restored_vars = _PY_LIST()
 
             if action == u"hide":
                 for ly, tg, attrs in _iter_showing_images():
@@ -1097,7 +1423,12 @@ init -999 python:
                         _state["hidden_mosaics"][key] = _PY_DICT(layer=ly, tag=tg, attrs=attrs)
                         _state["restored_mosaics"].discard(key)
                         hidden_tags.append(tg)
-            elif action == u"restore":
+                for req_id in _PY_LIST(requested):
+                    if req_id.startswith(u"store.") or req_id.startswith(u"persistent."):
+                        info = _toggle_mosaic_var(req_id, None, False)
+                        if info[u"changed"]:
+                            toggled_vars.append(info)
+            elif action in (u"restore", u"restoreall"):
                 for key, info in _PY_LIST(_state["hidden_mosaics"].items()):
                     if requested and (info["tag"] not in requested) and (key not in requested):
                         continue
@@ -1105,20 +1436,200 @@ init -999 python:
                         _state["hidden_mosaics"].pop(key, None)
                         _state["restored_mosaics"].add(key)
                         restored_tags.append(info["tag"])
+                for var_path, orig_val in _PY_LIST(_state["mosaic_var_undo"].items()):
+                    if requested and (var_path not in requested):
+                        continue
+                    ok, parent, last_seg, _cur, canonical = _resolve_path(var_path)
+                    if ok and parent is not None and _set_child(parent, last_seg, orig_val):
+                        _state["mosaic_var_undo"].pop(var_path, None)
+                        restored_vars.append(_PY_DICT([
+                            (u"path", canonical),
+                            (u"value", _json_safe_value(orig_val)),
+                        ]))
             else:
                 raise ValueError(u"Unsupported mosaic action: %s" % action)
 
-            if hidden_tags or restored_tags:
+            if hidden_tags or toggled_vars or restored_tags or restored_vars:
                 _safe_restart_interaction()
 
             return _PY_DICT([
                 (u"action", action),
                 (u"hiddenTags", hidden_tags),
                 (u"hiddenCount", len(hidden_tags)),
+                (u"toggledVars", toggled_vars),
+                (u"toggledCount", len(toggled_vars)),
                 (u"restoredTags", restored_tags),
-                (u"restoredCount", len(restored_tags)),
-                (u"activeHiddenCount", len(_state["hidden_mosaics"])),
+                (u"restoredVars", restored_vars),
+                (u"restoredCount", len(restored_tags) + len(restored_vars)),
+                (u"activeHiddenCount", len(_state["hidden_mosaics"]) + len(_state["mosaic_var_undo"])),
             ])
+
+        def _handle_mosaic_restore(body):
+            merged = _PY_DICT(body) if isinstance(body, _PY_DICT) else _PY_DICT()
+            merged[u"action"] = u"restore"
+            return _handle_mosaic_apply(merged)
+
+        def _handle_database_summary(params):
+            p = params if isinstance(params, _PY_DICT) else _PY_DICT()
+            mode = _to_text(p.get(u"mode") or u"summary").strip().lower()
+            query = _to_text(p.get(u"query") or u"").strip().lower()
+            category = _to_text(p.get(u"category") or u"").strip().lower()
+            try:
+                limit = _py_builtins.int(p.get(u"limit") or 30)
+            except Exception:
+                limit = 30
+            if limit < 1:
+                limit = 1
+            elif limit > 100:
+                limit = 100
+
+            labels_all = _PY_LIST()
+            game = getattr(_renpy_pkg, "game", None)
+            script = getattr(game, "script", None) if game is not None else None
+            namemap = getattr(script, "namemap", None) if script is not None else None
+            if isinstance(namemap, _PY_DICT):
+                for k in _PY_LIST(namemap.keys()):
+                    if isinstance(k, _STRING_TYPES):
+                        ks = _to_text(k)
+                        if ks and not ks.startswith(u"_"):
+                            labels_all.append(ks)
+                labels_all.sort()
+
+            store_vars = _PY_LIST()
+            persistent_vars = _PY_LIST()
+            bool_switches = _PY_LIST()
+            all_vars = _PY_LIST()
+            hints_all = _PY_LIST()
+
+            scalar_entries = _iter_scalar_entries(max_depth=1, max_store=1500, max_persistent=500)
+            for path, name, val in scalar_entries:
+                scope = u"persistent" if path.startswith(u"persistent.") else u"store"
+                row = _PY_DICT([
+                    (u"scope", scope),
+                    (u"name", name),
+                    (u"path", path),
+                    (u"type", _type_name(val)),
+                    (u"value", _json_safe_value(val)),
+                ])
+                if scope == u"persistent":
+                    persistent_vars.append(row)
+                else:
+                    store_vars.append(row)
+                all_vars.append(row)
+                if isinstance(val, _py_builtins.bool):
+                    bool_switches.append(row)
+                if isinstance(val, (_py_builtins.bool,) + _INT_TYPES) and _is_mosaic_name(name):
+                    conf = 0.95 if _MOSAIC_HIGH_CONF_RE.search(name) else 0.80
+                    hints_all.append(_PY_DICT([
+                        (u"kind", u"switch" if isinstance(val, _py_builtins.bool) else u"variable"),
+                        (u"scope", scope),
+                        (u"target", path),
+                        (u"name", name),
+                        (u"currentValue", _json_safe_value(val)),
+                        (u"suggestedValue", _suggest_demosaic_value(name, val)),
+                        (u"evidence", u"%s.%s" % (scope, name)),
+                        (u"confidence", conf),
+                    ]))
+
+            for lbl in labels_all:
+                if _is_mosaic_name(lbl) and len(hints_all) < 200:
+                    hints_all.append(_PY_DICT([
+                        (u"kind", u"label"),
+                        (u"target", lbl),
+                        (u"name", lbl),
+                        (u"evidence", u"namemap label: %s" % lbl),
+                        (u"confidence", 0.75),
+                    ]))
+            hints_all.sort(key=lambda item: (-item[u"confidence"], item[u"target"]))
+
+            def _match_q(text_val):
+                if not query:
+                    return True
+                return query in _to_text(text_val).lower()
+
+            base = _PY_DICT([
+                (u"ok", True),
+                (u"available", True),
+                (u"mode", mode),
+                (u"engine", u"Ren'Py"),
+            ])
+
+            if mode == u"summary":
+                filt_labels = _PY_LIST([l for l in labels_all if _match_q(l)])[:limit]
+                filt_store = _PY_LIST([v for v in store_vars if _match_q(v[u"name"]) or _match_q(v[u"path"])])[:limit]
+                filt_pers = _PY_LIST([v for v in persistent_vars if _match_q(v[u"name"]) or _match_q(v[u"path"])])[:limit]
+                base[u"counts"] = _PY_DICT([
+                    (u"labels", len(labels_all)),
+                    (u"events", len(labels_all)),
+                    (u"storeVariables", len(store_vars)),
+                    (u"persistentVariables", len(persistent_vars)),
+                    (u"switches", len(bool_switches)),
+                    (u"variables", len(all_vars)),
+                    (u"demosaicHints", len(hints_all)),
+                ])
+                base[u"labels"] = filt_labels
+                base[u"storeVariables"] = filt_store
+                base[u"persistentVariables"] = filt_pers
+                base[u"demosaicHints"] = hints_all[:min(limit, 20)]
+                return base
+
+            if mode == u"demosaic_hints":
+                filt = _PY_LIST([h for h in hints_all if _match_q(h[u"name"]) or _match_q(h[u"target"])])[:limit]
+                base[u"total"] = len(hints_all)
+                base[u"hints"] = filt
+                return base
+
+            if mode == u"events":
+                filt = _PY_LIST([l for l in labels_all if _match_q(l)])[:limit]
+                events_out = _PY_LIST([_PY_DICT([(u"id", l), (u"name", l), (u"location", u"namemap")]) for l in filt])
+                base[u"total"] = len(labels_all)
+                base[u"labels"] = filt
+                base[u"events"] = events_out
+                return base
+
+            if mode == u"switches":
+                filt = _PY_LIST([v for v in bool_switches if _match_q(v[u"name"]) or _match_q(v[u"path"])])[:limit]
+                base[u"total"] = len(bool_switches)
+                base[u"items"] = filt
+                return base
+
+            if mode == u"variables":
+                filt = _PY_LIST([v for v in all_vars if _match_q(v[u"name"]) or _match_q(v[u"path"])])[:limit]
+                base[u"total"] = len(all_vars)
+                base[u"items"] = filt
+                return base
+
+            if mode == u"items":
+                base[u"total"] = 0
+                base[u"items"] = _PY_LIST()
+                return base
+
+            if mode == u"conditions":
+                base[u"refs"] = _PY_LIST()
+                return base
+
+            if mode == u"search":
+                matches = _PY_LIST()
+                if not category or category in (u"variables", u"switches"):
+                    src = bool_switches if category == u"switches" else all_vars
+                    for v in src:
+                        if len(matches) >= limit:
+                            break
+                        if _match_q(v[u"name"]) or _match_q(v[u"path"]):
+                            m = _PY_DICT(v)
+                            m[u"category"] = u"switches" if v[u"type"] == u"bool" else u"variables"
+                            matches.append(m)
+                if len(matches) < limit and (not category or category == u"events"):
+                    for l in labels_all:
+                        if len(matches) >= limit:
+                            break
+                        if _match_q(l):
+                            matches.append(_PY_DICT([(u"category", u"events"), (u"id", l), (u"name", l), (u"location", u"namemap")]))
+                base[u"query"] = query
+                base[u"matches"] = matches
+                return base
+
+            raise ValueError(u"Unknown database mode: %s" % mode)
 
         def _handle_config_update(body):
             if u"translationEnabled" in body:
@@ -1130,6 +1641,68 @@ init -999 python:
             return _PY_DICT([
                 (u"translationEnabled", _py_builtins.bool(_state["translation_enabled"])),
                 (u"demosaicEnabled", _py_builtins.bool(_state["demosaic_enabled"])),
+            ])
+
+        def _get_preferences():
+            game = getattr(_renpy_pkg, "game", None)
+            if game is not None:
+                prefs = getattr(game, "preferences", None)
+                if prefs is not None:
+                    return prefs
+            st = _get_store()
+            if st is not None:
+                prefs = getattr(st, "preferences", None)
+                if prefs is not None:
+                    return prefs
+            return globals().get("preferences")
+
+        def _handle_speed_set(body):
+            raw_scale = body.get(u"scale")
+            if raw_scale is None:
+                raw_scale = body.get(u"multiplier")
+            if raw_scale is None:
+                raw_scale = 1.0
+            try:
+                scale = _py_builtins.float(raw_scale)
+            except Exception:
+                raise ValueError(u"Invalid scale")
+            if math.isnan(scale) or math.isinf(scale) or scale <= 0.0:
+                raise ValueError(u"Scale must be positive finite")
+            if scale < 0.1:
+                scale = 0.1
+            elif scale > 10.0:
+                scale = 10.0
+
+            prefs = _get_preferences()
+            if prefs is not None:
+                if not _state["speed_saved"]:
+                    _state["speed_orig_text_cps"] = getattr(prefs, "text_cps", None)
+                    _state["speed_orig_afm_time"] = getattr(prefs, "afm_time", None)
+                    _state["speed_saved"] = True
+
+                orig_cps = _state["speed_orig_text_cps"]
+                orig_afm = _state["speed_orig_afm_time"]
+
+                if abs(scale - 1.0) < 1e-6:
+                    if orig_cps is not None:
+                        prefs.text_cps = orig_cps
+                    if orig_afm is not None:
+                        prefs.afm_time = orig_afm
+                    _state["speed_scale"] = 1.0
+                else:
+                    if orig_cps is not None and isinstance(orig_cps, _INT_TYPES + (_py_builtins.float,)) and orig_cps > 0:
+                        prefs.text_cps = max(1, _py_builtins.int(round(_py_builtins.float(orig_cps) * scale)))
+                    if orig_afm is not None and isinstance(orig_afm, _INT_TYPES + (_py_builtins.float,)) and orig_afm > 0:
+                        prefs.afm_time = max(0.5, round(_py_builtins.float(orig_afm) / scale, 3))
+                    _state["speed_scale"] = scale
+                _safe_restart_interaction()
+            else:
+                _state["speed_scale"] = scale
+
+            return _PY_DICT([
+                (u"scale", _state["speed_scale"]),
+                (u"textCps", _json_safe_value(getattr(prefs, "text_cps", None)) if prefs is not None else None),
+                (u"afmTime", _json_safe_value(getattr(prefs, "afm_time", None)) if prefs is not None else None),
             ])
 
         def _translate_single_text(raw_text):
@@ -1313,8 +1886,23 @@ init -999 python:
             (u"/cheats/apply", _handle_cheats_apply),
             (u"/mosaic/candidates", _handle_mosaic_candidates),
             (u"/mosaic/apply", _handle_mosaic_apply),
+            (u"/mosaic/restore", _handle_mosaic_restore),
             (u"/config/update", _handle_config_update),
+            (u"/speed/set", _handle_speed_set),
+            (u"/database/summary", _handle_database_summary),
+            (u"/database/query", _handle_database_summary),
         ])
+
+        def _parse_query_params(raw_path):
+            if "?" not in raw_path:
+                return _to_text(raw_path), _PY_DICT()
+            path_part, qs = raw_path.split("?", 1)
+            parsed = _parse_qs(qs, keep_blank_values=False)
+            out = _PY_DICT()
+            for k, vals in _PY_LIST(parsed.items()):
+                if vals:
+                    out[_to_text(k)] = _to_text(vals[0])
+            return _to_text(path_part), out
 
         class _BridgeHandler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -1360,7 +1948,7 @@ init -999 python:
                 try:
                     if not self._check_auth():
                         return
-                    path = _to_text(self.path.split("?", 1)[0])
+                    path, qparams = _parse_query_params(self.path)
                     if path == u"/capabilities":
                         result = _PY_DICT([
                             (u"runtime", u"renpy"),
@@ -1371,6 +1959,14 @@ init -999 python:
                             (u"capabilities", _PY_LIST(_CAPABILITIES)),
                         ])
                         self._send_json(200, _envelope_ok(result))
+                        return
+                    if path == u"/database/summary":
+                        ok, res, err = _run_on_main_thread(lambda: _handle_database_summary(qparams), timeout=6.0)
+                        if ok:
+                            self._send_json(200, _envelope_ok(res))
+                        else:
+                            code = 504 if err == u"main-thread-timeout" else 400
+                            self._send_json(code, _envelope_err(err or u"execution-failed"))
                         return
                     self._send_json(404, _envelope_err(u"not-found: %s" % path))
                 except Exception as exc:

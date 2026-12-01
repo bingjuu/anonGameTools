@@ -5,6 +5,7 @@
 #include "LlmApi.h"
 #include "ConfigManager.h"
 #include "Deployment.h"
+#include "GameDataIndex.h"
 #include "GameHostInspector.h"
 #include "LogManager.h"
 #include "MemoryCodePatcher.h"
@@ -18,6 +19,7 @@
 #include <QRegularExpression>
 #include <QTextDocumentFragment>
 #include <QTimer>
+#include <QUrlQuery>
 #include <QUuid>
 #include <QtConcurrent/QtConcurrentRun>
 
@@ -569,7 +571,7 @@ QJsonObject UnityAgentController::normalizeNonUnityCapabilities(ActiveBackend ba
     if (hasCap("progression.inspect")) out[QStringLiteral("progression")] = avail;
     if (hasCap("cheats.apply")) out[QStringLiteral("cheats.apply")] = avail;
     if (hasCap("mosaic.candidates") || hasCap("mosaic.apply")) out[QStringLiteral("mosaic.basic")] = avail;
-    if (isWeb && hasCap("speed.set")) out[QStringLiteral("timeScale")] = avail;
+    if (hasCap("speed.set")) out[QStringLiteral("timeScale")] = avail;
     return out;
 }
 
@@ -579,6 +581,14 @@ QStringList UnityAgentController::allowedTools(const QJsonObject &caps) const
     QStringList tools;
     const QString runtime = caps.value(QStringLiteral("runtime")).toString(m_session.runtime);
     const bool isNonUnityBridge = (runtime == QLatin1String("web-cdp") || runtime == QLatin1String("renpy"));
+
+    // 0. 宿主机预解析数据库直查（0ms O(1) 最高优先级复合工具，跨全阵营）
+    const bool offerGameDatabase = (m_gameDatabase != nullptr)
+        || runtime == QLatin1String("renpy")
+        || runtime == QLatin1String("web-cdp")
+        || (m_renPyBridge && m_renPyBridge->isConnected())
+        || (m_activeEngineProfile.isValid() && m_activeEngineProfile.family != engine::RuntimeFamily::Unity);
+    if (offerGameDatabase) tools << "query_game_database";
 
     // 1. 复合工具优先
     if (caps["values.search"].toObject()["status"] == "available") tools << "find_game_stat";
@@ -599,7 +609,9 @@ QStringList UnityAgentController::allowedTools(const QJsonObject &caps) const
     if (caps["types.search"].toObject()["status"] == "available") tools << "search_types";
     if (caps["objects"].toObject()["status"] == "available") tools << "find_objects";
     if (caps["methods.invoke"].toObject()["status"] == "available") tools << "invoke_method";
-    if (caps["timeScale"].toObject()["status"] == "available") tools << "set_game_speed";
+    if (caps["timeScale"].toObject()["status"] == "available"
+        || (caps.isEmpty() && m_activeEngineProfile.family == engine::RuntimeFamily::NativeMemory && m_activeEnginePid > 0))
+        tools << "set_game_speed";
     if (caps["methods.hook"].toObject()["status"] == "available") tools << "set_method_hook" << "list_hooks";
     if (caps["playData"].toObject()["status"] == "available") tools << "read_playdata";
     if (caps["gameConsole"].toObject()["status"] == "available") tools << "send_game_command";
@@ -637,6 +649,9 @@ QJsonArray UnityAgentController::toolDefinitions() const
         {"get_capabilities", "Two uses. With query: look up in-game commands by name or prefix (case-insensitive partial match); returns {query,total,commands:[\"consoleId: command — description\"]}, at most 8 by default. "
             "Use it when the system prompt shows commands grouped by prefix (such as player (40)) or you need a command's parameter description, e.g. {\"query\":\"player\"}. "
             "Without query: re-query what the current game session can do; the current capabilities are already in the system prompt, so use it only when a tool error says capabilities changed or they look clearly wrong."},
+        {"query_game_database", "Query the host-side pre-parsed game database index (0ms O(1) lookup for RPG Maker MV/MZ/XP/VX/VX Ace, Twine SugarCube, TyranoBuilder, WOLF RPG, and Ren'Py runtime script/store summary). "
+            "Call this FIRST before scanning raw files, JS state, or process memory whenever looking up switches, variables, items, weapons, armors, skills, actors, enemies, event conditions/mutations, or built-in demosaic hints. "
+            "Read-only; returns structured bounded JSON (or available:false when no database is indexed for the current engine)."},
         {"ask_user", QStringLiteral("Ask the user one short question in %1 and wait for the answer. Use it when you still cannot tell the target or intent after reading and comparing yourself, "
             "or when the search is not making progress (about 3 keywords or approaches came back empty or irrelevant, or no evidence-based lead is left): then summarise in 1–2 sentences what you tried "
             "and offer options such as keep searching, give more detail (e.g. the name or value shown on screen) or stop. "
@@ -679,8 +694,8 @@ QJsonArray UnityAgentController::toolDefinitions() const
             "Read-only; returned objectIds are registered and renderer/switch descriptors are pre-cached so you can immediately call apply_demosaic_live or write_member without extra inspect_object rounds."},
         {"apply_demosaic_live", "Apply a batch of live demosaic actions in the running game under a single confirmation card, with readback verification and session undo, or revert a previous live batch. "
             "Modes: disable-renderer (set Renderer/Graphic enabled=false), disable-object (GameObject.SetActive(false)), transparent-slot (replace one material slot via materialIndex with a transparent material), "
-            "zero-shader-prop (set a numeric shader property to value, default 0), disable-keyword (disable a material shader keyword), set-switch (set a component switch field/property via member and value, default false/0), "
-            "disable-camera-effect (set a camera post-process Behaviour enabled=false). Set revert:true (optionally with batchId or all:true) to undo previous live demosaic changes."},
+            "zero-shader-prop (set a numeric shader property to value, default 0), disable-keyword (disable a material shader keyword), set-switch (set a component switch field/property, an RPG Maker switchId, or a Ren'Py store/persistent variable via value, default false/0), "
+            "hide-picture (hide an RPG Maker picture overlay by pictureId or objectId), disable-camera-effect (set a camera post-process Behaviour enabled=false). Set revert:true (optionally with batchId or all:true) to undo previous live demosaic changes."},
         {"set_demosaic_modules", "Set the demosaic modules deployed on the next launch of this game (replaces the current selection as a whole; the Modules row on the launch page refreshes too). Takes effect only on the next launch and does not affect the running game; to remove it right now, use find_mosaic_candidates + write_member. "
             "anonGameTools first shows the user a confirmation card; names not in this runtime's list are ignored. Use it when the user wants to switch demosaic approach, or removing it on the spot did not work well; do not use it just to look things up. "
             "How to recommend (look at find_mosaic_candidates first): renderer names match → DumbRenderer; merged meshes with materialCount over 1 → CombinedMesh (usually together with DumbRenderer); Cubism types present → CubismModel; "
@@ -746,7 +761,7 @@ QJsonArray UnityAgentController::toolDefinitions() const
         {"set_deploy_options", "Turn the launch page's deploy switches on or off for the next launch, exactly like clicking them: bepinex (plugin loader), xuat (translation plugin), demosaic, cheat (game control support). "
             "Give only the switches to change, e.g. {\"cheat\":false}. Use it when the user wants a component on or off; it does not deploy or launch by itself and does not affect a running game."},
         {"launch_game", "Launch the selected game with the current deploy options, the same as the Launch Game button on the launch tab. anonGameTools first shows the user a confirmation card. "
-            "Use it only when the user wants to start the game and the app state shows a selected game; you cannot pick or browse for a game exe. Game tools become available in a later request once the control connection is ready. No parameters."},
+            "Use it only when the user wants to start the game and the app state shows a selected game; you cannot pick or browse for a game file. Game tools become available in a later request once the control connection is ready. No parameters."},
         {"set_translation", "Turn live translation on or off. With a connected game it switches translation for the current game right away; without one it sets the default for the next launch. "
             "If the app state shows translation.currentGame \"not-deployed\" the current game has no translation plugin and this cannot switch it. "
             "Use it when the user wants translation on or off, e.g. {\"enabled\":false}; do not use it to change translation settings such as the model (use set_settings)."},
@@ -774,6 +789,22 @@ QJsonArray UnityAgentController::toolDefinitions() const
     for (const auto &name : allowedTools(m_requestCaps)) {
         QJsonObject properties;
         QJsonArray required;
+        if (name == "query_game_database") {
+            properties = {
+                {"mode", QJsonObject{{"type", "string"},
+                    {"enum", QJsonArray{"summary", "search", "switches", "variables", "items", "events", "conditions", "demosaic_hints"}},
+                    {"description", QStringLiteral("Query mode: summary (counts and demosaic preview), search (cross-table keyword search), switches, variables, items (use category for weapons/armors/skills/actors/enemies), events, conditions (reverse lookup of events referencing switchId/variableId/query), or demosaic_hints (pre-extracted mosaic/censor switches, pictures, scripts, and plugins).")}}},
+                {"query", described("string", QStringLiteral("Optional: case-insensitive keyword substring filter, e.g. \"affection\" or \"mosaic\"."))},
+                {"id", described("integer", QStringLiteral("Optional: exact numeric ID for O(1) lookup in switches, variables, or items mode."))},
+                {"switchId", described("integer", QStringLiteral("Optional: numeric switch ID for conditions cross-reference lookup."))},
+                {"variableId", described("integer", QStringLiteral("Optional: numeric variable ID for conditions cross-reference lookup."))},
+                {"category", QJsonObject{{"type", "string"},
+                    {"enum", QJsonArray{"items", "weapons", "armors", "skills", "actors", "enemies", "switches", "variables", "events"}},
+                    {"description", QStringLiteral("Optional: category filter for items or search mode.")}}},
+                {"limit", described("integer", QStringLiteral("Optional: maximum number of results to return (default 30, capped at 100)."))}
+            };
+            required << "mode";
+        }
         if (name == "find_objects") properties = {
             {"type", described("string", QStringLiteral("The fullName returned by search_types, e.g. \"Game.PlayerData\"; not a field name."))},
             {"name", described("string", QStringLiteral("Case-insensitive partial match on the object name, e.g. \"Player\"."))}, {"offset", offset}};
@@ -853,15 +884,17 @@ QJsonArray UnityAgentController::toolDefinitions() const
             {"limit", described("integer", QStringLiteral("Optional: maximum candidates per category, default 50."))}};
         if (name == "apply_demosaic_live") {
             const QJsonObject actionItem{{"type", "object"}, {"properties", QJsonObject{
-                {"mode", QJsonObject{{"type", "string"}, {"enum", QJsonArray{"disable-renderer", "disable-object", "transparent-slot", "zero-shader-prop", "disable-keyword", "set-switch", "disable-camera-effect"}},
+                {"mode", QJsonObject{{"type", "string"}, {"enum", QJsonArray{"disable-renderer", "disable-object", "transparent-slot", "zero-shader-prop", "disable-keyword", "set-switch", "hide-picture", "disable-camera-effect"}},
                     {"description", QStringLiteral("Which live demosaic operation to perform.")}}},
                 {"objectId", objectId},
+                {"switchId", described("integer", QStringLiteral("Optional: numeric RPG Maker switch ID for set-switch (e.g. from query_game_database or find_mosaic_candidates)."))},
+                {"pictureId", described("integer", QStringLiteral("Optional: numeric RPG Maker picture ID for hide-picture (e.g. from find_mosaic_candidates)."))},
                 {"materialIndex", described("integer", QStringLiteral("Optional: 0-based material slot index for transparent-slot, zero-shader-prop or disable-keyword."))},
                 {"property", described("string", QStringLiteral("Shader property name for zero-shader-prop, e.g. \"_MosaicSize\"."))},
                 {"keyword", described("string", QStringLiteral("Shader keyword for disable-keyword, e.g. \"_MOSAIC_ON\"."))},
                 {"member", described("string", QStringLiteral("Field or property name for set-switch, e.g. \"enableMosaic\"."))},
                 {"value", described("string", QStringLiteral("Optional target value for zero-shader-prop (default 0) or set-switch (default false/0)."))}
-            }}, {"required", QJsonArray{"mode", "objectId"}}};
+            }}, {"required", QJsonArray{"mode"}}};
             properties = {
                 {"actions", QJsonObject{{"type", "array"}, {"items", actionItem},
                     {"description", QStringLiteral("Batch of live demosaic actions to execute under one confirmation card.")}}},
@@ -1164,13 +1197,32 @@ QString UnityAgentController::start(const QString &request, const GameSession &s
                 "4) report plainly what you changed and whether it applied live or needs a scene reload or game restart.\n").arg(
                 selected.isEmpty() ? QStringLiteral("none") : selected.join(QStringLiteral(", ")), deployment::demosaicModules(il2cpp).join(QStringLiteral(", ")));
         }();
+    QString gameDbContext;
+    const QStringList allowedNow = allowedTools(m_requestCaps);
+    if (allowedNow.contains(QStringLiteral("query_game_database"))) {
+        if (m_gameDatabase && m_gameDatabase->hasData()) {
+            gameDbContext = QStringLiteral(
+                "Pre-parsed game database index is READY (%1: %2 switches, %3 variables, %4 items/gear/skills, %5 events, %6 demosaic hints). "
+                "ALWAYS call query_game_database FIRST (0ms host-side O(1) lookup) for switches, variables, items, weapons, armors, skills, actors, enemies, event conditions/mutations, and demosaic hints before scanning raw files, JS, or process memory.\n")
+                .arg(m_gameDatabase->engineLabel)
+                .arg(m_gameDatabase->switches.size())
+                .arg(m_gameDatabase->variables.size())
+                .arg(m_gameDatabase->items.size() + m_gameDatabase->weapons.size() + m_gameDatabase->armors.size() + m_gameDatabase->skills.size())
+                .arg(m_gameDatabase->events.size())
+                .arg(m_gameDatabase->demosaicHints.size());
+        } else if (m_turnBackend == ActiveBackend::RenPy) {
+            gameDbContext = QStringLiteral(
+                "Ren'Py runtime database index is available via query_game_database (script namemap labels, store/persistent variables, and demosaic hints). "
+                "Call query_game_database FIRST for script labels, flags, and built-in demosaic switches.\n");
+        }
+    }
     QString preAttachedContext;
     if (m_turnBackend == ActiveBackend::None && m_memoryEngine && m_memoryEngine->isAttached()) {
         const auto proc = m_memoryEngine->attachedProcess();
         const QString effEngine = proc.engineHint.isEmpty() ? QStringLiteral("native") : proc.engineHint;
         preAttachedContext = QStringLiteral(
             "Active backend: Native Memory (already pre-attached to PID %1, process %2, engineHint %3, encoding %4). "
-            "You do NOT need to ask the user to pick a process or call mem_attach_game(action=\"list\") first — immediately proceed with mem_locate_value / mem_apply_value_cheat / mem_analyze_value_writer / mem_apply_code_patch.\n")
+            "You do NOT need to ask the user to pick a process or call mem_attach_game(action=\"list\") first — immediately proceed with mem_locate_value / mem_apply_value_cheat / mem_analyze_value_writer / mem_apply_code_patch (and set_game_speed for on-demand native speed control).\n")
             .arg(proc.pid)
             .arg(proc.name, effEngine, MemoryCheatEngine::encodingHintForEngine(effEngine));
     }
@@ -1198,29 +1250,32 @@ QString UnityAgentController::start(const QString &request, const GameSession &s
         const QString hint = m_requestCaps.value(QStringLiteral("engineHint")).toString(adapter);
         backendRouting = capabilities
             + QStringLiteral("Active backend: Web CDP Bridge (adapter: %1, engine: %2). "
-                "Talk directly to the live JavaScript runtime using the compound tools (find_game_stat, search_values, inspect_object, read_member, write_member, inspect_game_progression, apply_game_cheats, find_mosaic_candidates, apply_demosaic_live, set_game_speed) — do NOT use V8 memory scanning (mem_*) while the Web CDP Bridge is connected.\n"
+                "Talk directly to the live JavaScript runtime using the compound tools (query_game_database, find_game_stat, search_values, inspect_object, read_member, write_member, inspect_game_progression, apply_game_cheats, find_mosaic_candidates, apply_demosaic_live, set_game_speed) — do NOT use V8 memory scanning (mem_*) while the Web CDP Bridge is connected.\n"
                 "Task routing:\n"
-                "- Stats, gold, HP, variables, switches: call find_game_stat first (or search_values when searching by current number) → write_member or apply_game_cheats (confirmation card and readback verification apply).\n"
+                "- Switches, variables, items, event conditions, and demosaic hints: call query_game_database FIRST (0ms host-side index), then read/write directly.\n"
+                "- Stats, gold, HP, variables, switches: call find_game_stat (or search_values when searching by current number) → write_member or apply_game_cheats (confirmation card and readback verification apply).\n"
                 "- Progression / map / passage / flags: call inspect_game_progression.\n"
-                "- Demosaic: call find_mosaic_candidates → apply_demosaic_live (toggles independent PixiJS/DOM overlay layers and CSS/WebGL pixelation/blur filters only; never modifies image files on disk; use revert:true to restore).\n"
+                "- Demosaic: call find_mosaic_candidates (discovers RPG Maker switches, pictures, PixiJS filters/sprites, and DOM/CSS layers) → apply_demosaic_live (supports set-switch and layer hiding; never modifies image files on disk; use revert:true to restore).\n"
                 "- Speed: call set_game_speed.\n")
                 .arg(adapter, hint);
     } else if (m_turnBackend == ActiveBackend::RenPy) {
         const QString pyVer = m_requestCaps.value(QStringLiteral("pythonVersion")).toString(QStringLiteral("unknown"));
         backendRouting = capabilities
             + QStringLiteral("Active backend: Ren'Py Bridge (Python %1). "
-                "Talk directly to renpy.store and persistent variables using the compound tools (find_game_stat, search_values, inspect_object, read_member, write_member, inspect_game_progression, apply_game_cheats, find_mosaic_candidates, apply_demosaic_live) — do NOT use memory scanning (mem_*) while the Ren'Py Bridge is connected.\n"
+                "Talk directly to renpy.store and persistent variables using the compound tools (query_game_database, find_game_stat, search_values, inspect_object, read_member, write_member, inspect_game_progression, apply_game_cheats, find_mosaic_candidates, apply_demosaic_live) — do NOT use memory scanning (mem_*) while the Ren'Py Bridge is connected.\n"
                 "Task routing:\n"
+                "- Script labels, store/persistent overview, and demosaic hints: call query_game_database FIRST.\n"
                 "- Stats, money, affection, flags in renpy.store / persistent: call find_game_stat first (or search_values when searching by current number) → write_member or apply_game_cheats (confirmation card and readback verification apply).\n"
                 "- Script location, active screen, store/persistent flags: call inspect_game_progression.\n"
-                "- Demosaic: call find_mosaic_candidates → apply_demosaic_live (hides/restores independent Ren'Py overlay image tags only; never modifies image files on disk; use revert:true to restore).\n")
+                "- Demosaic: call find_mosaic_candidates (discovers both overlay image tags and mosaic/censor switches in store/persistent) → apply_demosaic_live (supports set-switch and overlay hiding; never modifies image files on disk; use revert:true to restore).\n"
+                "- Speed: call set_game_speed (when available).\n")
                 .arg(pyVer);
     }
     // Task 45：指令用英文；回复语言跟随界面语言（中文界面→简体中文，英文界面→英文），示例同语言
     const bool zh = m_lang == 1;
     const QString replyLanguage = zh ? QStringLiteral("Simplified Chinese") : QStringLiteral("English");
     const QString instructions = QStringLiteral(
-        "You are the assistant of the anonGameTools app: with the app tools you view and change the app itself (game selection state, deploy options, launch, translation, settings, run log), and when a game is connected you also read and change values in the single-player game the user has currently authorized. Reply to the user in %1, in short, plain words; "
+        "You are AnonAgent, the assistant of the anonGameTools app: with the app tools you view and change the app itself (game selection state, deploy options, launch, translation, settings, run log), and when a game is connected you also read and change values in the single-player game the user has currently authorized. Reply to the user in %1, in short, plain words; "
         "do not show English status codes, object ids, full assembly names or raw JSON unless the user asks for technical details. Type names and member names stay the game's exact identifiers (English, Japanese, or Romaji as defined by the game). "
         "You can only call the tools actually provided in this request; playData and in-game command consoles are provided only when available, and having none does not affect value operations.\n").arg(replyLanguage)
         + QStringLiteral("App state: ") + QString::fromUtf8(QJsonDocument(m_appState).toJson(QJsonDocument::Compact)) + QLatin1Char('\n')
@@ -1230,9 +1285,10 @@ QString UnityAgentController::start(const QString &request, const GameSession &s
             ? QStringLiteral("non-Unity single-player games (RPG Maker MZ/MV/VX Ace, NW.js/Electron, Unreal, Godot, Ren'Py, native C++) do NOT require injection or launching through the %1 — directly call mem_attach_game(action=\"list\") and attach to the running game! Only if it is a Unity game they specifically want BepInEx/Bridge features for should you tell them to start it from the %1 (or use launch_game when selected). ")
             : QStringLiteral("tell the user to start the game first, from the %1, or with launch_game when a game is already selected; "))
             .arg(zh ? QStringLiteral("「启动」 tab") : QStringLiteral("Launch tab"))   // 标签名跟随界面语言
-        + QStringLiteral("never invent game tools. Picking a game exe and touching save files are outside your scope.\n"
+        + QStringLiteral("never invent game tools. Picking a game file and touching save files are outside your scope.\n"
             "To set an API key call request_key_input; never ask the user to paste a key in chat. set_settings and launch_game show the user a confirmation card first.\n")
         + demosaic
+        + gameDbContext
         + preAttachedContext
         + (m_memoryEngine
             ? QStringLiteral("Native memory cheating (works directly on ANY running single-player game — RPG Maker MZ/MV/VX Ace, NW.js/Electron, GameMaker, Godot, LÖVE/Lua, KiriKiri, WOLF RPG, Unreal, Artemis, Cocos2d-x, SiglusEngine, YU-RIS, AliceSoft, BGI/AdvHD, Java, Ren'Py, native C++, or Unity without Bridge — NO injection or Launch tab needed; when a Unity, Web CDP, or Ren'Py Bridge IS connected, prefer those bridge compound tools first):\n"
@@ -1578,6 +1634,43 @@ void UnityAgentController::nextTool()
     emit workEvent(QJsonObject{{"phase", "start"}, {"tool", name},
         {"arguments", m_arguments.isEmpty() ? QJsonValue(rawArguments) : maskSecrets(m_arguments)}});
     if (name == "get_app_state") { completeTool(m_host.state ? m_host.state() : QJsonObject{}); return; }
+    if (name == "query_game_database") {
+        const QString mode = m_arguments.value(QStringLiteral("mode")).toString(QStringLiteral("summary")).trimmed().toLower();
+        QJsonObject queryArgs = m_arguments;
+        queryArgs[QStringLiteral("mode")] = mode;
+        const int reqLimit = m_arguments.value(QStringLiteral("limit")).toInt(30);
+        queryArgs[QStringLiteral("limit")] = qBound(1, reqLimit, 100);
+
+        if (m_gameDatabase && m_gameDatabase->hasData()) {
+            const QJsonObject res = gamedata::GameDataIndex::query(*m_gameDatabase, mode, queryArgs);
+            if (!res.value(QStringLiteral("ok")).toBool()) {
+                toolError(res.value(QStringLiteral("error")).toString(QStringLiteral("invalid-query-mode")));
+                return;
+            }
+            for (const char *arrKey : {"hints", "demosaicHints", "demosaicPreview"}) {
+                for (const QJsonValue &hv : res.value(QLatin1String(arrKey)).toArray()) {
+                    const QString target = hv.toObject().value(QStringLiteral("target")).toString().trimmed();
+                    if (!target.isEmpty()) m_observedObjects.insert(target);
+                }
+            }
+            if (!m_evidence.contains(QStringLiteral("target"))) m_evidence[QStringLiteral("state")] = QStringLiteral("read");
+            completeTool(res);
+            return;
+        }
+        if ((m_turnBackend == ActiveBackend::RenPy || m_activeEngineProfile.family == engine::RuntimeFamily::RenPy)
+            && m_renPyBridge && m_renPyBridge->isConnected()) {
+            sendRenPyBridge(QStringLiteral("/database/summary"), queryArgs, QStringLiteral("tool"));
+            return;
+        }
+        if (!m_evidence.contains(QStringLiteral("target"))) m_evidence[QStringLiteral("state")] = QStringLiteral("read");
+        completeTool(QJsonObject{
+            {QStringLiteral("ok"), true},
+            {QStringLiteral("available"), false},
+            {QStringLiteral("mode"), mode},
+            {QStringLiteral("message"), QStringLiteral("No pre-parsed game database is indexed for this engine; use runtime inspection tools.")}
+        });
+        return;
+    }
     if (name == "capture_game_screenshot") {
         const int rawMaxWidth = m_arguments.value(QStringLiteral("maxWidth")).toInt(1024);
         const int maxWidth = rawMaxWidth > 0 ? rawMaxWidth : 1024;
@@ -2197,10 +2290,20 @@ void UnityAgentController::nextTool()
             const auto actions = m_arguments.value("actions").toArray();
             if (actions.isEmpty()) { toolError("actions-required"); return; }
             for (const auto &item : actions) {
-                const auto id = item.toObject().value("objectId").toString();
-                if (id.isEmpty() || !m_observedObjects.contains(id)) {
-                    toolError("target-not-observed", "not-executed", m_releasedObjects.contains(id)
-                        ? QJsonObject{{"hint", QStringLiteral("This objectId came from an earlier request and has been released. Run inspect_demosaic_scene again in this request.")}} : QJsonObject{});
+                const auto a = item.toObject();
+                const auto mode = a.value("mode").toString().trimmed().toLower();
+                const auto id = a.value("objectId").toString();
+                const bool webDirectId = (m_turnBackend == ActiveBackend::WebCdp)
+                    && ((mode == QLatin1String("set-switch") && a.value("switchId").toInt(0) > 0)
+                        || (mode == QLatin1String("hide-picture") && a.value("pictureId").toInt(0) > 0));
+                if (!webDirectId && (id.isEmpty() || !m_observedObjects.contains(id))) {
+                    QJsonObject extra;
+                    if (m_turnBackend != ActiveBackend::Unity) {
+                        extra["hint"] = QStringLiteral("Run find_mosaic_candidates or query_game_database again in this request.");
+                    } else if (m_releasedObjects.contains(id)) {
+                        extra["hint"] = QStringLiteral("This objectId came from an earlier request and has been released. Run inspect_demosaic_scene again in this request.");
+                    }
+                    toolError("target-not-observed", "not-executed", extra);
                     return;
                 }
             }
@@ -2338,6 +2441,15 @@ void UnityAgentController::nextTool()
     }
     const auto route = routeFor(name);
     const bool hook = name == "set_method_hook";
+    if (name == "set_game_speed") {
+        const double rawMult = m_arguments.value(QStringLiteral("multiplier")).toDouble(-1.0);
+        if (!m_arguments.value(QStringLiteral("multiplier")).isDouble() || !std::isfinite(rawMult) || rawMult <= 0.0) {
+            toolError(QStringLiteral("invalid-multiplier"), QStringLiteral("not-executed"), QJsonObject{
+                {QStringLiteral("hint"), QStringLiteral("set_game_speed requires a positive finite numeric multiplier, e.g. {\"multiplier\":2.0}.")}
+            });
+            return;
+        }
+    }
     if (name == "invoke_method" || name == "send_game_command" || name == "set_game_speed" || hook) {
         if (confirmationKey(name, m_arguments) != m_repliedKey) {
             QJsonObject summary{{"tool", name}};
@@ -2364,6 +2476,12 @@ void UnityAgentController::nextTool()
             requestConfirmation(summary); return;
         }
         m_repliedKey.clear();
+    }
+    if (name == "set_game_speed" && m_turnBackend == ActiveBackend::None) {
+        m_stage = QStringLiteral("command");
+        setState(QStringLiteral("reading"));
+        applyAppTool(QStringLiteral("set_game_speed"));
+        return;
     }
     sendBridge(route, m_arguments, name == "invoke_method" || hook ? "invoke" : name == "send_game_command" || name == "set_game_speed" ? "command" : "tool");
 }
@@ -2400,7 +2518,10 @@ void UnityAgentController::confirm()
     else if (tool == "apply_game_cheats") sendBridge(QStringLiteral("/cheats/apply"), m_arguments, QStringLiteral("cheats-apply"));
     else if (tool == "mem_apply_value_cheat") { m_stage = "command"; setState("writing"); applyMemoryCheat(); }
     else if (tool == "mem_apply_code_patch") { m_stage = "command"; setState("writing"); applyMemoryCodePatch(); }
-    else if (tool == "set_settings" || tool == "launch_game") { m_stage = "command"; setState("reading"); applyAppTool(tool); }   // 执行中：输入不再当确认回复
+    else if (tool == "set_settings" || tool == "launch_game"
+             || (tool == "set_game_speed" && m_turnBackend == ActiveBackend::None)) {
+        m_stage = "command"; setState("reading"); applyAppTool(tool);
+    }   // 执行中：输入不再当确认回复
     else sendBridge(routeFor(tool), m_arguments, tool == "invoke_method" || tool == "set_method_hook" ? "invoke" : "command");
 }
 void UnityAgentController::saveDemosaicModules()
@@ -2461,10 +2582,21 @@ void UnityAgentController::completeDemosaicConfig(const QJsonObject &live, const
 void UnityAgentController::applyAppTool(const QString &tool)
 {
     const auto generation = m_generation; const auto callId = m_call.value("id");
-    const auto result = m_host.apply ? m_host.apply(tool, m_arguments) : QJsonObject{{"error", "app-host-unavailable"}};
+    const auto result = m_host.apply ? m_host.apply(tool, m_arguments) : QJsonObject{{"ok", false}, {"error", "app-host-unavailable"}};
     if (generation != m_generation || callId != m_call.value("id")) return;   // 宿主处理事件期间任务已取消或换了：旧结果丢弃
-    if (result.contains("error")) toolError(result.value("error").toString(), "not-executed", result);
-    else { m_roundReset = qMax(m_roundReset, 1); completeTool(result); }   // 真正执行了的写操作才清零计数
+    if (result.contains("error") || (result.contains("ok") && !result.value("ok").toBool())) {
+        toolError(result.value("error").toString(QStringLiteral("app-tool-failed")), "not-executed", result);
+    } else {
+        m_roundReset = qMax(m_roundReset, 1);
+        if (tool == QLatin1String("set_game_speed")) {
+            m_evidence[QStringLiteral("result")] = result;
+            m_evidence[QStringLiteral("state")] = result.value(QStringLiteral("state")).toString(QStringLiteral("verified"));
+            emit evidenceChanged(m_evidence);
+            const double mult = result.value(QStringLiteral("multiplier")).toDouble(0.0);
+            if (mult > 0.0 && std::isfinite(mult)) emit gameSpeedSynced(mult);
+        }
+        completeTool(result);
+    }   // 真正执行了的写操作才清零计数
 }
 void UnityAgentController::applyMemoryCheat()
 {
@@ -2760,13 +2892,36 @@ void UnityAgentController::sendWebCdpBridge(const QString &path, const QJsonObje
         if (isRevert) {
             cdpArgs[QStringLiteral("action")] = QStringLiteral("restoreAll");
         } else {
-            cdpArgs[QStringLiteral("action")] = QStringLiteral("hide");
+            const QJsonArray rawActions = args.value(QStringLiteral("actions")).toArray();
+            bool hasSpecialMode = false;
+            QJsonArray batchActions;
             QJsonArray ids;
-            for (const QJsonValue &item : args.value(QStringLiteral("actions")).toArray()) {
-                const QString oid = item.toObject().value(QStringLiteral("objectId")).toString();
+            for (const QJsonValue &item : rawActions) {
+                const QJsonObject a = item.toObject();
+                const QString m = a.value(QStringLiteral("mode")).toString().trimmed().toLower();
+                const QString oid = a.value(QStringLiteral("objectId")).toString();
                 if (!oid.isEmpty()) ids.append(oid);
+                if (m == QLatin1String("set-switch")) {
+                    hasSpecialMode = true;
+                    QJsonObject sub{{QStringLiteral("action"), QStringLiteral("set-switch")}, {QStringLiteral("id"), oid}};
+                    if (a.contains(QStringLiteral("switchId"))) sub[QStringLiteral("switchId")] = a.value(QStringLiteral("switchId"));
+                    if (a.contains(QStringLiteral("value"))) sub[QStringLiteral("value")] = parseScriptLiteralValue(a.value(QStringLiteral("value")).toVariant().toString());
+                    batchActions.append(sub);
+                } else if (m == QLatin1String("hide-picture")) {
+                    hasSpecialMode = true;
+                    QJsonObject sub{{QStringLiteral("action"), QStringLiteral("hide-picture")}, {QStringLiteral("id"), oid}};
+                    if (a.contains(QStringLiteral("pictureId"))) sub[QStringLiteral("pictureId")] = a.value(QStringLiteral("pictureId"));
+                    batchActions.append(sub);
+                } else {
+                    batchActions.append(QJsonObject{{QStringLiteral("action"), QStringLiteral("hide")}, {QStringLiteral("id"), oid}});
+                }
             }
-            if (!ids.isEmpty()) cdpArgs[QStringLiteral("ids")] = ids;
+            if (hasSpecialMode) {
+                cdpArgs[QStringLiteral("actions")] = batchActions;
+            } else {
+                cdpArgs[QStringLiteral("action")] = QStringLiteral("hide");
+                if (!ids.isEmpty()) cdpArgs[QStringLiteral("ids")] = ids;
+            }
         }
     } else if (path == QLatin1String("/time/scale")) {
         action = QStringLiteral("speed.set");
@@ -2911,10 +3066,46 @@ void UnityAgentController::sendWebCdpBridge(const QString &path, const QJsonObje
                 {QStringLiteral("total"), cands.size()}
             };
         } else if (path == QLatin1String("/mosaic/apply") || path == QLatin1String("/mosaic/revert")) {
+            const bool isRevert = (path == QLatin1String("/mosaic/revert")) || capturedArgs.value(QStringLiteral("revert")).toBool();
+            const int affected = raw.value(QStringLiteral("affectedCount")).toInt();
             adapted = raw;
-            adapted[QStringLiteral("applied")] = raw.value(QStringLiteral("affectedCount")).toInt();
-            adapted[QStringLiteral("state")] = QStringLiteral("verified");
-            envState = QStringLiteral("verified");
+            adapted[QStringLiteral("applied")] = affected;
+            auto isAlreadyInTarget = [](const QJsonObject &obj) -> bool {
+                if (obj.value(QStringLiteral("alreadyInTargetState")).toBool()) return true;
+                const QJsonArray results = obj.value(QStringLiteral("results")).toArray();
+                if (results.isEmpty()) return false;
+                for (const QJsonValue &rv : results) {
+                    const QJsonObject ro = rv.toObject();
+                    if (!ro.value(QStringLiteral("ok")).toBool(false)) return false;
+                    const bool subAlready = ro.value(QStringLiteral("alreadyInTargetState")).toBool()
+                        || ro.value(QStringLiteral("result")).toObject().value(QStringLiteral("alreadyInTargetState")).toBool();
+                    if (!subAlready) return false;
+                }
+                return true;
+            };
+            if (!isRevert && affected == 0) {
+                if (isAlreadyInTarget(raw)) {
+                    adapted[QStringLiteral("alreadyInTargetState")] = true;
+                    adapted[QStringLiteral("state")] = QStringLiteral("verified");
+                    envState = QStringLiteral("verified");
+                } else {
+                    QString firstErr;
+                    for (const QJsonValue &rv : raw.value(QStringLiteral("results")).toArray()) {
+                        const QJsonObject ro = rv.toObject();
+                        if (!ro.value(QStringLiteral("ok")).toBool(true)) {
+                            firstErr = ro.value(QStringLiteral("error")).toString();
+                            if (!firstErr.isEmpty()) break;
+                        }
+                    }
+                    adapted[QStringLiteral("state")] = QStringLiteral("not-executed");
+                    if (!firstErr.isEmpty()) adapted[QStringLiteral("error")] = firstErr;
+                    else adapted[QStringLiteral("error")] = QStringLiteral("no-mosaic-affected");
+                    envState = QStringLiteral("not-executed");
+                }
+            } else {
+                adapted[QStringLiteral("state")] = QStringLiteral("verified");
+                envState = QStringLiteral("verified");
+            }
         } else if (path == QLatin1String("/cheats/apply")) {
             const QJsonArray appliedArr = raw.value(QStringLiteral("applied")).toArray();
             const QJsonArray errorsArr = raw.value(QStringLiteral("errors")).toArray();
@@ -3061,15 +3252,76 @@ void UnityAgentController::sendRenPyBridge(const QString &path, const QJsonObjec
     } else if (path == QLatin1String("/mosaic/apply") || path == QLatin1String("/mosaic/revert")) {
         renpyPath = QStringLiteral("/mosaic/apply");
         const bool isRevert = (path == QLatin1String("/mosaic/revert")) || args.value(QStringLiteral("revert")).toBool();
-        renpyBody[QStringLiteral("action")] = isRevert ? QStringLiteral("restore") : QStringLiteral("hide");
-        if (!isRevert) {
-            QJsonArray ids;
-            for (const QJsonValue &item : args.value(QStringLiteral("actions")).toArray()) {
-                const QString oid = item.toObject().value(QStringLiteral("objectId")).toString();
-                if (!oid.isEmpty()) ids.append(oid);
+        if (isRevert) {
+            renpyBody[QStringLiteral("action")] = QStringLiteral("restore");
+        } else {
+            auto resolveRenPySwitchPath = [](const QJsonObject &a) -> QString {
+                const QString oid = a.value(QStringLiteral("objectId")).toString().trimmed();
+                const QString mem = a.value(QStringLiteral("member")).toString().trimmed();
+                if (mem.isEmpty()) return oid;
+                if (oid.isEmpty()) return mem;
+                if (oid == mem || oid.endsWith(QLatin1Char('.') + mem)) return oid;
+                return joinScriptPath(oid, mem, QJsonArray{});
+            };
+            const QJsonArray rawActions = args.value(QStringLiteral("actions")).toArray();
+            bool hasSwitchMode = false;
+            for (const QJsonValue &item : rawActions) {
+                const QString m = item.toObject().value(QStringLiteral("mode")).toString().trimmed().toLower();
+                if (m == QLatin1String("set-switch") || m == QLatin1String("set-var")) {
+                    hasSwitchMode = true;
+                    break;
+                }
             }
-            if (!ids.isEmpty()) renpyBody[QStringLiteral("ids")] = ids;
+            if (rawActions.size() > 1 || hasSwitchMode) {
+                QJsonArray batchActions;
+                for (const QJsonValue &item : rawActions) {
+                    const QJsonObject a = item.toObject();
+                    const QString m = a.value(QStringLiteral("mode")).toString().trimmed().toLower();
+                    if (m == QLatin1String("set-switch") || m == QLatin1String("set-var")) {
+                        QJsonObject sub{
+                            {QStringLiteral("action"), QStringLiteral("set-switch")},
+                            {QStringLiteral("path"), resolveRenPySwitchPath(a)}
+                        };
+                        if (a.contains(QStringLiteral("value"))) {
+                            sub[QStringLiteral("value")] = parseScriptLiteralValue(a.value(QStringLiteral("value")).toVariant().toString());
+                        }
+                        batchActions.append(sub);
+                    } else {
+                        batchActions.append(QJsonObject{
+                            {QStringLiteral("action"), QStringLiteral("hide")},
+                            {QStringLiteral("id"), a.value(QStringLiteral("objectId")).toString()}
+                        });
+                    }
+                }
+                renpyBody[QStringLiteral("actions")] = batchActions;
+            } else {
+                renpyBody[QStringLiteral("action")] = QStringLiteral("hide");
+                QJsonArray ids;
+                for (const QJsonValue &item : rawActions) {
+                    const QString oid = item.toObject().value(QStringLiteral("objectId")).toString();
+                    if (!oid.isEmpty()) ids.append(oid);
+                }
+                if (!ids.isEmpty()) renpyBody[QStringLiteral("ids")] = ids;
+            }
         }
+    } else if (path == QLatin1String("/time/scale")) {
+        renpyPath = QStringLiteral("/speed/set");
+        renpyBody[QStringLiteral("multiplier")] = args.value(QStringLiteral("multiplier")).toDouble(1.0);
+    } else if (path == QLatin1String("/database/summary")) {
+        method = QStringLiteral("GET");
+        QUrlQuery q;
+        const QString mode = args.value(QStringLiteral("mode")).toString(QStringLiteral("summary")).trimmed();
+        if (!mode.isEmpty()) q.addQueryItem(QStringLiteral("mode"), mode);
+        const QString kw = args.value(QStringLiteral("query")).toString().trimmed();
+        if (!kw.isEmpty()) q.addQueryItem(QStringLiteral("query"), kw);
+        const QString cat = args.value(QStringLiteral("category")).toString().trimmed();
+        if (!cat.isEmpty()) q.addQueryItem(QStringLiteral("category"), cat);
+        if (args.contains(QStringLiteral("limit"))) {
+            q.addQueryItem(QStringLiteral("limit"), QString::number(qBound(1, args.value(QStringLiteral("limit")).toInt(30), 100)));
+        }
+        QString qs = q.toString(QUrl::FullyEncoded);
+        qs.replace(QLatin1Char('+'), QStringLiteral("%2B"));
+        renpyPath = qs.isEmpty() ? QStringLiteral("/database/summary") : (QStringLiteral("/database/summary?") + qs);
     } else {
         toolError(QStringLiteral("unsupported-renpy-route"));
         return;
@@ -3081,8 +3333,9 @@ void UnityAgentController::sendRenPyBridge(const QString &path, const QJsonObjec
     setState(stage == "write" ? "writing" : stage == "verify" ? "verifying" : "reading");
 
     const quint64 gen = m_generation;
+    const QJsonObject capturedArgs = args;
     QPointer<UnityAgentController> self(this);
-    m_renPyBridge->request(method, renpyPath, renpyBody, [self, gen, reqId, path, stage](const QJsonObject &resp) {
+    m_renPyBridge->request(method, renpyPath, renpyBody, [self, gen, reqId, path, stage, capturedArgs](const QJsonObject &resp) {
         if (!self || gen != self->m_generation || reqId != self->m_bridgeId || !self->active()) return;
 
         const bool ok = resp.value(QStringLiteral("ok")).toBool();
@@ -3186,9 +3439,53 @@ void UnityAgentController::sendRenPyBridge(const QString &path, const QJsonObjec
                 {QStringLiteral("total"), cands.size()}
             };
         } else if (path == QLatin1String("/mosaic/apply") || path == QLatin1String("/mosaic/revert")) {
+            const bool isRevert = (path == QLatin1String("/mosaic/revert")) || capturedArgs.value(QStringLiteral("revert")).toBool();
             adapted = raw;
-            const int appliedCount = raw.value(QStringLiteral("hiddenCount")).toInt() + raw.value(QStringLiteral("restoredCount")).toInt();
+            const int appliedCount = raw.contains(QStringLiteral("affectedCount"))
+                ? raw.value(QStringLiteral("affectedCount")).toInt()
+                : (raw.value(QStringLiteral("hiddenCount")).toInt()
+                   + raw.value(QStringLiteral("restoredCount")).toInt()
+                   + raw.value(QStringLiteral("toggledCount")).toInt());
             adapted[QStringLiteral("applied")] = appliedCount;
+            auto isAlreadyInTarget = [](const QJsonObject &obj) -> bool {
+                if (obj.value(QStringLiteral("alreadyInTargetState")).toBool()) return true;
+                const QJsonArray results = obj.value(QStringLiteral("results")).toArray();
+                if (results.isEmpty()) return false;
+                for (const QJsonValue &rv : results) {
+                    const QJsonObject ro = rv.toObject();
+                    if (!ro.value(QStringLiteral("ok")).toBool(false)) return false;
+                    const bool subAlready = ro.value(QStringLiteral("alreadyInTargetState")).toBool()
+                        || ro.value(QStringLiteral("result")).toObject().value(QStringLiteral("alreadyInTargetState")).toBool();
+                    if (!subAlready) return false;
+                }
+                return true;
+            };
+            if (!isRevert && appliedCount == 0) {
+                if (isAlreadyInTarget(raw)) {
+                    adapted[QStringLiteral("alreadyInTargetState")] = true;
+                    adapted[QStringLiteral("state")] = QStringLiteral("verified");
+                    envState = QStringLiteral("verified");
+                } else {
+                    QString firstErr;
+                    for (const QJsonValue &rv : raw.value(QStringLiteral("results")).toArray()) {
+                        const QJsonObject ro = rv.toObject();
+                        if (!ro.value(QStringLiteral("ok")).toBool(true)) {
+                            firstErr = ro.value(QStringLiteral("error")).toString();
+                            if (!firstErr.isEmpty()) break;
+                        }
+                    }
+                    adapted[QStringLiteral("state")] = QStringLiteral("not-executed");
+                    if (!firstErr.isEmpty()) adapted[QStringLiteral("error")] = firstErr;
+                    else adapted[QStringLiteral("error")] = QStringLiteral("no-mosaic-affected");
+                    envState = QStringLiteral("not-executed");
+                }
+            } else {
+                adapted[QStringLiteral("state")] = QStringLiteral("verified");
+                envState = QStringLiteral("verified");
+            }
+        } else if (path == QLatin1String("/time/scale")) {
+            adapted = raw;
+            adapted[QStringLiteral("multiplier")] = raw.value(QStringLiteral("scale")).toDouble(1.0);
             adapted[QStringLiteral("state")] = QStringLiteral("verified");
             envState = QStringLiteral("verified");
         } else if (path == QLatin1String("/cheats/apply")) {
@@ -3543,6 +3840,19 @@ void UnityAgentController::handleBridge(const QString &id, const QString &path, 
         m_evidence["result"] = result;
         m_evidence["state"] = result.value("state").toString(state);
         emit evidenceChanged(m_evidence);
+        if (path == QLatin1String("/time/scale")) {
+            const double mult = result.value(QStringLiteral("multiplier")).toDouble(result.value(QStringLiteral("scale")).toDouble(0.0));
+            if (mult > 0.0 && std::isfinite(mult)) emit gameSpeedSynced(mult);
+        }
+    }
+    if (path == QLatin1String("/database/summary")) {
+        for (const char *arrKey : {"hints", "demosaicHints", "demosaicPreview"}) {
+            for (const QJsonValue &hv : result.value(QLatin1String(arrKey)).toArray()) {
+                const QString target = hv.toObject().value(QStringLiteral("target")).toString().trimmed();
+                if (!target.isEmpty()) m_observedObjects.insert(target);
+            }
+        }
+        if (!m_evidence.contains(QStringLiteral("target"))) m_evidence[QStringLiteral("state")] = QStringLiteral("read");
     }
     if (path.startsWith(QLatin1String("/hooks"))) m_hooks = result.value("hooks").toArray();
     if (path == "/objects/inspect") {

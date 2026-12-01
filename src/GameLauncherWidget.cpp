@@ -299,6 +299,43 @@ GameLauncherWidget::GameLauncherWidget(QWidget *parent) : QWidget(parent)
     optBlock->addWidget(m_note);
     layout->addLayout(optBlock);
 
+    // MTool JSON 词典快捷绑定行（非卡片，不影响启动页 2 张主卡片与按钮间距不变量）
+    m_mtoolRow = new QWidget(this);
+    m_mtoolRow->setObjectName("launcherMToolRow");
+    auto *mtoolLayout = new QHBoxLayout(m_mtoolRow);
+    mtoolLayout->setContentsMargins(16, 0, 16, 0);
+    mtoolLayout->setSpacing(12);
+    m_mtoolStatus = new QLabel(m_mtoolRow);
+    m_mtoolStatus->setObjectName("launcherMToolStatus");
+    m_mtoolStatus->setWordWrap(true);
+    Theme::setTone(m_mtoolStatus, "secondary");
+    m_mtoolImportBtn = new QPushButton(m_mtoolRow);
+    m_mtoolImportBtn->setObjectName("launcherMToolImport");
+    m_mtoolImportBtn->setProperty("variant", "plain");
+    m_mtoolImportBtn->setAutoDefault(false);
+    m_mtoolClearBtn = new QPushButton(m_mtoolRow);
+    m_mtoolClearBtn->setObjectName("launcherMToolClear");
+    m_mtoolClearBtn->setProperty("variant", "plain");
+    m_mtoolClearBtn->setProperty("flushRight", true);
+    m_mtoolClearBtn->setAutoDefault(false);
+    m_mtoolClearBtn->hide();
+    mtoolLayout->addWidget(m_mtoolStatus, 1);
+    mtoolLayout->addWidget(m_mtoolImportBtn);
+    mtoolLayout->addWidget(m_mtoolClearBtn);
+    layout->addWidget(m_mtoolRow);
+    connect(m_mtoolImportBtn, &QPushButton::clicked, this, [this] {
+        const QString gameDir = m_engineProfile.gameDir.isEmpty()
+            ? (m_exePath.isEmpty() ? QString() : QFileInfo(m_exePath).absolutePath())
+            : m_engineProfile.gameDir;
+        emit mtoolImportRequested(gameDir);
+    });
+    connect(m_mtoolClearBtn, &QPushButton::clicked, this, [this] {
+        const QString gameDir = m_engineProfile.gameDir.isEmpty()
+            ? (m_exePath.isEmpty() ? QString() : QFileInfo(m_exePath).absolutePath())
+            : m_engineProfile.gameDir;
+        emit mtoolClearRequested(gameDir);
+    });
+
     m_status = new QLabel(this);
     m_status->setAlignment(Qt::AlignCenter);
     m_status->setWordWrap(true);
@@ -348,6 +385,38 @@ void GameLauncherWidget::refreshDropLabel()
                                              : breakablePath(m_exePath));
 }
 
+void GameLauncherWidget::setMToolStatus(int fileCount, quint64 entryCount)
+{
+    m_mtoolFileCount = fileCount;
+    m_mtoolEntryCount = entryCount;
+    refreshMToolRowText();
+}
+
+void GameLauncherWidget::refreshMToolRowText()
+{
+    if (!m_mtoolStatus || !m_mtoolImportBtn || !m_mtoolClearBtn) return;
+    m_mtoolImportBtn->setText(t("导入 MTool JSON", "Import MTool JSON"));
+    m_mtoolClearBtn->setText(t("清空", "Clear"));
+    if (m_mtoolEntryCount > 0) {
+        m_mtoolStatus->setText(t("MTool JSON：已加载 %1 条（%2 个文件）", "MTool JSON: %1 entries (%2 file(s))")
+                                   .arg(m_mtoolEntryCount)
+                                   .arg(m_mtoolFileCount));
+        Theme::setTone(m_mtoolStatus, "success");
+        m_mtoolClearBtn->setVisible(true);
+    } else if (m_mtoolFileCount > 0) {
+        m_mtoolStatus->setText(t("MTool JSON：已绑定 %1 个文件", "MTool JSON: %1 file(s) bound").arg(m_mtoolFileCount));
+        Theme::setTone(m_mtoolStatus, "secondary");
+        m_mtoolClearBtn->setVisible(true);
+    } else {
+        m_mtoolStatus->setText(t("MTool JSON：未导入（启动前可预先绑定翻译词典）",
+                                 "MTool JSON: none (pre-bind translation JSON before launch)"));
+        Theme::setTone(m_mtoolStatus, "secondary");
+        m_mtoolClearBtn->setVisible(false);
+    }
+    const bool hasGame = !m_exePath.isEmpty() && m_engineProfile.isValid();
+    m_mtoolImportBtn->setEnabled(hasGame);
+}
+
 void GameLauncherWidget::setLanguage(int language)
 {
     m_lang = language;
@@ -368,6 +437,7 @@ void GameLauncherWidget::setLanguage(int language)
         m_saveHint->setText(t("选择游戏后此处列出检测到的存档目录；可打开目录查看结构或导入存档。",
                               "Pick a game to list the save folders found for it; open one to look inside or copy saves in."));
     refreshDropLabel();
+    refreshMToolRowText();
     updateFamilyOptionsUi();
     if (!m_engineLabel->isHidden()) updateEngineLabel(m_exePath); // 同时重扫存档面板，按新语言重排
     updateDeployStatus();
@@ -443,7 +513,7 @@ void GameLauncherWidget::updateFamilyOptionsUi()
             {"BepInEx 框架（插件运行环境，必装）", "BepInEx framework (plugin runtime, required)"},
             {"XUAT 实时翻译插件（连接设置页的翻译接口）", "XUAT live translation (uses the endpoint in Settings)"},
             {"去马赛克插件", "Demosaic plugin"},
-            {"作弊支持（Unity Agent 桥接）", "Cheat support (Unity Agent bridge)"}};
+            {"作弊支持（AnonAgent 桥接）", "Cheat support (AnonAgent bridge)"}};
         for (int i = 0; i < 4; ++i) {
             m_deployName[i]->setText(t(names[i][0], names[i][1]));
             m_deployRow[i]->setVisible(true);
@@ -456,6 +526,8 @@ void GameLauncherWidget::updateFamilyOptionsUi()
         m_restoreRow->setVisible(true);
         m_optGroup->setVisible(true);
         m_optTitle->setVisible(true);
+        if (m_mtoolRow) m_mtoolRow->setVisible(true);
+        refreshMToolRowText();
         m_note->setText(t("勾选的组件会在启动时自动部署", "Checked components are installed when the game launches"));
         return;
     }
@@ -484,6 +556,8 @@ void GameLauncherWidget::updateFamilyOptionsUi()
         m_restoreRow->setVisible(hasBackup);
         m_optGroup->setVisible(true);
         m_optTitle->setVisible(true);
+        if (m_mtoolRow) m_mtoolRow->setVisible(true);
+        refreshMToolRowText();
         m_note->setText(isWeb ? t("启动时自动连接 Web CDP 桥接（支持实时翻译、数值修改与无损图层去码）",
                                   "Web CDP bridge attaches on launch (live translation, value cheats, lossless overlay demosaic)")
                               : t("启动时临时部署 .rpy 桥接脚本，游戏退出自动清理零残留",
@@ -503,6 +577,7 @@ void GameLauncherWidget::updateFamilyOptionsUi()
     m_restoreRow->setVisible(false);
     m_optGroup->setVisible(false);
     m_optTitle->setVisible(false);
+    if (m_mtoolRow) m_mtoolRow->setVisible(false);
     m_note->setText(t("直接启动并跟踪进程，可在 Agent 中使用原生内存扫描与修改",
                       "Launches directly and tracks the process for native memory scanning and patching in Agent"));
 }
@@ -969,7 +1044,7 @@ void GameLauncherWidget::launchNonUnityGame(const engine::EngineProfile &profile
     qint64 pid = 0;
     if (m_nonUnityLaunchHandler) {
         QString errZh, errEn;
-        const bool ok = m_nonUnityLaunchHandler(profile, m_chkXUAT->isChecked(), m_chkDemosaic->isChecked(), &pid, &errZh, &errEn);
+        const bool ok = m_nonUnityLaunchHandler(profile, m_launchTranslationEnabled, m_chkDemosaic->isChecked(), &pid, &errZh, &errEn);
         if (!ok) {
             m_busy = false;
             m_phase = Phase::Deploy;
@@ -1040,9 +1115,9 @@ void GameLauncherWidget::launchNonUnityGame(const engine::EngineProfile &profile
                QStringLiteral("Game running (%1 · pid %2). This page resets when it closes; drop another game to switch")
                    .arg(profile.displayName)
                    .arg(m_pid));
+    trackPlayingSession();
     emit nonUnityGameLaunched(profile, m_pid);
     emit gameLaunched();
-    trackPlayingSession();
     ensurePollConnected();
     m_pollTimer.start(2000);
 }

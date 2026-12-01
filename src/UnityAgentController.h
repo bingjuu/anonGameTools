@@ -24,6 +24,9 @@ QStringList boundToolOutput(const QStringList &output);
 class MemoryCheatEngine;
 class WebCdpBridge;
 class RenPyBridge;
+namespace gamedata {
+struct GameDatabase;
+}
 
 // 应用级工具的宿主（MainWindow 实现，测试用 lambda）：state = get_app_state / 提示词快照；
 // apply = set_deploy_options、launch_game、set_translation、set_settings 与内部的 store_key，返回值即工具结果（带 error 按工具错误处理）；
@@ -61,6 +64,8 @@ public:
     void setActiveEngineProfile(const engine::EngineProfile &profile, qint64 pid = 0);
     engine::EngineProfile activeEngineProfile() const { return m_activeEngineProfile; }
     qint64 activeEnginePid() const { return m_activeEnginePid; }
+    void setGameDatabase(std::shared_ptr<const gamedata::GameDatabase> db) { m_gameDatabase = std::move(db); }
+    std::shared_ptr<const gamedata::GameDatabase> gameDatabase() const { return m_gameDatabase; }
     void setPlayerPrefsRootOverride(const QString &root) { m_playerPrefsRootOverride = root; }
     using ScreenCapturer = std::function<CapturedFrame(qint64 pid, int maxWidth, int jpegQuality)>;
     void setScreenCapturer(ScreenCapturer capturer) { m_screenCapturer = std::move(capturer); }
@@ -85,6 +90,7 @@ signals:
     void workEvent(const QJsonObject &event);
     void confirmationRequired(const QJsonObject &summary);
     void demosaicModulesChanged(const QString &gameDir);   // 已确认写入下次启动的去马赛克模块：启动页刷新勾选
+    void gameSpeedSynced(double multiplier);               // Agent 修改游戏速度成功后通知控制面板静默同步滑块
     void compactionStopped();   // 上下文整理连续失败 3 次，自动整理已停：页面给出「清空上下文」
 
 private:
@@ -200,6 +206,7 @@ private:
     QFutureWatcher<QJsonObject> *m_memAnalyzeWatcher = nullptr;
     std::shared_ptr<std::atomic<bool>> m_memAnalyzeCancel;
     QString m_playerPrefsRootOverride;
+    std::shared_ptr<const gamedata::GameDatabase> m_gameDatabase;
     ScreenCapturer m_screenCapturer;
     int m_lang = 1;
 };

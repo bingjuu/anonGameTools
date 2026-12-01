@@ -7,7 +7,7 @@ class QLabel;
 class QPlainTextEdit;
 class QPushButton;
 
-// 顶层「Unity Agent」标签：对话记录与输入框，独立于游戏会话（会话开关只绑定 / 解绑桥接客户端）
+// 顶层「AnonAgent」标签：对话记录与输入框，独立于游戏会话（会话开关只绑定 / 解绑桥接客户端）
 class AgentPage : public QWidget
 {
     Q_OBJECT
@@ -19,6 +19,7 @@ public:
     void bindGame(CheatBridgeClient *client, const QJsonObject &capabilities);
     void unbindGame();
     void updateLanguage(int lang);
+    void prefillPrompt(const QString &prompt);
     QString agentTaskState() const { return m_agent.currentState(); }
     UnityAgentController &controller() { return m_agent; }
     // set_settings 卡片上的键名：设置页的行名（界面语言），空串 = 没有对应行，用原键；value 可改写成页面上的写法（主窗口提供）

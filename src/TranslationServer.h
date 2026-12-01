@@ -8,13 +8,17 @@
 #include <QNetworkReply>
 #include <atomic>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 #include "ConfigManager.h"
 #include "LlmApi.h"
 #include "httplib.h"
+
+class MToolDictionary;
 
 // 本地翻译代理：游戏内 anonGameToolsTranslate 端点 POST /batch → 大模型。
 // 每个 /batch 在 httplib 工作线程上同步跑完（含重试）；网络对象只活在单次请求的栈上。
@@ -38,6 +42,10 @@ public:
 
     void injectLog(const QString &line) { emit logMessage(line); }
     void clearAllContexts(); // 丢弃所有客户端的历史轮次
+
+    // MTool JSON 词典 O(1) 0ms 拦截与实时录制回调（线程安全替换）
+    void setMToolDictionary(std::shared_ptr<const MToolDictionary> dict);
+    void setTranslationRecorder(std::function<void(const std::string &, const std::string &)> recorder);
 
     // 会话级实时翻译准入：控制台“启用翻译”即时控制当前游戏，不影响其他游戏与无身份的本地路径
     quint64 registerTranslationSession(const QString &sessionId, const QString &token, bool enabled);
@@ -111,6 +119,9 @@ private:
 
     std::map<QString, std::shared_ptr<TranslationSession>> m_translationSessions;
     mutable std::mutex m_translationSessionMutex;
+    mutable std::mutex m_mtoolMutex;
+    std::shared_ptr<const MToolDictionary> m_mtoolDict;
+    std::function<void(const std::string &, const std::string &)> m_translationRecorder;
     std::atomic<quint64> m_requestSequence{0};
     std::atomic<int> m_inFlight{0};
 };

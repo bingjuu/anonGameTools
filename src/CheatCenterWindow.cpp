@@ -57,7 +57,7 @@ CheatCenterWindow::CheatCenterWindow(QWidget *parent) : QWidget(parent)
 {
     setObjectName("cheatCenterWindow");
     setAutoFillBackground(true);
-    // 控制页：滚动区（同启动页，窗口矮时成员表不被挤扁）里两组 R1 卡片「游戏」「数值修改」
+    // 控制页：滚动区（同启动页，窗口矮时成员表不被挤扁）里两组 R1 卡片「游戏」「数值修改/快捷操作」
     auto *outer = new QVBoxLayout(this);
     outer->setContentsMargins(0, 0, 0, 0);
     auto *scroll = new QScrollArea(this);
@@ -86,17 +86,91 @@ CheatCenterWindow::CheatCenterWindow(QWidget *parent) : QWidget(parent)
     m_translationPreference->setObjectName("translationEnabled");
     translationRow->addWidget(m_translationTitle, 1); translationRow->addSpacing(12);
     translationRow->addWidget(m_translationStatus, 1); translationRow->addWidget(m_translationPreference);
-    // 去马赛克状态行（翻译行下方）：连接期间每 3s 增量读游戏 BepInEx 日志
-    m_demosaicTitle = new QLabel(content);
-    m_demosaicStatus = new QLabel(content); m_demosaicStatus->setObjectName("demosaicStatus");
-    QWidget *demosaicRow = cards::makeRow(m_demosaicTitle, m_demosaicStatus);
+    m_translationRowWidget = cards::makeRow(nullptr, translationWidget);
+
+    // MTool JSON 词典行（支持实时翻译的引擎显示：Unity / WebCdp / RenPy）
+    m_mtoolRow = new QWidget(content);
+    m_mtoolRow->setObjectName("mtoolJsonRow");
+    auto *mtoolLayout = new QVBoxLayout(m_mtoolRow);
+    mtoolLayout->setContentsMargins(0, 8, 0, 8);
+    mtoolLayout->setSpacing(6);
+    auto *mtoolTop = new QHBoxLayout;
+    mtoolTop->setContentsMargins(0, 0, 0, 0);
+    mtoolTop->setSpacing(12);
+    m_mtoolTitle = new QLabel(m_mtoolRow);
+    m_mtoolTitle->setObjectName("mtoolJsonTitle");
+    m_mtoolStatus = new QLabel(m_mtoolRow);
+    m_mtoolStatus->setObjectName("mtoolJsonStatus");
+    m_mtoolStatus->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    Theme::setTone(m_mtoolStatus, "secondary");
+    mtoolTop->addWidget(m_mtoolTitle);
+    mtoolTop->addWidget(m_mtoolStatus, 1);
+    auto *mtoolActions = new QHBoxLayout;
+    mtoolActions->setContentsMargins(0, 0, 0, 0);
+    mtoolActions->setSpacing(12);
+    m_mtoolImportBtn = new QPushButton(m_mtoolRow);
+    m_mtoolImportBtn->setObjectName("mtoolImportBtn");
+    m_mtoolImportBtn->setProperty("variant", "plain");
+    m_mtoolImportBtn->setAutoDefault(false);
+    m_mtoolRecordCheck = new QCheckBox(m_mtoolRow);
+    m_mtoolRecordCheck->setObjectName("mtoolRecordCheck");
+    m_mtoolExportBtn = new QPushButton(m_mtoolRow);
+    m_mtoolExportBtn->setObjectName("mtoolExportBtn");
+    m_mtoolExportBtn->setProperty("variant", "plain");
+    m_mtoolExportBtn->setAutoDefault(false);
+    m_mtoolClearBtn = new QPushButton(m_mtoolRow);
+    m_mtoolClearBtn->setObjectName("mtoolClearBtn");
+    m_mtoolClearBtn->setProperty("variant", "plain");
+    m_mtoolClearBtn->setProperty("flushRight", true);
+    m_mtoolClearBtn->setAutoDefault(false);
+    mtoolActions->addWidget(m_mtoolImportBtn);
+    mtoolActions->addWidget(m_mtoolRecordCheck);
+    mtoolActions->addStretch(1);
+    mtoolActions->addWidget(m_mtoolExportBtn);
+    mtoolActions->addWidget(m_mtoolClearBtn);
+    mtoolLayout->addLayout(mtoolTop);
+    mtoolLayout->addLayout(mtoolActions);
+
+    connect(m_mtoolImportBtn, &QPushButton::clicked, this, [this] { emit mtoolImportRequested(m_gameDir); });
+    connect(m_mtoolRecordCheck, &QCheckBox::toggled, this, [this](bool on) {
+        m_mtoolRecordingEnabled = on;
+        emit mtoolRecordingToggled(m_gameDir, on);
+    });
+    connect(m_mtoolExportBtn, &QPushButton::clicked, this, [this] { emit mtoolExportRequested(m_gameDir); });
+    connect(m_mtoolClearBtn, &QPushButton::clicked, this, [this] { emit mtoolClearRequested(m_gameDir); });
+
+    // 去马赛克状态行（翻译行下方）：连接期间每 3s 增量读游戏 BepInEx 日志 + 一键唤起 AnonAgent 诊断去码
+    m_demosaicRow = new QWidget(content);
+    m_demosaicRow->setMinimumHeight(40);
+    auto *demosaicLayout = new QHBoxLayout(m_demosaicRow);
+    demosaicLayout->setContentsMargins(0, 8, 0, 8);
+    demosaicLayout->setSpacing(12);
+    m_demosaicTitle = new QLabel(m_demosaicRow);
+    m_demosaicStatus = new QLabel(m_demosaicRow); m_demosaicStatus->setObjectName("demosaicStatus");
+    m_demosaicStatus->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    m_demosaicAgentBtn = new QPushButton(m_demosaicRow);
+    m_demosaicAgentBtn->setObjectName("demosaicDiagnoseBtn");
+    m_demosaicAgentBtn->setProperty("variant", "plain");
+    m_demosaicAgentBtn->setProperty("flushRight", true);
+    m_demosaicAgentBtn->setAutoDefault(false);
+    demosaicLayout->addWidget(m_demosaicTitle);
+    demosaicLayout->addWidget(m_demosaicStatus, 1);
+    demosaicLayout->addWidget(m_demosaicAgentBtn);
+    connect(m_demosaicAgentBtn, &QPushButton::clicked, this, [this] {
+        const QString prompt = m_lang == 1
+            ? QStringLiteral("请帮我诊断当前游戏的马赛克/遮罩层或内置去码开关，并给出安全的无损去码方案。")
+            : QStringLiteral("Please diagnose mosaic/censor overlays or built-in uncensor switches in the current game and propose a safe lossless demosaic action.");
+        emit openAgentRequested(prompt);
+    });
+
     m_demosaicTimer = new QTimer(this); m_demosaicTimer->setInterval(3000);
     connect(m_demosaicTimer, &QTimer::timeout, this, &CheatCenterWindow::refreshDemosaicStatus);
     connect(m_demosaicTimer, &QTimer::timeout, this, [this] { // 同一 3 s 轮询：翻译状态上次出错则再读一次
         if (std::exchange(m_translationRecheck, false) && m_client->isConnected()) send("/translation/state", "translation");
     });
-    // 游戏速度（能力 timeScale 可用才显示；不弹确认卡——用户决定）
-    // 第 0 行：标题 | 分段预设 | 弹性 | 倍率（贴内容右边）；第 1 行：空 | 滑块（从预设左边到内容右边）
+
+    // 游戏速度（Unity 能力 timeScale 可用、或全阵营通用会话均显示；不弹确认卡——用户决定）
+    // 第 0 行：标题 | 分段预设 | 弹性 | 倍率（贴内容右边）；第 1 行：空 | 滑块（从预设左边到内容右边）；第 2 行（可选）：模式徽章
     m_speedRow = new QWidget(content); m_speedRow->setObjectName("speedRow");
     auto *speedLayout = new QGridLayout(m_speedRow); speedLayout->setContentsMargins(0, 8, 0, 8); // 两行控件，上下留白同部署行
     speedLayout->setHorizontalSpacing(12); speedLayout->setVerticalSpacing(8);
@@ -122,9 +196,15 @@ CheatCenterWindow::CheatCenterWindow(QWidget *parent) : QWidget(parent)
     m_speedValue->ensurePolished();
     m_speedValue->setMinimumWidth(m_speedValue->fontMetrics().horizontalAdvance(QStringLiteral("0.00×")));
     m_speedValue->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    m_speedModeBadge = new QLabel(m_speedRow);
+    m_speedModeBadge->setObjectName("speedModeBadge");
+    m_speedModeBadge->setWordWrap(true);
+    Theme::setTone(m_speedModeBadge, "secondary");
+    m_speedModeBadge->hide();
     speedLayout->addWidget(m_speedTitle, 0, 0); speedLayout->addWidget(presets, 0, 1); speedLayout->addWidget(m_speedValue, 0, 3);
     speedLayout->setColumnStretch(2, 1);
     speedLayout->addWidget(m_speedSlider, 1, 1, 1, 3);
+    speedLayout->addWidget(m_speedModeBadge, 2, 1, 1, 3);
     // 拖动中只刷新标签，松手再发；键盘/点击轨道立即发
     connect(m_speedSlider, &QSlider::valueChanged, this, [this](int value) { setSpeed(value, !m_speedSlider->isSliderDown()); });
     connect(m_speedSlider, &QSlider::sliderReleased, this, [this] { setSpeed(m_speedSlider->value(), true); });
@@ -143,16 +223,33 @@ CheatCenterWindow::CheatCenterWindow(QWidget *parent) : QWidget(parent)
             setRowVisible(m_hooksStatus->parentWidget(), !names.isEmpty());
         }
     });
+
+    // GameDataIndex 预解析摘要行（由 Task 3 填充，默认隐藏）
+    m_gameDataTitle = new QLabel(content);
+    m_gameDataStatus = new QLabel(content);
+    m_gameDataStatus->setObjectName("gameDataSummary");
+    m_gameDataStatus->setWordWrap(true);
+    m_gameDataStatus->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    Theme::setTone(m_gameDataStatus, "secondary");
+    m_gameDataRow = cards::makeRow(m_gameDataTitle, m_gameDataStatus);
+    m_gameDataRow->setObjectName("gameDataSummaryRow");
+
     m_hooksStatus = new QLabel(content); m_hooksStatus->setObjectName("hooksStatus");
     Theme::setTone(m_hooksStatus, "warning");
     QWidget *hooksRow = cards::makeRow(nullptr, m_hooksStatus);
-    // 「游戏」：会话 | 翻译 | 去马赛克 | 速度 | 已拦截方法；可选行连同其上方细线一起隐藏
-    QWidget *gameCard = cards::addGroup(layout, m_gameTitle, {cards::makeRow(nullptr, m_status), cards::makeRow(nullptr, translationWidget), demosaicRow, m_speedRow, hooksRow}, content);
+
+    // 「游戏」：会话 | 翻译 | MTool JSON | 去马赛克 | 速度 | 预解析索引 | 已拦截方法；可选行连同其上方细线一起隐藏
+    QWidget *gameCard = cards::addGroup(
+        layout, m_gameTitle,
+        {cards::makeRow(nullptr, m_status), m_translationRowWidget, m_mtoolRow, m_demosaicRow, m_speedRow, m_gameDataRow, hooksRow},
+        content);
     auto *gameRows = gameCard->layout();
-    for (int i = 1; i + 1 < gameRows->count(); i += 2) m_rowSeparators.insert(gameRows->itemAt(i + 1)->widget(), static_cast<QFrame *>(gameRows->itemAt(i)->widget()));
-    for (QWidget *row : {demosaicRow, m_speedRow, hooksRow}) setRowVisible(row, false);
+    for (int i = 1; i + 1 < gameRows->count(); i += 2)
+        m_rowSeparators.insert(gameRows->itemAt(i + 1)->widget(), static_cast<QFrame *>(gameRows->itemAt(i)->widget()));
+    for (QWidget *row : {m_mtoolRow, m_demosaicRow, m_speedRow, m_gameDataRow, hooksRow}) setRowVisible(row, false);
     layout->addSpacing(20);
-    // 「数值修改」：查找 | 成员表 | 选定成员 | 目标值 | 读取 / 写入
+
+    // Card 1：「数值修改」（Unity）或「快捷操作」（WebCdp / RenPy / NativeMemory）
     auto *objectPage = content;
     auto *findWidget = new QWidget(content);
     auto *findRow = new QHBoxLayout(findWidget); findRow->setContentsMargins(0, 0, 0, 0);
@@ -185,8 +282,85 @@ CheatCenterWindow::CheatCenterWindow(QWidget *parent) : QWidget(parent)
     auto *actionRow = new QHBoxLayout(actionWidget); actionRow->setContentsMargins(0, 0, 0, 0);
     actionRow->addStretch(1); actionRow->addWidget(m_read); actionRow->addWidget(m_write); // 读取 / 写入单独一行靠右，目标值占满整行
     m_memberLabel = new QLabel(content); m_valueLabel = new QLabel(content);
-    cards::addGroup(layout, m_valuesTitle, {cards::makeRow(nullptr, findWidget), m_members, cards::makeRow(m_memberLabel, m_member),
-                                            cards::makeRow(m_valueLabel, valueWidget), cards::makeRow(nullptr, actionWidget)}, content);
+
+    // 非 Unity 阵营的极简快捷条（同放 Card 1，保证始终只有 2 张卡片，0 冗余手工表单）
+    m_quickActionsWidget = new QWidget(content);
+    m_quickActionsWidget->setObjectName("universalQuickActions");
+    auto *quickLayout = new QVBoxLayout(m_quickActionsWidget);
+    quickLayout->setContentsMargins(0, 4, 0, 4);
+    quickLayout->setSpacing(8);
+
+    m_rpgQuickWidget = new QWidget(m_quickActionsWidget);
+    m_rpgQuickWidget->setObjectName("rpgQuickActions");
+    auto *rpgLayout = new QVBoxLayout(m_rpgQuickWidget);
+    rpgLayout->setContentsMargins(0, 0, 0, 0);
+    rpgLayout->setSpacing(6);
+    auto *goldRow = new QHBoxLayout;
+    goldRow->setContentsMargins(0, 4, 0, 4);
+    goldRow->setSpacing(12);
+    m_rpgGoldLabel = new QLabel(m_rpgQuickWidget);
+    m_rpgGoldEdit = new QLineEdit(m_rpgQuickWidget);
+    m_rpgGoldEdit->setObjectName("rpgGoldEdit");
+    m_rpgGoldEdit->setPlaceholderText(QStringLiteral("99999"));
+    m_rpgGoldApplyBtn = new QPushButton(m_rpgQuickWidget);
+    m_rpgGoldApplyBtn->setObjectName("rpgGoldApply");
+    m_rpgGoldApplyBtn->setAutoDefault(false);
+    goldRow->addWidget(m_rpgGoldLabel);
+    goldRow->addWidget(m_rpgGoldEdit, 1);
+    goldRow->addWidget(m_rpgGoldApplyBtn);
+    auto *noclipRow = new QHBoxLayout;
+    noclipRow->setContentsMargins(0, 4, 0, 4);
+    noclipRow->setSpacing(0);
+    m_rpgNoclipLabel = new QLabel(m_rpgQuickWidget);
+    m_rpgNoclipSwitch = new SwitchCheckBox(m_rpgQuickWidget);
+    m_rpgNoclipSwitch->setObjectName("rpgNoclipSwitch");
+    noclipRow->addWidget(m_rpgNoclipLabel, 1);
+    noclipRow->addWidget(m_rpgNoclipSwitch);
+    rpgLayout->addLayout(goldRow);
+    rpgLayout->addLayout(noclipRow);
+    m_rpgQuickWidget->hide();
+    quickLayout->addWidget(m_rpgQuickWidget);
+
+    auto *agentRow = new QHBoxLayout;
+    agentRow->setContentsMargins(0, 6, 0, 6);
+    agentRow->setSpacing(12);
+    m_agentQuickHint = new QLabel(m_quickActionsWidget);
+    m_agentQuickHint->setObjectName("agentQuickHint");
+    m_agentQuickHint->setWordWrap(true);
+    Theme::setTone(m_agentQuickHint, "secondary");
+    m_goAgentBtn = new QPushButton(m_quickActionsWidget);
+    m_goAgentBtn->setObjectName("goToAnonAgentBtn");
+    m_goAgentBtn->setProperty("variant", "plain");
+    m_goAgentBtn->setProperty("flushRight", true);
+    m_goAgentBtn->setAutoDefault(false);
+    agentRow->addWidget(m_agentQuickHint, 1);
+    agentRow->addWidget(m_goAgentBtn);
+    quickLayout->addLayout(agentRow);
+    m_quickActionsWidget->hide();
+
+    connect(m_rpgGoldApplyBtn, &QPushButton::clicked, this, [this] {
+        bool ok = false;
+        const qint64 gold = m_rpgGoldEdit->text().trimmed().toLongLong(&ok);
+        if (ok) emit rpgGoldChangeRequested(gold);
+    });
+    connect(m_rpgNoclipSwitch, &QCheckBox::toggled, this, [this](bool on) {
+        emit rpgNoclipToggled(on);
+    });
+    connect(m_goAgentBtn, &QPushButton::clicked, this, [this] {
+        emit openAgentRequested(QString());
+    });
+
+    QWidget *valuesCard = cards::addGroup(
+        layout, m_valuesTitle,
+        {cards::makeRow(nullptr, findWidget), m_members, cards::makeRow(m_memberLabel, m_member),
+         cards::makeRow(m_valueLabel, valueWidget), cards::makeRow(nullptr, actionWidget)},
+        content);
+    auto *valuesLayout = static_cast<QVBoxLayout *>(valuesCard->layout());
+    for (int i = 0; i < valuesLayout->count(); ++i) {
+        if (QWidget *w = valuesLayout->itemAt(i)->widget()) m_unityValuesWidgets << w;
+    }
+    valuesLayout->addWidget(m_quickActionsWidget);
+
     // 卡片下方的脚注：能力摘要、写入结果（空的写入结果仍占一行高，放在最后不留空隙）
     m_evidence = new QLabel(objectPage); m_evidence->setObjectName("writeEvidence"); m_evidence->setWordWrap(true); m_evidence->setTextFormat(Qt::PlainText);
     for (QLabel *note : {m_capabilityStatus, m_evidence}) { Theme::setTone(note, "secondary"); note->setContentsMargins(16, 4, 16, 0); layout->addWidget(note); }
@@ -205,6 +379,12 @@ CheatCenterWindow::CheatCenterWindow(QWidget *parent) : QWidget(parent)
         send("/objects/write", "write", args);
     });
     connect(m_translationPreference, &QCheckBox::toggled, this, [this](bool enabled) {
+        if (m_universalMode) {
+            if (!m_universalTranslationSupported) return;
+            setTranslationWord(enabled ? On : Off);
+            emit universalTranslationToggled(enabled);
+            return;
+        }
         if (!m_client->isConnected() || m_translationNotDeployed) return; // 停用（未部署）时被拨也不发偏好、不启动代理
         setTranslationWord(Checking);
         emit translationPreferenceChanged(enabled, m_client->session().sessionId); // 携带本控制台绑定的会话；主窗口在代理就绪后回调 sendTranslationSet
@@ -240,8 +420,35 @@ void CheatCenterWindow::clearObjectView()
     clearSelection(); QSignalBlocker blocker(m_candidates); m_candidates->clear(); m_candidates->setEnabled(false);
     m_pending.clear();
 }
+void CheatCenterWindow::applyCardMode(bool universalNonUnity)
+{
+    for (QWidget *w : m_unityValuesWidgets) w->setVisible(!universalNonUnity);
+    m_capabilityStatus->setVisible(!universalNonUnity);
+    m_evidence->setVisible(!universalNonUnity);
+    m_quickActionsWidget->setVisible(universalNonUnity);
+    const bool isRpgWeb = universalNonUnity
+        && (m_activeProfile.kind == engine::EngineKind::RpgMakerMv
+            || m_activeProfile.kind == engine::EngineKind::RpgMakerMz);
+    m_rpgQuickWidget->setVisible(isRpgWeb);
+    const bool zh = m_lang == 1;
+    m_valuesTitle->setText(universalNonUnity
+        ? (zh ? QStringLiteral("快捷操作") : QStringLiteral("Quick actions"))
+        : (zh ? QStringLiteral("数值修改") : QStringLiteral("Values")));
+}
 void CheatCenterWindow::openSession(const GameSession &session)
 {
+    m_universalMode = false;
+    m_universalPid = session.pid;
+    m_universalTranslationSupported = true;
+    m_universalBridgeConnected = false;
+    m_activeProfile = {};
+    m_activeProfile.family = engine::RuntimeFamily::Unity;
+    applyCardMode(false);
+    setRowVisible(m_translationRowWidget, true);
+    setRowVisible(m_mtoolRow, !m_gameDir.isEmpty());
+    setSpeedModeInfo(QStringLiteral("原生调速 (Unity Time.timeScale)"),
+                     QStringLiteral("Native speed (Unity Time.timeScale)"),
+                     true, "secondary");
     clearObjectView(); m_client->openSession(session); m_capabilities = {};
     m_capabilityStatus->clear(); m_status->setText(QString("PID %1 · %2 · %3").arg(session.pid).arg(session.runtime, consoleui::text(m_lang, "读取能力中", "Reading capabilities")));
     m_lastTranslationState = {}; m_translationRecheck = false; m_translationError.clear(); setTranslationWord(Checking);
@@ -251,13 +458,205 @@ void CheatCenterWindow::openSession(const GameSession &session)
     setRowVisible(m_speedRow, false); m_client->request("/time/scale", "GET"); // 显示游戏实际倍率，不假定 1×
     refreshDemosaicStatus(); m_demosaicTimer->start();
 }
+void CheatCenterWindow::openUniversalSession(const engine::EngineProfile &profile,
+                                             qint64 pid,
+                                             bool translationSupported,
+                                             bool bridgeConnected)
+{
+    m_demosaicTimer->stop();
+    m_client->cancelSession();
+    m_capabilities = {};
+    clearObjectView();
+
+    m_activeProfile = profile;
+    m_universalPid = pid;
+    m_universalTranslationSupported = translationSupported;
+    m_universalBridgeConnected = bridgeConnected;
+    m_gameDir = profile.gameDir;
+
+    const bool nonUnity = (profile.family != engine::RuntimeFamily::Unity);
+    m_universalMode = nonUnity;
+    applyCardMode(nonUnity);
+
+    setRowVisible(m_translationRowWidget, translationSupported);
+    setRowVisible(m_mtoolRow, translationSupported);
+    m_translationNotDeployed = !translationSupported;
+    m_translationPreference->setEnabled(translationSupported);
+    if (translationSupported) {
+        setTranslationWord(bridgeConnected ? On : Checking);
+    } else {
+        setTranslationWord(NotConnected);
+    }
+
+    setRowVisible(m_demosaicRow, true);
+    if (nonUnity) {
+        if (profile.supportsDemosaic) {
+            m_demosaicStatus->setText(consoleui::text(m_lang, "支持无损遮罩去码", "Lossless overlay demosaic"));
+            Theme::setTone(m_demosaicStatus, "secondary");
+        } else {
+            m_demosaicStatus->setText(consoleui::text(m_lang, "可由 AnonAgent 诊断", "Diagnosable via AnonAgent"));
+            Theme::setTone(m_demosaicStatus, "secondary");
+        }
+        m_demosaicStatus->setToolTip(QString());
+    } else {
+        refreshDemosaicStatus();
+    }
+
+    setSpeed(100, false);
+    if (profile.family == engine::RuntimeFamily::WebCdp || profile.family == engine::RuntimeFamily::RenPy) {
+        setSpeedModeInfo(QStringLiteral("原生调速"), QStringLiteral("Native speed"), true,
+                         bridgeConnected ? "success" : "secondary");
+    } else if (profile.family == engine::RuntimeFamily::NativeMemory) {
+        if (profile.hasAntiCheat) {
+            setSpeedModeInfo(QStringLiteral("反作弊保护：禁用调速"),
+                             QStringLiteral("Anti-cheat protection: speed disabled"),
+                             false, "warning");
+        } else {
+            setSpeedModeInfo(QStringLiteral("按需 Speedhack（1× 零注入）"),
+                             QStringLiteral("On-demand Speedhack (0 injection at 1×)"),
+                             true, "secondary");
+        }
+    } else {
+        setSpeedModeInfo(QStringLiteral("原生调速"), QStringLiteral("Native speed"), true, "secondary");
+    }
+    setRowVisible(m_speedRow, true);
+    emit speedControlChanged(m_speedEnabled);
+    setRowVisible(m_hooksStatus->parentWidget(), false);
+    setRowVisible(m_gameDataRow, !m_gameDataSummary.isEmpty());
+    refreshUniversalHeader();
+    refreshMToolLabel();
+    {
+        QSignalBlocker b(m_rpgNoclipSwitch);
+        m_rpgNoclipSwitch->setChecked(false);
+    }
+    m_rpgGoldEdit->clear();
+}
+void CheatCenterWindow::refreshUniversalHeader()
+{
+    if (!m_universalMode) return;
+    const QString eng = m_activeProfile.displayName.isEmpty()
+        ? engine::familyDisplayName(m_activeProfile.family, m_lang)
+        : m_activeProfile.displayName;
+    QString stateStr;
+    if (m_activeProfile.family == engine::RuntimeFamily::NativeMemory) {
+        stateStr = consoleui::text(m_lang, "原生进程已附着", "Native process attached");
+    } else if (m_universalBridgeConnected) {
+        stateStr = consoleui::text(m_lang, "桥接已连接", "Bridge connected");
+    } else {
+        stateStr = consoleui::text(m_lang, "桥接连接中…", "Connecting bridge…");
+    }
+    m_status->setText(QStringLiteral("PID %1 · %2 · %3").arg(m_universalPid).arg(eng, stateStr));
+}
+void CheatCenterWindow::setUniversalTranslationState(bool enabled, bool active)
+{
+    if (!m_universalMode) return;
+    {
+        QSignalBlocker b(m_translationPreference);
+        m_translationPreference->setChecked(enabled);
+    }
+    setTranslationWord(enabled ? (active ? On : Checking) : Off);
+}
+void CheatCenterWindow::setUniversalBridgeConnected(bool connected)
+{
+    if (!m_universalMode) return;
+    m_universalBridgeConnected = connected;
+    refreshUniversalHeader();
+    if (m_activeProfile.family == engine::RuntimeFamily::WebCdp || m_activeProfile.family == engine::RuntimeFamily::RenPy) {
+        setSpeedModeInfo(QStringLiteral("原生调速"), QStringLiteral("Native speed"), true,
+                         connected ? "success" : "secondary");
+    }
+    if (m_universalTranslationSupported) {
+        setTranslationWord(m_translationPreference->isChecked() ? (connected ? On : Checking) : Off);
+    }
+}
+void CheatCenterWindow::setSpeedModeInfo(const QString &zhBadge, const QString &enBadge, bool speedEnabled, const char *tone)
+{
+    m_speedBadgeZh = zhBadge;
+    m_speedBadgeEn = enBadge;
+    m_speedBadgeTone = tone ? tone : "secondary";
+    m_speedEnabled = speedEnabled;
+    m_speedSlider->setEnabled(speedEnabled);
+    for (auto *btn : m_speedPresets) btn->setEnabled(speedEnabled);
+    refreshSpeedModeLabel();
+}
+void CheatCenterWindow::refreshSpeedModeLabel()
+{
+    const QString text = (m_lang == 1) ? m_speedBadgeZh : m_speedBadgeEn;
+    m_speedModeBadge->setText(text);
+    Theme::setTone(m_speedModeBadge, m_speedBadgeTone);
+    m_speedModeBadge->setVisible(!text.isEmpty());
+}
+void CheatCenterWindow::setMToolStatus(int fileCount, quint64 entryCount, quint64 recordedCount, bool recordingEnabled)
+{
+    m_mtoolFileCount = fileCount;
+    m_mtoolEntryCount = entryCount;
+    m_mtoolRecordedCount = recordedCount;
+    m_mtoolRecordingEnabled = recordingEnabled;
+    {
+        QSignalBlocker b(m_mtoolRecordCheck);
+        m_mtoolRecordCheck->setChecked(recordingEnabled);
+    }
+    refreshMToolLabel();
+}
+void CheatCenterWindow::refreshMToolLabel()
+{
+    const bool zh = (m_lang == 1);
+    QString text;
+    const char *tone = "secondary";
+    if (m_mtoolEntryCount > 0 && m_mtoolRecordedCount > 0) {
+        text = zh
+            ? QStringLiteral("已加载 %1 条 · 已录制 %2 条").arg(m_mtoolEntryCount).arg(m_mtoolRecordedCount)
+            : QStringLiteral("%1 loaded · %2 recorded").arg(m_mtoolEntryCount).arg(m_mtoolRecordedCount);
+        tone = "success";
+    } else if (m_mtoolEntryCount > 0) {
+        text = zh
+            ? QStringLiteral("已加载 %1 条").arg(m_mtoolEntryCount)
+            : QStringLiteral("%1 entries loaded").arg(m_mtoolEntryCount);
+        tone = "success";
+    } else if (m_mtoolRecordedCount > 0) {
+        text = zh
+            ? QStringLiteral("已录制 %1 条").arg(m_mtoolRecordedCount)
+            : QStringLiteral("%1 entries recorded").arg(m_mtoolRecordedCount);
+        tone = "success";
+    } else if (m_mtoolFileCount > 0) {
+        text = zh
+            ? QStringLiteral("已绑定 %1 个文件（加载中…）").arg(m_mtoolFileCount)
+            : QStringLiteral("%1 file(s) bound (loading…)").arg(m_mtoolFileCount);
+    } else {
+        text = zh ? QStringLiteral("未导入") : QStringLiteral("Not imported");
+    }
+    m_mtoolStatus->setText(text);
+    Theme::setTone(m_mtoolStatus, tone);
+    m_mtoolClearBtn->setEnabled(m_mtoolFileCount > 0 || m_mtoolEntryCount > 0);
+    m_mtoolExportBtn->setEnabled(m_mtoolEntryCount > 0 || m_mtoolRecordedCount > 0);
+}
+void CheatCenterWindow::setGameDataSummary(const QString &summary)
+{
+    m_gameDataSummary = summary.trimmed();
+    m_gameDataStatus->setText(m_gameDataSummary);
+    setRowVisible(m_gameDataRow, !m_gameDataSummary.isEmpty());
+}
 void CheatCenterWindow::closeSession(const QString &reason)
 {
     m_demosaicTimer->stop();
     // 换选游戏/等待握手时游戏仍在运行：趁桥还在，尽力把游戏恢复 1×（发后不管，不受 cancelSession 中止）
-    m_client->sendControl(m_client->session(), "/time/scale", {{"multiplier", 1}});
-    m_client->sendControl(m_client->session(), "/hooks/clear", {});   // Ruling 27：钩子同样尽力撤销（桥关闭时也会自行撤销）
-    setSpeed(100, false); setRowVisible(m_speedRow, false); setRowVisible(m_hooksStatus->parentWidget(), false);
+    if (!m_universalMode) {
+        m_client->sendControl(m_client->session(), "/time/scale", {{"multiplier", 1}});
+        m_client->sendControl(m_client->session(), "/hooks/clear", {});   // Ruling 27：钩子同样尽力撤销（桥关闭时也会自行撤销）
+    }
+    m_universalMode = false;
+    m_universalTranslationSupported = false;
+    m_universalBridgeConnected = false;
+    m_universalPid = 0;
+    m_activeProfile = {};
+    applyCardMode(false);
+    setSpeedModeInfo(QString(), QString(), true, "secondary");
+    setSpeed(100, false);
+    setRowVisible(m_translationRowWidget, true);
+    setRowVisible(m_mtoolRow, false);
+    setRowVisible(m_speedRow, false);
+    setRowVisible(m_gameDataRow, false);
+    setRowVisible(m_hooksStatus->parentWidget(), false);
     m_client->cancelSession(); m_capabilities = {}; clearObjectView();
     m_capabilityStatus->clear(); m_status->setText(consoleui::text(m_lang, "游戏控制连接已断开", "Game control disconnected")); m_status->setToolTip(reason); setTranslationWord(NotConnected); updateObjectControls();
     m_translationNotDeployed = false;
@@ -479,18 +878,37 @@ void CheatCenterWindow::updateLanguage(int lang)
     m_lang = lang;
     const bool zh = lang == 1;
     setWindowTitle(zh ? QStringLiteral("anonGameTools 游戏控制台") : QStringLiteral("anonGameTools Game Console"));
-    m_status->setText(m_client->isConnected()
-        ? QStringLiteral("PID %1 · %2 · %3").arg(m_client->session().pid).arg(m_client->session().runtime, zh ? QStringLiteral("控制已连接") : QStringLiteral("Control connected"))
-        : (zh ? QStringLiteral("游戏未连接") : QStringLiteral("Game disconnected")));
+    if (m_universalMode) {
+        refreshUniversalHeader();
+    } else {
+        m_status->setText(m_client->isConnected()
+            ? QStringLiteral("PID %1 · %2 · %3").arg(m_client->session().pid).arg(m_client->session().runtime, zh ? QStringLiteral("控制已连接") : QStringLiteral("Control connected"))
+            : (zh ? QStringLiteral("游戏未连接") : QStringLiteral("Game disconnected")));
+    }
     m_translationTitle->setText(zh ? QStringLiteral("启用翻译（当前游戏）") : QStringLiteral("Enable live translation (current game)"));
     m_translationPreference->setAccessibleName(m_translationTitle->text());
     setTranslationWord(m_translationWord);
+    m_mtoolTitle->setText(zh ? QStringLiteral("MTool JSON 词典") : QStringLiteral("MTool JSON dictionary"));
+    m_mtoolImportBtn->setText(zh ? QStringLiteral("导入 JSON") : QStringLiteral("Import JSON"));
+    m_mtoolRecordCheck->setText(zh ? QStringLiteral("实时录制 JSON") : QStringLiteral("Record JSON"));
+    m_mtoolExportBtn->setText(zh ? QStringLiteral("导出 JSON") : QStringLiteral("Export JSON"));
+    m_mtoolClearBtn->setText(zh ? QStringLiteral("清空词典") : QStringLiteral("Clear"));
+    refreshMToolLabel();
     m_demosaicTitle->setText(zh ? QStringLiteral("去马赛克") : QStringLiteral("Demosaic"));
+    m_demosaicAgentBtn->setText(zh ? QStringLiteral("让 AnonAgent 诊断去码") : QStringLiteral("Ask AnonAgent"));
     m_speedTitle->setText(zh ? QStringLiteral("游戏速度") : QStringLiteral("Game speed"));
     m_speedSlider->setAccessibleName(m_speedTitle->text());
     m_speedRow->setToolTip(zh ? QStringLiteral("Ctrl+Alt+↑ / ↓ 切换档位 · Ctrl+Alt+0 恢复 1×")
                               : QStringLiteral("Ctrl+Alt+↑ / ↓ switch presets · Ctrl+Alt+0 resets to 1×"));
-    refreshDemosaicStatus();
+    refreshSpeedModeLabel();
+    m_gameDataTitle->setText(zh ? QStringLiteral("预解析索引") : QStringLiteral("Pre-parsed index"));
+    if (m_universalMode) {
+        m_demosaicStatus->setText(m_activeProfile.supportsDemosaic
+            ? consoleui::text(m_lang, "支持无损遮罩去码", "Lossless overlay demosaic")
+            : consoleui::text(m_lang, "可由 AnonAgent 诊断", "Diagnosable via AnonAgent"));
+    } else {
+        refreshDemosaicStatus();
+    }
     m_find->setText(zh ? QStringLiteral("查找") : QStringLiteral("Find"));
     m_read->setText(zh ? QStringLiteral("读取") : QStringLiteral("Read"));
     m_write->setText(zh ? QStringLiteral("写入并读回") : QStringLiteral("Write and verify"));
@@ -502,7 +920,16 @@ void CheatCenterWindow::updateLanguage(int lang)
     m_evidence->clear(); // 结果行只存渲染好的文字：切语言时清空，不留另一种语言的旧提示
     m_candidatesLabel->setText(zh ? QStringLiteral("候选对象") : QStringLiteral("Candidates"));
     m_gameTitle->setText(zh ? QStringLiteral("游戏") : QStringLiteral("Game"));
-    m_valuesTitle->setText(zh ? QStringLiteral("数值修改") : QStringLiteral("Values"));
+    m_valuesTitle->setText(m_universalMode
+        ? (zh ? QStringLiteral("快捷操作") : QStringLiteral("Quick actions"))
+        : (zh ? QStringLiteral("数值修改") : QStringLiteral("Values")));
+    m_rpgGoldLabel->setText(zh ? QStringLiteral("金币") : QStringLiteral("Gold"));
+    m_rpgGoldApplyBtn->setText(zh ? QStringLiteral("应用") : QStringLiteral("Apply"));
+    m_rpgNoclipLabel->setText(zh ? QStringLiteral("穿墙模式") : QStringLiteral("Noclip"));
+    m_agentQuickHint->setText(zh
+        ? QStringLiteral("复杂数值查找、剧情开关与进阶修改请交由 AnonAgent 处理。")
+        : QStringLiteral("Use AnonAgent for complex value searches, story flags, and advanced edits."));
+    m_goAgentBtn->setText(zh ? QStringLiteral("前往 AnonAgent") : QStringLiteral("Open AnonAgent"));
     m_memberLabel->setText(zh ? QStringLiteral("选定成员 / 路径") : QStringLiteral("Member / path"));
     m_valueLabel->setText(zh ? QStringLiteral("目标值") : QStringLiteral("Target value"));
     for (QLabel *label : {m_memberLabel, m_valueLabel}) label->setMinimumWidth(0); // 两行标签等宽：输入框左缘对齐（原表单布局的标签列）
@@ -517,12 +944,15 @@ void CheatCenterWindow::setGameDirectory(const QString &gameDir)
 {
     m_gameDir = gameDir;
     m_demosaicScan = {};
-    refreshDemosaicStatus();
+    if (!m_universalMode) {
+        refreshDemosaicStatus();
+    }
 }
 void CheatCenterWindow::refreshDemosaicStatus()
 {
+    if (m_universalMode) return;
     if (m_client->isConnected()) m_client->request("/hooks", "GET");
-    setRowVisible(m_demosaicStatus->parentWidget(), !m_gameDir.isEmpty());
+    setRowVisible(m_demosaicRow, !m_gameDir.isEmpty());
     if (m_gameDir.isEmpty()) return;
     deployment::scanDemosaicLog(m_gameDir, m_demosaicScan);
     m_demosaicStatus->setText(deployment::demosaicStatusText(m_demosaicScan, deployment::isDemosaicDeployed(m_gameDir), m_lang));
@@ -534,16 +964,30 @@ void CheatCenterWindow::setSpeed(int hundredths, bool post)
     { QSignalBlocker blocker(m_speedSlider); m_speedSlider->setValue(hundredths); }
     m_speedValue->setText(QString::number(hundredths / 100.0, 'f', hundredths % 10 ? 2 : 1) + QStringLiteral("×"));
     for (auto *button : m_speedPresets) button->setChecked(button->property("speed").toInt() == hundredths);
-    if (post) m_client->request("/time/scale", "POST", {{"multiplier", hundredths / 100.0}});
+    if (post) {
+        const double mult = hundredths / 100.0;
+        if (m_universalMode) {
+            if (m_speedEnabled) emit universalSpeedRequested(mult);
+        } else {
+            m_client->request("/time/scale", "POST", {{"multiplier", mult}});
+        }
+    }
 }
 void CheatCenterWindow::stepSpeed(int direction)
 {
-    if (m_speedRow->isHidden()) return; // 无 timeScale 能力
+    if (m_speedRow->isHidden() || !m_speedEnabled) return; // 无 timeScale 能力或反作弊禁用
     const int current = m_speedSlider->value();
     int target = direction == 0 ? 100 : current;
     if (direction > 0) for (const int preset : kSpeedPresets) if (preset > current) { target = preset; break; }
     if (direction < 0) for (const int preset : kSpeedPresets) if (preset < current) target = preset;
     setSpeed(target, true);
+}
+void CheatCenterWindow::syncSpeedDisplay(double multiplier)
+{
+    const int hundredths = qBound(m_speedSlider ? m_speedSlider->minimum() : 10,
+                                  qRound(multiplier * 100.0),
+                                  m_speedSlider ? m_speedSlider->maximum() : 1000);
+    setSpeed(hundredths, false);
 }
 bool CheatCenterWindow::isSessionConnected() const { return m_client->isConnected(); }
 void CheatCenterWindow::setRowVisible(QWidget *row, bool visible)

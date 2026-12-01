@@ -2,7 +2,7 @@
 
 <h1>anonGameTools</h1>
 
-<p><b>Translation, plugins and chat-driven tweaks for Unity games</b></p>
+<p><b>Translation, plugins and chat-driven tweaks for single-player games</b></p>
 
 <p><a href="README.md">简体中文</a> · <b>English</b></p>
 
@@ -13,14 +13,14 @@
 
 </div>
 
-Drop a game's exe in, tick what you want, press Launch game: BepInEx, live LLM translation, demosaic and cheat tools are installed in one go.
-Want god mode, a puzzle answer or better drop rates? Just ask the Unity Agent.
+Drop a game file (`.exe` / `.html`) in, tick what you want, press Launch game: automatically detects Unity, Web / RPG Maker, Ren'Py, and Native Memory modes — setting up BepInEx, live LLM translation, demosaic, and cheat tools in one go.
+Want god mode, a puzzle answer or better drop rates? Just ask AnonAgent.
 
 ## Download
 
 Get it from [Releases](https://github.com/bingjuu/anonGameTools/releases). Both packages contain the same program; pick one:
 
-| | Portable `anonGameTools-windows-x64-v1.1.0.zip` | Installer `anonGameTools-Setup-1.1.0.exe` |
+| | Portable `anonGameTools-windows-x64-v1.2.0.zip` | Installer `anonGameTools-Setup-1.2.0.exe` |
 |---|---|---|
 | How | Unzip to any writable folder and run `anonGameTools.exe` | Run it; no admin rights needed, installs to `%LOCALAPPDATA%\Programs\anonGameTools` by default |
 | Best for | A USB stick, a folder of your choice, no registry entries | A Start menu entry and uninstalling from Apps & features |
@@ -34,7 +34,7 @@ Either way, Settings → General → About → Check for updates upgrades in pla
 - Unity games (Mono or IL2CPP, 32 or 64 bit, including Unity 6000.6 v108 compatibility) as well as Web / RPG Maker MV & MZ / Twine HTML / Ren'Py / Native Memory (Godot, Unreal, KiriKiri, WOLF, GameMaker, etc.) games
 - An LLM endpoint for translation and the conversational Agent (cloud service or built-in local model)
 
-## Unity Agent
+## AnonAgent
 
 Ask in plain words and it looks into the running game and changes it for you. With no game running it can still drive anonGameTools itself: pick components, change settings, launch the game, read the run log.
 
@@ -74,11 +74,13 @@ Ask in plain words and it looks into the running game and changes it for you. Wi
 
 ## Features
 
-- **Multi-engine native support (new in v1.1.0)**: unified 20+ engine fingerprint detector and launcher. Alongside Unity (with Unity 6000.6 MetadataVer 108 compatibility and a native IL2CPP C API runtime), adds Web/Chromium CDP bridging (RPG Maker MV/MZ, Twine/SugarCube HTML, TyranoBuilder, Electron), Ren'Py 7/8 lightweight bridging, and a native C++ memory & hardware-breakpoint code-patching engine (covering Godot, Unreal, KiriKiri, WOLF, GameMaker, and more).
+- **Multi-engine native support**: unified 20+ engine fingerprint detector and launcher covering Unity (with Unity 6000.6 MetadataVer 108 compatibility and a native IL2CPP C API runtime), Web/Chromium CDP bridging (RPG Maker MV/MZ, Twine/SugarCube HTML, TyranoBuilder, Electron), Ren'Py 7/8 lightweight bridging, and a native C++ memory & hardware-breakpoint code-patching engine (Godot, Unreal, KiriKiri, WOLF, GameMaker, and more).
+- **Unified 4-faction Control Panel & universal speed control (new in v1.2.0)**: unified live control panel across Unity, Web, Ren'Py, and Native engines with instant demosaic and translation toggles, native-first speed control (including legacy NW.js fallback), and on-demand x64/x86 MinHook Speedhack.
+- **MTool JSON translation store & host-side GameDataIndex (new in v1.2.0)**: streaming `ManualTransFile.json` import, 0ms translation interception, O(1) live NDJSON recording/export, and XUAT sync; automatic host-side pre-parsing for RPG Maker MV/MZ, Ruby Marshal/RGSS, Twine, Tyrano/ASAR, and WOLF databases exposed to AnonAgent via `query_game_database`.
 - **One-click inject & low-overhead FPS mode**: detects Mono / IL2CPP, hides the BepInEx console window by default, and makes RuntimeUnityEditor optional (off by default) to eliminate baseline per-frame overhead. On an IL2CPP game's first launch it generates interop assemblies and restarts automatically.
-- **Live LLM translation**: XUnity.AutoTranslator talks to your own model through Chat Completions, Responses, Anthropic Messages or Gemini, with streaming, plus a glossary, an in-game dictionary and a CJK font setting.
-- **Demosaic**: pick the modules you want, on Mono and IL2CPP.
-- **Cheat tools**: RuntimeUnityEditor plus a built-in control page for game speed (Ctrl+Alt+↑ / ↓ switch presets, Ctrl+Alt+0 back to 1×), finding and editing objects, and switching translation on or off in the running game. With the Unity Agent you also get the classic cheats:
+- **Live LLM translation**: XUnity.AutoTranslator and multi-engine translation server connect to your own model through Chat Completions, Responses, Anthropic Messages or Gemini, with streaming, plus a glossary, an in-game dictionary and a CJK font setting.
+- **Zero-false-positive multi-engine demosaic**: module-level control across Unity (Mono / IL2CPP / SafeRendererDemosaic), Web / RPG Maker MV & MZ (with picture-layer scanning, undo, and persistence), and Ren'Py overlay demosaic.
+- **Cheat tools**: RuntimeUnityEditor plus a built-in control page for game speed (Ctrl+Alt+↑ / ↓ switch presets, Ctrl+Alt+0 back to 1×), finding and editing objects, and switching translation on or off in the running game. With AnonAgent you also get the classic cheats:
   - **God mode**: hook the damage method so it is skipped
   - **Change HP, attack 999**: find the character object and change the values
   - **Walk through walls**: can be tried by turning off the character's collider or teleporting the character past the wall; whether it works depends on the game
@@ -114,7 +116,7 @@ Non-Unity games (RPG Maker MV/MZ, Twine/HTML, Ren'Py, Godot, Unreal, KiriKiri, e
 The tool writes BepInEx's `winhttp.dll` loader and plugins into the game folder, creates directory junctions, downloads components and runs a PowerShell script for in-app updates, and the program is not code-signed, so some scanners may flag it. Only download from this project's Releases and check the SHA256; if needed, exclude the program and game folders, or build from source yourself.
 
 **Which model can I use? Does a local one work?**
-Anything that speaks one of the four API formats above, cloud or local (for example a local Sakura model). Translation and the Unity Agent can use different models. The Agent needs a model with tool calling (function calling).
+Anything that speaks one of the four API formats above, cloud or local (for example a local Sakura model). Translation and AnonAgent can use different models. The Agent needs a model with tool calling (function calling).
 
 **Why does the first deployment need the internet?**
 The package carries no game-side components; BepInEx, XUAT, the demosaic plugins and the rest are downloaded from their official locations (GitHub, builds.bepinex.dev) the first time they are needed. If that is blocked, set a proxy in Settings → General → Network.

@@ -7,6 +7,8 @@
 #include "LoadingOverlay.h"
 #include "LocalModelServer.h"
 #include "TranslationServer.h"
+#include <atomic>
+#include <memory>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QLabel>
@@ -29,7 +31,10 @@ class CheatCenterWindow;
 class CollapsibleSection;
 class GameLauncherWidget;
 class GameSessionCoordinator;
+class MToolDictionary;
+class MToolTranslationStore;
 class MemoryCheatEngine;
+class NativeSpeedhack;
 class QScrollArea;
 class QStackedWidget;
 class QTabWidget;
@@ -39,6 +44,10 @@ class RenPyBridge;
 class SwitchCheckBox;
 class UpdateChecker;
 class WebCdpBridge;
+namespace gamedata {
+class GameDataIndex;
+struct GameDatabase;
+}
 
 class MainWindow : public QMainWindow
 {
@@ -52,6 +61,9 @@ public:
     [[nodiscard]] LocalModelServer *localModelServer() const { return m_localModel; }
     [[nodiscard]] WebCdpBridge *webCdpBridge() const { return m_webCdpBridge; }
     [[nodiscard]] RenPyBridge *renPyBridge() const { return m_renPyBridge; }
+    [[nodiscard]] MToolTranslationStore *mtoolStore() const { return m_mtoolStore; }
+    [[nodiscard]] NativeSpeedhack *nativeSpeedhack() const { return m_nativeSpeedhack; }
+    [[nodiscard]] gamedata::GameDataIndex *gameDataIndex() const { return m_gameDataIndex; }
     void setUpdateBaseUrl(const QString &url); // 测试注入更新检查地址
     // 当前界面上的全部设置（界面没有的键取 config.ini 现值）
     AppConfig getUiConfig() const;
@@ -103,6 +115,16 @@ private:
     void buildGeneralSection(QVBoxLayout *contentLayout);
     QWidget *buildLogTab(QTabWidget *tabs);
     void wireSessionSignals();
+    CheatCenterWindow *ensureCheatCenter();
+    void handleMToolImport(const QString &gameDir);
+    void handleMToolClear(const QString &gameDir);
+    void handleMToolExport(const QString &gameDir);
+    void handleMToolRecordingToggled(const QString &gameDir, bool enabled);
+    void syncMToolStatusUi();
+    void syncGameDataStatusUi();
+    bool applyUniversalSpeed(double multiplier, QString *errorOut = nullptr, bool showUiToast = true);
+    void applyUniversalTranslation(bool enabled);
+    void restoreNonUnitySpeedSync();
     bool launchNonUnityGame(const engine::EngineProfile &profile,
                             bool translationEnabled,
                             bool demosaicEnabled,
@@ -110,6 +132,7 @@ private:
                             QString *errZh,
                             QString *errEn);
     void cleanupWebCdpSession();
+    void activateWebCdpNativeSpeedFallback(qint64 pid, const engine::EngineProfile &profile);
     void cleanupRenPySession();
     void wireLiveConfigPush();
     void setSpeedHotkeys(bool enabled); // Ruling 24：会话打开期间注册 Ctrl+Alt+↑/↓/0，失败静默
@@ -146,11 +169,22 @@ private:
     TranslationServer *server = nullptr;
     LocalModelServer *m_localModel = nullptr;
     GameSessionCoordinator *m_sessions = nullptr;
+    MToolTranslationStore *m_mtoolStore = nullptr;
+    NativeSpeedhack *m_nativeSpeedhack = nullptr;
+    gamedata::GameDataIndex *m_gameDataIndex = nullptr;
+    std::shared_ptr<const gamedata::GameDatabase> m_activeGameDatabase;
+    QString m_gameDataTargetKey;
+    QString m_gameDataInFlightKey;
+    std::shared_ptr<MToolDictionary> m_activeMToolDict;
+    QString m_mtoolGameDir;
+    quint64 m_mtoolEntryCount = 0;
+    qint64 m_activeNonUnityPid = 0;
     MemoryCheatEngine *m_memCheat = nullptr;
     WebCdpBridge *m_webCdpBridge = nullptr;
     QString m_webCdpPatchedGameDir;
     QString m_webCdpPatchedBackup;
     quint64 m_webCdpLaunchGen = 0;
+    bool m_webCdpSpeedFallbackNative = false;
     RenPyBridge *m_renPyBridge = nullptr;
     QString m_renPyGameDir;
     QString m_renPyHandshakePath;
@@ -172,7 +206,7 @@ private:
     GameLauncherWidget *m_launcher = nullptr;
     CheatCenterWindow *m_cheatCenter = nullptr;
     bool m_launchTranslation = false, m_launchXuat = true; // 最近一次启动的翻译初值 / 是否启用了 XUAT（控制台开关据此初始化）
-    AgentPage *m_agentPage = nullptr;        // 「Unity Agent」标签：建窗时创建一次，跨游戏会话保留
+    AgentPage *m_agentPage = nullptr;        // 「AnonAgent」标签：建窗时创建一次，跨游戏会话保留
     QStackedWidget *m_launchStack = nullptr; // 「启动」标签：0 = 启动器滚动区，握手后为游戏控制台（此时标签读「控制」）
     QScrollArea *m_launcherScroll = nullptr;
     engine::EngineProfile m_activeEngineProfile;
@@ -253,7 +287,7 @@ private:
     QSpinBox *concSpin = nullptr; // XUAT 并发请求数
     QLabel *lblBatchLines = nullptr;
     QSpinBox *batchSpin = nullptr; // 每请求打包行数
-    SwitchCheckBox *m_streamSwitch = nullptr; // 「流式传输」：翻译、Unity Agent 与测试按钮共用
+    SwitchCheckBox *m_streamSwitch = nullptr; // 「流式传输」：翻译、AnonAgent 与测试按钮共用
 
     // —— 翻译分组：提示词 ——
     QLabel *lblSysPrompt = nullptr;
@@ -285,7 +319,7 @@ private:
     QCheckBox *chkAdminFont = nullptr; // 只读状态勾：已获管理员权限/内置字体已装入系统
     void updateFontAdminState();
 
-    // —— Unity Agent 分组 ——
+    // —— AnonAgent 分组 ——
     CollapsibleSection *m_agentSettings = nullptr;
     QLabel *m_grpAgentApi = nullptr, *m_grpAgentParams = nullptr; // 模型接口 / 请求参数
     QLabel *m_agentLabels[7] = {}; // 地址 / 密钥 / 模型 / 上下文窗口 / 温度 / 超时 / 接口格式

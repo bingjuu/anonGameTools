@@ -1,4 +1,4 @@
-// MainWindow 设置页：滚动区、翻译分组、Unity Agent 分组、外观/关于/操作行，以及全窗口的中英文案表
+// MainWindow 设置页：滚动区、翻译分组、AnonAgent 分组、外观/关于/操作行，以及全窗口的中英文案表
 #include "MainWindow.h"
 #include "AgentPage.h"
 #include "AppVersion.h"
@@ -228,7 +228,7 @@ void MainWindow::buildTranslationSection(QVBoxLayout *contentLayout)
     connect(plainButton(fetchModelBtn), &QPushButton::clicked, this, [this] {
         fetchModelList(llm::formatFromKey(m_apiFormatCombo->currentData().toString()), apiAddressCombo->currentText(), apiKeyEdit->text(), modelCombo, fetchLoadingOverlay);
     });
-    connect(plainButton(testBtn), &QPushButton::clicked, this, &MainWindow::testCurrentEndpoint); // 「测试」紧随「拉取列表」（同 Unity Agent 模型行）
+    connect(plainButton(testBtn), &QPushButton::clicked, this, &MainWindow::testCurrentEndpoint); // 「测试」紧随「拉取列表」（同 AnonAgent 模型行）
     testBtn->setObjectName("testConfig");
     modelCombo = new QComboBox(this);
     modelCombo->setEditable(true); modelCombo->setMinimumHeight(28); // 可手填，也可点「获取模型」填入列表；与地址栏同高
@@ -443,7 +443,7 @@ void MainWindow::buildAgentSection(QVBoxLayout *contentLayout)
         spin->setSingleStep(0.1);
         return spin;
     };
-    m_agentSettings = new CollapsibleSection("agentSettings", tr("Unity Agent 设置"), pageContent);
+    m_agentSettings = new CollapsibleSection("agentSettings", tr("AnonAgent 设置"), pageContent);
     QVBoxLayout *groups = groupsLayout(m_agentSettings);
     QWidget *agentCard = m_agentSettings->content();
     m_agentAddress = lineEdit(agentCard, "agentApiAddress");
@@ -731,7 +731,7 @@ void MainWindow::applyLanguage()
     };
     setWindowTitle(QStringLiteral("anonGameTools"));
     m_tabs->setTabText(0, m_launchStack->currentWidget() == m_cheatCenter ? t("控制", "Control") : t("启动", "Launch"));
-    m_tabs->setTabText(1, QStringLiteral("Unity Agent"));
+    m_tabs->setTabText(1, QStringLiteral("AnonAgent"));
     m_tabs->setTabText(2, t("设置", "Settings"));
     m_tabs->setTabText(3, t("运行日志", "Log"));
     m_launcher->setLanguage(m_currentLang);
@@ -739,7 +739,7 @@ void MainWindow::applyLanguage()
 
     // 设置页：分组标题
     m_translationSettings->setTitle(t("翻译模型与提示词", "Translation model & prompt"));
-    m_agentSettings->setTitle(t("Unity Agent 设置", "Unity Agent settings"));
+    m_agentSettings->setTitle(t("AnonAgent 设置", "AnonAgent settings"));
     m_generalSettings->setTitle(t("通用", "General"));
     const Caption groups[] = {
         {m_grpApi, "模型接口", "Model endpoint"}, {m_grpParams, "请求参数", "Request"}, {m_grpPrompt, "提示词", "Prompt"},
@@ -816,8 +816,8 @@ void MainWindow::applyLanguage()
                          "How many translation requests XUAT keeps in flight (MaxConcurrentTranslations in the game ini). 4–8 suits a local model; cloud APIs can go higher, but too high may hit rate limits."},
         {lblBatchLines, "每个翻译请求打包的文本行数（写进游戏 ini 的 MaxTranslationsPerRequest）。10 与 Sakura 推荐的批量一致；行数太多可能被截断。",
                         "Lines packed into each translation request (MaxTranslationsPerRequest in the game ini). 10 matches Sakura's recommended batch; too many lines may get truncated."},
-        {m_streamSwitch, "模型回复边生成边接收（SSE）；关闭则等完整回复。对翻译、Unity Agent 与测试按钮生效。",
-                         "Receive model replies as they are generated (SSE); off waits for the full reply. Applies to translation, Unity Agent and the Test buttons."},
+        {m_streamSwitch, "模型回复边生成边接收（SSE）；关闭则等完整回复。对翻译、AnonAgent 与测试按钮生效。",
+                         "Receive model replies as they are generated (SSE); off waits for the full reply. Applies to translation, AnonAgent and the Test buttons."},
         {chkLockSysPrompt, "开启后，导入其他配置文件时保留这里的系统提示词。", "When on, importing another config file keeps the system prompt here."},
         {chkGlossary, "只影响提示词：翻译时，把外部术语表和内置术语表里命中当前句子的词条写进提示词。\n关掉后两者都不再写入；游戏内的词典替换由下面的词典开关单独管理。",
                       "Prompt only: while translating, entries from the external glossary and the built-in glossary that match the line are added to the prompt.\nTurn off to add neither; in-game dictionary replacement has its own switch below."},

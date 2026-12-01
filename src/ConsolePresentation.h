@@ -30,8 +30,8 @@ inline QString state(const QString &value, int language = 1)
 inline QString error(const QString &value, int language = 1)
 {
     if (value == "agent-not-configured")   // 首次使用最先看到的错误：直接指到要填的地方（两种语言）
-        return text(language, "Unity Agent 还没配置：请先在「设置 → Unity Agent 设置」填写接口地址、模型和密钥。",
-                    "Unity Agent is not set up yet: fill in the endpoint URL, model and API key under Settings → Unity Agent settings.");
+        return text(language, "AnonAgent 还没配置：请先在「设置 → AnonAgent 设置」填写接口地址、模型和密钥。",
+                    "AnonAgent is not set up yet: fill in the endpoint URL, model and API key under Settings → AnonAgent settings.");
     if (language != 1) return value;
     // 已展开的详情（"错误码（工具 名，模型参数 …）"）原样透出：笼统文案会抹掉"错在哪、模型发了什么"
     if (value.contains(QChar(0xFF08))) return value;
@@ -77,7 +77,7 @@ inline QString evidenceSummary(const QJsonObject &evidence, int language = 1)
 inline QString toolDisplayName(const QString &tool, int language = 1)
 {
     static const QHash<QString, QStringList> names{ // [English, 中文]
-        {"get_capabilities", {"Check capabilities", QStringLiteral("检查能力")}}, {"search_types", {"Search types", QStringLiteral("查找类型")}},
+        {"get_capabilities", {"Check capabilities", QStringLiteral("检查能力")}}, {"query_game_database", {"Query game database", QStringLiteral("查询预解析数据库")}}, {"search_types", {"Search types", QStringLiteral("查找类型")}},
         {"find_objects", {"Find objects", QStringLiteral("查找对象")}}, {"inspect_object", {"Inspect members", QStringLiteral("查看成员")}},
         {"read_member", {"Read value", QStringLiteral("读取数值")}}, {"write_member", {"Change value", QStringLiteral("修改数值")}},
         {"invoke_method", {"Call method", QStringLiteral("调用方法")}}, {"read_playdata", {"Read game data", QStringLiteral("读取游戏数据")}},
@@ -172,8 +172,18 @@ inline QString confirmationText(const QJsonObject &summary, int language = 1)
                 lines << text(language, "• 关闭 Shader 关键字 %1（%2）", "• Disable shader keyword %1 (%2)").arg(a.value("keyword").toString(), id);
             else if (mode == "set-switch") {
                 const auto member = a.value("member").toString();
+                const int swId = a.value("switchId").toInt(0);
                 const auto val = a.contains("value") ? formatVal(a.value("value")) : QStringLiteral("false");
-                lines << text(language, "• 设置开关 %1 = %2（%3）", "• Set switch %1 = %2 (%3)").arg(member, val, id);
+                const QString label = !member.isEmpty() ? member
+                    : (swId > 0 ? text(language, "开关 #%1", "Switch #%1").arg(swId) : (!id.isEmpty() ? id : text(language, "开关", "switch")));
+                if (!id.isEmpty() && id != label)
+                    lines << text(language, "• 设置开关 %1 = %2（%3）", "• Set switch %1 = %2 (%3)").arg(label, val, id);
+                else
+                    lines << text(language, "• 设置开关 %1 = %2", "• Set switch %1 = %2").arg(label, val);
+            } else if (mode == "hide-picture") {
+                const int picId = a.value("pictureId").toInt(0);
+                const QString targetLabel = picId > 0 ? QStringLiteral("#%1").arg(picId) : id;
+                lines << text(language, "• 隐藏马赛克图片 %1", "• Hide mosaic picture %1").arg(targetLabel);
             } else if (mode == "disable-camera-effect")
                 lines << text(language, "• 禁用相机后处理效果（%1）", "• Disable camera post-process effect (%1)").arg(id);
             else

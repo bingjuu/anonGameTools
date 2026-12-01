@@ -380,7 +380,8 @@ void RenPyBridge::request(const QString &method,
 
     m_pendingReplies.insert(reply, std::move(cb));
     const quint64 gen = m_generation;
-    connect(reply, &QNetworkReply::finished, this, [this, reply, normPath, gen]() {
+    const QJsonObject reqBody = (normPath == QLatin1String("/config/update")) ? body : QJsonObject{};
+    connect(reply, &QNetworkReply::finished, this, [this, reply, normPath, reqBody, gen]() {
         auto it = m_pendingReplies.find(reply);
         if (it == m_pendingReplies.end()) {
             reply->deleteLater();
@@ -416,8 +417,21 @@ void RenPyBridge::request(const QString &method,
             out = makeErrorResponse(QStringLiteral("invalid-json-response"), httpStatus);
         }
 
-        if (normPath == QLatin1String("/capabilities") && out.value(QStringLiteral("ok")).toBool()) {
-            m_capabilities = out.value(QStringLiteral("result")).toObject();
+        if (out.value(QStringLiteral("ok")).toBool()) {
+            if (normPath == QLatin1String("/capabilities")) {
+                m_capabilities = out.value(QStringLiteral("result")).toObject();
+            } else if (normPath == QLatin1String("/config/update")) {
+                const QJsonObject res = out.value(QStringLiteral("result")).toObject();
+                const auto mergeFlag = [&](const QString &key) {
+                    if (res.contains(key)) {
+                        m_capabilities.insert(key, res.value(key));
+                    } else if (reqBody.contains(key)) {
+                        m_capabilities.insert(key, reqBody.value(key));
+                    }
+                };
+                mergeFlag(QStringLiteral("translationEnabled"));
+                mergeFlag(QStringLiteral("demosaicEnabled"));
+            }
         }
         if (callback) callback(out);
     });
@@ -468,4 +482,23 @@ QJsonObject RenPyBridge::requestSync(const QString &method,
     guard.stop();
     state->loop.clear();
     return state->result;
+}
+
+void RenPyBridge::setSpeed(double scale,
+                           std::function<void(const QJsonObject &)> cb,
+                           int timeoutMs)
+{
+    request(QStringLiteral("POST"),
+            QStringLiteral("/speed/set"),
+            QJsonObject{{QStringLiteral("scale"), scale}},
+            std::move(cb),
+            timeoutMs);
+}
+
+QJsonObject RenPyBridge::setSpeedSync(double scale, int timeoutMs)
+{
+    return requestSync(QStringLiteral("POST"),
+                       QStringLiteral("/speed/set"),
+                       QJsonObject{{QStringLiteral("scale"), scale}},
+                       timeoutMs);
 }

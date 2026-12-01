@@ -1,4 +1,4 @@
-// 主窗口：四个标签页（启动|控制 / Unity Agent / 设置 / 运行日志）、语言与主题切换、游戏会话接线
+// 主窗口：四个标签页（启动|控制 / AnonAgent / 设置 / 运行日志）、语言与主题切换、游戏会话接线
 // 设置页的构建与界面文案表见 MainWindowSettings.cpp，术语表编辑见 MainWindowGlossary.cpp
 #include "MainWindow.h"
 #include "AgentPage.h"
@@ -7,11 +7,14 @@
 #include "ClassicPresetDialog.h"
 #include "ConsolePresentation.h"
 #include "Deployment.h"
+#include "GameDataIndex.h"
 #include "GameLauncherWidget.h"
 #include "GameSessionCoordinator.h"
 #include "GlossaryStore.h"
 #include "LogManager.h"
+#include "MToolTranslationStore.h"
 #include "MemoryCheatEngine.h"
+#include "NativeSpeedhack.h"
 #include "RenPyBridge.h"
 #include "SegmentedTabBar.h"
 #include "ShutdownDiagnostics.h"
@@ -20,6 +23,7 @@
 #include "ThemeOverlays.h"
 #include "WebCdpBridge.h"
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <utility>
 #include <QCloseEvent>
@@ -93,6 +97,22 @@ QString formatByteSize(qint64 bytes)
     if (kb >= 1.0) return QStringLiteral("%1 KB").arg(kb, 0, 'f', 0);
     return QStringLiteral("%1 B").arg(bytes);
 }
+
+QString gameDataKeyForProfile(const engine::EngineProfile &profile)
+{
+    if (profile.kind == engine::EngineKind::HtmlWeb && !profile.targetPath.isEmpty()) {
+        return MToolTranslationStore::normalizeGameDir(profile.targetPath);
+    }
+    return MToolTranslationStore::normalizeGameDir(profile.gameDir);
+}
+
+QString gameDataKeyForDb(const gamedata::GameDatabase &db)
+{
+    if (db.engineKind == engine::EngineKind::HtmlWeb && !db.targetPath.isEmpty()) {
+        return MToolTranslationStore::normalizeGameDir(db.targetPath);
+    }
+    return MToolTranslationStore::normalizeGameDir(db.gameDir);
+}
 }
 
 MainWindow::MainWindow(QWidget *owner)
@@ -103,6 +123,79 @@ MainWindow::MainWindow(QWidget *owner)
 
     // 翻译服务由游戏会话驱动：有开启翻译的会话即启动，最后一个结束即停止
     m_sessions = new GameSessionCoordinator(server = new TranslationServer(this), this);
+    m_mtoolStore = new MToolTranslationStore(this);
+    m_nativeSpeedhack = new NativeSpeedhack(this);
+    m_gameDataIndex = new gamedata::GameDataIndex(this);
+    connect(m_gameDataIndex, &gamedata::GameDataIndex::indexReady, this,
+            [this](const QString &, std::shared_ptr<const gamedata::GameDatabase> db) {
+                if (m_isClosing || m_gameDataTargetKey.isEmpty() || !db) return;
+                const QString readyKey = gameDataKeyForDb(*db);
+                if (readyKey.compare(m_gameDataTargetKey, Qt::CaseInsensitive) != 0) return;
+                m_gameDataInFlightKey.clear();
+                m_activeGameDatabase = db;
+                if (m_agentPage) m_agentPage->controller().setGameDatabase(db);
+                syncGameDataStatusUi();
+                if (db->hasData()) {
+                    LogManager::instance().addLog(QStringLiteral("📚 ") + db->compactSummaryText(m_currentLang).toHtmlEscaped());
+                } else if (!db->warnings.isEmpty()) {
+                    LogManager::instance().addLog(QStringLiteral("⚠ ") + db->warnings.first().toHtmlEscaped());
+                }
+            });
+    server->setTranslationRecorder([store = m_mtoolStore](const std::string &src, const std::string &dst) {
+        if (store) store->recordTranslationUtf8(src, dst);
+    });
+    connect(m_mtoolStore, &MToolTranslationStore::recordedCountChanged, this, [this](quint64) {
+        syncMToolStatusUi();
+    });
+    connect(m_mtoolStore, &MToolTranslationStore::dictionaryReady, this,
+            [this](const QString &gameDir, std::shared_ptr<MToolDictionary> dict, quint64 entryCount, const QString &error) {
+                if (m_mtoolGameDir.isEmpty()) return;
+                const QString normReady = MToolTranslationStore::normalizeGameDir(gameDir);
+                const QString normCur = MToolTranslationStore::normalizeGameDir(m_mtoolGameDir);
+                if (normReady.compare(normCur, Qt::CaseInsensitive) != 0) {
+                    return;
+                }
+                m_mtoolGameDir = gameDir;
+                m_activeMToolDict = dict;
+                m_mtoolEntryCount = entryCount;
+                if (server) server->setMToolDictionary(dict);
+                if (m_mtoolStore) {
+                    m_mtoolStore->setActiveGame(gameDir, dict, m_mtoolStore->isRecordingEnabled(gameDir));
+                }
+                syncMToolStatusUi();
+                if (!error.isEmpty()) {
+                    LogManager::instance().addLog(t("⚠ MTool JSON 加载提示：%1", "⚠ MTool JSON notice: %1").arg(error.toHtmlEscaped()));
+                } else if (entryCount > 0) {
+                    LogManager::instance().addLog(t("✅ MTool JSON 已就绪：%1 条词条（0ms 拦截已激活）",
+                                                    "✅ MTool JSON ready: %1 entries (0ms interception active)")
+                                                      .arg(entryCount));
+                }
+            });
+    connect(m_nativeSpeedhack, &NativeSpeedhack::speedChanged, this, [this](qint64 pid, double multiplier, bool injected) {
+        const bool isFallbackWeb = m_cheatCenter && m_cheatCenter->isUniversalSession()
+            && m_cheatCenter->activeRuntimeFamily() == engine::RuntimeFamily::WebCdp
+            && m_webCdpSpeedFallbackNative;
+        const bool isNativeMem = m_cheatCenter && m_cheatCenter->isUniversalSession()
+            && m_cheatCenter->activeRuntimeFamily() == engine::RuntimeFamily::NativeMemory;
+        if ((isNativeMem || isFallbackWeb) && pid == m_activeNonUnityPid) {
+            if (injected) {
+                m_cheatCenter->setSpeedModeInfo(
+                    QStringLiteral("按需 Speedhack（已激活 · %1×）").arg(multiplier, 0, 'f', 1),
+                    QStringLiteral("On-demand Speedhack (active · %1×)").arg(multiplier, 0, 'f', 1),
+                    true, "success");
+            } else if (isFallbackWeb) {
+                m_cheatCenter->setSpeedModeInfo(
+                    QStringLiteral("按需 Speedhack（NW.js 无调试口，已降级原生调速）"),
+                    QStringLiteral("On-demand Speedhack (NW.js no CDP port, native fallback)"),
+                    true, "secondary");
+            } else {
+                m_cheatCenter->setSpeedModeInfo(
+                    QStringLiteral("按需 Speedhack（1× 零注入）"),
+                    QStringLiteral("On-demand Speedhack (0 injection at 1×)"),
+                    true, "secondary");
+            }
+        }
+    });
     m_localModel = new LocalModelServer(this);
     m_memCheat = new MemoryCheatEngine(this);
     m_webCdpBridge = new WebCdpBridge(this);
@@ -110,11 +203,17 @@ MainWindow::MainWindow(QWidget *owner)
         LogManager::instance().addLog(msg.toHtmlEscaped());
     });
     connect(m_webCdpBridge, &WebCdpBridge::connected, this, [this](const QJsonObject &caps) {
+        m_webCdpSpeedFallbackNative = false;
         const QString adapter = caps.value(QStringLiteral("adapter")).toString(QStringLiteral("generic-web"));
         const QString hint = caps.value(QStringLiteral("engineHint")).toString();
         LogManager::instance().addLog(t("Web CDP 桥接已连接（适配器: %1 · 引擎: %2）",
                                         "Web CDP bridge connected (adapter: %1 · engine: %2)")
                                           .arg(adapter, hint.isEmpty() ? adapter : hint));
+        if (m_cheatCenter && m_cheatCenter->isUniversalSession()
+            && m_cheatCenter->activeRuntimeFamily() == engine::RuntimeFamily::WebCdp) {
+            m_cheatCenter->setUniversalBridgeConnected(true);
+            m_cheatCenter->setUniversalTranslationState(caps.value(QStringLiteral("translationEnabled")).toBool(), true);
+        }
     });
     m_renPyBridge = new RenPyBridge(this);
     connect(m_renPyBridge, &RenPyBridge::logMessage, this, [](const QString &msg) {
@@ -125,6 +224,11 @@ MainWindow::MainWindow(QWidget *owner)
         LogManager::instance().addLog(t("Ren'Py 桥接已连接（Python %1）",
                                         "Ren'Py bridge connected (Python %1)")
                                           .arg(pyVer));
+        if (m_cheatCenter && m_cheatCenter->isUniversalSession()
+            && m_cheatCenter->activeRuntimeFamily() == engine::RuntimeFamily::RenPy) {
+            m_cheatCenter->setUniversalBridgeConnected(true);
+            m_cheatCenter->setUniversalTranslationState(caps.value(QStringLiteral("translationEnabled")).toBool(), true);
+        }
     });
     if (const int swept = RenPyBridge::sweepPendingCleanups(); swept > 0) {
         LogManager::instance().addLog(t("启动恢复：已清理 %1 个遗留的 Ren'Py 临时桥接脚本",
@@ -187,11 +291,17 @@ MainWindow::MainWindow(QWidget *owner)
 
 MainWindow::~MainWindow()
 {
+    if (m_nativeSpeedhack) m_nativeSpeedhack->detach(0);
+    restoreNonUnitySpeedSync();
     cleanupWebCdpSession();
     cleanupRenPySession();
     if (m_agentPage) m_agentPage->controller().shutdownSync();
     if (m_memCheat) m_memCheat->detach();
-    if (server) server->stopServer(); // 先停翻译代理线程池，排空在途请求后再停本地推理进程，最后随 QObject 树析构控件
+    if (server) {
+        server->setTranslationRecorder(nullptr);
+        server->stopServer(); // 先解绑录制回调再停翻译代理线程池，排空在途请求后再刷盘和停本地推理进程
+    }
+    if (m_mtoolStore) m_mtoolStore->flushRecordingSync();
     if (m_localModel) m_localModel->stopSync(3000);
 }
 
@@ -242,6 +352,7 @@ void MainWindow::switchLanguage()
     m_currentLang = m_currentLang == 1 ? 0 : 1;
     applyLanguage();
     if (m_cheatCenter) m_cheatCenter->updateLanguage(m_currentLang);
+    syncGameDataStatusUi();
     server->updateConfig(getUiConfig()); // 服务日志与提示随界面语言
     fadeFromWindow(this);
 }
@@ -297,7 +408,7 @@ void MainWindow::applyTheme(bool dark)
     themeBtn->setText(t(kThemeButton[dark][0], kThemeButton[dark][1]));
 }
 
-// 窗口骨架：分段标签（启动|控制 / Unity Agent / 设置 / 运行日志），设置页各分区见 MainWindowSettings.cpp
+// 窗口骨架：分段标签（启动|控制 / AnonAgent / 设置 / 运行日志），设置页各分区见 MainWindowSettings.cpp
 void MainWindow::buildWindow()
 {
     auto *central = new QWidget(this);
@@ -326,12 +437,15 @@ void MainWindow::buildWindow()
     m_agentPage = new AgentPage(m_tabs);
     m_tabs->addTab(m_agentPage, QString()); // 标签文字由 applyLanguage 设置
     connect(m_agentPage, &AgentPage::demosaicModulesChanged, m_launcher, &GameLauncherWidget::updateDeployStatus);
+    connect(&m_agentPage->controller(), &UnityAgentController::gameSpeedSynced, this, [this](double scale) {
+        if (m_cheatCenter) m_cheatCenter->syncSpeedDisplay(scale);
+    });
     m_agentPage->controller().setAppHost({[this] { return agentAppState(); },
                                           [this](const QString &tool, const QJsonObject &args) { return applyAgentAppTool(tool, args); },
                                           m_memCheat});
     m_agentPage->controller().setWebCdpBridge(m_webCdpBridge);
     m_agentPage->controller().setRenPyBridge(m_renPyBridge);
-    // set_settings 卡片的键名 = 设置页该行的标签 / 开关文字（随界面语言）；Agent 分组加「Unity Agent · 」与翻译分组的同名行区分。
+    // set_settings 卡片的键名 = 设置页该行的标签 / 开关文字（随界面语言）；Agent 分组加「AnonAgent · 」与翻译分组的同名行区分。
     // 值按页面的写法：超时按秒、语言写名称、主题写深色 / 浅色。页面上没有的键，卡片显示原键
     m_agentPage->setSettingLabel([this](const QString &key, QJsonValue &value) {
         if (key == "Settings/timeout_ms") value = value.toDouble() / 1000;
@@ -358,7 +472,7 @@ void MainWindow::buildWindow()
             {"Agent/api_format", m_agentLabels[6]}, {"Agent/send_temperature", m_agentSendTemperature}, {"Agent/vision", m_agentVision}};
         const QWidget *row = rows.value(key);
         const QString label = row ? row->property("text").toString() : QString();
-        return label.isEmpty() || !key.startsWith("Agent/") ? label : QStringLiteral("Unity Agent · ") + label;
+        return label.isEmpty() || !key.startsWith("Agent/") ? label : QStringLiteral("AnonAgent · ") + label;
     });
     buildSettingsTab(m_tabs, settingsPage);
     // 顶层分区之间一根通栏细线（R3）：展开后分区的边界
@@ -508,6 +622,23 @@ void MainWindow::wireSessionSignals()
                             : glossarystore::SeedType::None;
             // 词典开关关=只留用户条目
             glossarystore::compileToXuat(seed, gd, &lerr, uiCfg.enable_dictionary, uiCfg.dictionary_path);
+            // 同步 MTool 词典到 XUAT _MToolImportedTranslations.txt（无词典或清空时自动移除旧同步文件，带 backupPaths 还原点）
+            if (m_mtoolStore) {
+                std::shared_ptr<const MToolDictionary> dictToSync = m_activeMToolDict;
+                if ((!dictToSync || dictToSync->size() == 0) && !m_mtoolStore->gameImportFiles(gd).isEmpty()) {
+                    const MToolLoadResult loaded = MToolTranslationStore::loadFiles(
+                        m_mtoolStore->gameImportFiles(gd), m_mtoolStore->recordingJournalPath(gd));
+                    dictToSync = loaded.dictionary;
+                }
+                QString mtoolErr;
+                if (!MToolTranslationStore::syncToXuatTranslationFile(
+                        gd, xuatLanguageCode(uiCfg.hijack_to_lang, true), dictToSync, &mtoolErr)
+                    && !mtoolErr.isEmpty()) {
+                    LogManager::instance().addLog(t("⚠ 同步 MTool 词典到 XUAT 失败：%1",
+                                                    "⚠ Failed to sync MTool dictionary to XUAT: %1")
+                                                      .arg(mtoolErr.toHtmlEscaped()));
+                }
+            }
         }
     });
 
@@ -569,42 +700,28 @@ void MainWindow::wireSessionSignals()
         return true;
     });
 
+    // 启动页 MTool JSON 快捷导入 / 清空
+    connect(m_launcher, &GameLauncherWidget::mtoolImportRequested, this, &MainWindow::handleMToolImport);
+    connect(m_launcher, &GameLauncherWidget::mtoolClearRequested, this, &MainWindow::handleMToolClear);
+
     // 服务生命周期：游戏注入成功 → 自动启动翻译服务；游戏退出 → 自动停止
     connect(m_launcher, &GameLauncherWidget::bridgeSessionReady, this, [this](const GameSession &session){
-        if (!m_cheatCenter) {
-            m_cheatCenter = new CheatCenterWindow(m_launchStack);
-            m_launchStack->addWidget(m_cheatCenter);
-            // 能力到达 = 控制已连接：Agent 绑定本会话的客户端（Agent 页本身不随会话重建）
-            connect(m_cheatCenter, &CheatCenterWindow::capabilitiesChanged, this, [this](const QJsonObject &capabilities) {
-                m_agentPage->bindGame(m_cheatCenter->client(), capabilities);
-            });
-            connect(m_cheatCenter, &CheatCenterWindow::speedControlChanged, this, &MainWindow::setSpeedHotkeys); // 有 timeScale 才占用系统热键
-            // 控制台开关先同步共享代理的该会话准入，代理就绪后（开启 = 已监听）再由控制台向 Bridge 发实时 set；开关同时计入共享服务 owner
-            connect(m_sessions, &GameSessionCoordinator::translationSetReady, m_cheatCenter, [this](const QString &sessionId, bool enabled) {
-                if (m_cheatCenter->client()->session().sessionId == sessionId) m_cheatCenter->sendTranslationSet(enabled);
-            });
-            connect(m_sessions, &GameSessionCoordinator::translationStartFailed, m_cheatCenter, [this](const QString &sessionId) {
-                if (m_cheatCenter->client()->session().sessionId == sessionId) m_cheatCenter->rejectTranslationOn();
-            });
-            connect(m_cheatCenter, &CheatCenterWindow::translationOffConfirmed, m_sessions, &GameSessionCoordinator::translationOffConfirmed);
-            connect(m_cheatCenter, &CheatCenterWindow::translationPreferenceChanged, this, [this](bool enabled, const QString &sessionId) {
-                if (sessionId.isEmpty()) return;
-                m_sessions->translationPreferenceChanged(enabled, sessionId);
-                QTimer::singleShot(400, this, [this, sessionId] { // 旧请求收尾数只记进运行日志，控制台行内只显示短词
-                    if (const int draining = server->translationSessionState(sessionId).value("draining").toInt(); draining > 0)
-                        LogManager::instance().addLog(t("翻译：%1 个旧请求收尾中", "Translation: %1 old request(s) draining").arg(draining));
-                });
-            });
-        }
+        CheatCenterWindow *cc = ensureCheatCenter();
         const QString gameDir = QFileInfo(m_launcher->gameExePath()).absolutePath();
-        m_cheatCenter->setGameDirectory(gameDir);
-        m_cheatCenter->updateLanguage(m_currentLang);
-        m_cheatCenter->openSession(session);
-        m_cheatCenter->setTranslationPreference(m_launchTranslation, m_launchXuat); // 本次启动的实际值；没启用 XUAT → 本会话开关停用
-        m_launchStack->setCurrentWidget(m_cheatCenter);
+        cc->setGameDirectory(gameDir);
+        cc->updateLanguage(m_currentLang);
+        cc->openSession(session);
+        cc->setTranslationPreference(m_launchTranslation, m_launchXuat); // 本次启动的实际值；没启用 XUAT → 本会话开关停用
+        syncMToolStatusUi();
+        syncGameDataStatusUi();
+        m_launchStack->setCurrentWidget(cc);
         if (m_agentPage) m_agentPage->controller().setActiveEngineProfile(m_launcher->engineProfile(), session.pid);
     });
     connect(m_launcher, &GameLauncherWidget::controlSessionDetached, this, [this] {
+        if (m_nativeSpeedhack) m_nativeSpeedhack->detach(0);
+        if (m_mtoolStore) m_mtoolStore->flushRecordingSync();
+        m_activeNonUnityPid = 0;
+        restoreNonUnitySpeedSync();
         cleanupWebCdpSession();
         cleanupRenPySession();
         setSpeedHotkeys(false);
@@ -619,11 +736,56 @@ void MainWindow::wireSessionSignals()
         m_launchTranslation = enabled; m_launchXuat = xuat;
         m_sessions->translationSessionStarted(id, m_launcher->translationToken(), enabled);
     });
-    connect(m_launcher, &GameLauncherWidget::gameSessionEnded, this, [this](const QString &id, qint64) {
+    connect(m_launcher, &GameLauncherWidget::gameSessionEnded, this, [this](const QString &id, qint64 pid) {
+        if (m_nativeSpeedhack && pid > 0) m_nativeSpeedhack->detach(pid);
         m_sessions->gameSessionEnded(id);
     });
     connect(m_launcher, &GameLauncherWidget::engineDetected, this, [this](const engine::EngineProfile &profile) {
         m_activeEngineProfile = profile;
+        if (profile.isValid() && !profile.gameDir.isEmpty()) {
+            const QString normNew = MToolTranslationStore::normalizeGameDir(profile.gameDir);
+            const QString normOld = MToolTranslationStore::normalizeGameDir(m_mtoolGameDir);
+            if (normNew.compare(normOld, Qt::CaseInsensitive) != 0) {
+                m_mtoolGameDir = profile.gameDir;
+                m_activeMToolDict.reset();
+                m_mtoolEntryCount = 0;
+                if (server) server->setMToolDictionary(nullptr);
+                if (m_mtoolStore) {
+                    m_mtoolStore->setActiveGame(profile.gameDir, nullptr, m_mtoolStore->isRecordingEnabled(profile.gameDir));
+                    m_mtoolStore->loadForGameAsync(profile.gameDir);
+                }
+            }
+            syncMToolStatusUi();
+            const QString keyNew = gameDataKeyForProfile(profile);
+            if (keyNew.compare(m_gameDataTargetKey, Qt::CaseInsensitive) != 0) {
+                m_gameDataTargetKey = keyNew;
+                m_activeGameDatabase.reset();
+                if (m_agentPage) m_agentPage->controller().setGameDatabase(nullptr);
+                if (m_gameDataIndex) {
+                    if (gamedata::GameDataIndex::isEngineSupported(profile)) {
+                        m_gameDataInFlightKey = keyNew;
+                        m_gameDataIndex->buildAsync(profile);
+                    } else {
+                        m_gameDataInFlightKey.clear();
+                        m_gameDataIndex->clear();
+                    }
+                }
+                syncGameDataStatusUi();
+            }
+        } else {
+            m_mtoolGameDir.clear();
+            m_activeMToolDict.reset();
+            m_mtoolEntryCount = 0;
+            if (server) server->setMToolDictionary(nullptr);
+            if (m_mtoolStore) m_mtoolStore->setActiveGame(QString(), nullptr, false);
+            syncMToolStatusUi();
+            m_gameDataTargetKey.clear();
+            m_gameDataInFlightKey.clear();
+            m_activeGameDatabase.reset();
+            if (m_gameDataIndex) m_gameDataIndex->clear();
+            if (m_agentPage) m_agentPage->controller().setGameDatabase(nullptr);
+            syncGameDataStatusUi();
+        }
     });
     m_launcher->setNonUnityLaunchHandler([this](const engine::EngineProfile &profile,
                                                 bool translationEnabled,
@@ -635,26 +797,52 @@ void MainWindow::wireSessionSignals()
     });
     connect(m_launcher, &GameLauncherWidget::nonUnityGameLaunched, this, [this](const engine::EngineProfile &profile, qint64 pid) {
         m_activeEngineProfile = profile;
+        m_activeNonUnityPid = pid;
         if (m_agentPage) {
             m_agentPage->controller().setActiveEngineProfile(profile, pid);
         }
+        CheatCenterWindow *cc = ensureCheatCenter();
+        cc->setGameDirectory(profile.gameDir);
+        cc->updateLanguage(m_currentLang);
+        const bool bridgeAlreadyConnected =
+            (profile.family == engine::RuntimeFamily::WebCdp && m_webCdpBridge && m_webCdpBridge->isConnected())
+            || (profile.family == engine::RuntimeFamily::RenPy && m_renPyBridge && m_renPyBridge->isConnected());
+        cc->openUniversalSession(profile, pid, profile.supportsTranslation, bridgeAlreadyConnected);
+        if (profile.supportsTranslation) {
+            cc->setUniversalTranslationState(m_launchTranslation, bridgeAlreadyConnected);
+        }
+        syncMToolStatusUi();
+        const QString launchGdKey = gameDataKeyForProfile(profile);
+        if (m_gameDataIndex && gamedata::GameDataIndex::isEngineSupported(profile)
+            && (!m_activeGameDatabase || m_gameDataTargetKey.compare(launchGdKey, Qt::CaseInsensitive) != 0)
+            && m_gameDataInFlightKey.compare(launchGdKey, Qt::CaseInsensitive) != 0) {
+            m_gameDataTargetKey = launchGdKey;
+            m_gameDataInFlightKey = launchGdKey;
+            m_activeGameDatabase.reset();
+            m_gameDataIndex->buildAsync(profile);
+        }
+        syncGameDataStatusUi();
+        m_launchStack->setCurrentWidget(cc);
         if (profile.family == engine::RuntimeFamily::NativeMemory && pid > 0) {
-            LogManager::instance().addLog(t("原生内存模式：已启动 %1 (pid %2)，已自动预附着进程，可在 Agent 中直接扫描与修改内存",
-                                            "Native memory mode: launched %1 (pid %2); pre-attached for immediate memory scan and patching in Agent")
+            LogManager::instance().addLog(t("原生内存模式：已启动 %1 (pid %2)，已自动切换至控制面板并支持按需 Speedhack 与 AnonAgent 内存修改",
+                                            "Native memory mode: launched %1 (pid %2); switched to Control Panel with on-demand Speedhack and AnonAgent memory editing")
                                               .arg(profile.displayName)
                                               .arg(pid));
         }
     });
     connect(m_launcher, &GameLauncherWidget::gameLaunched, this, [this](){
-        setSpeedHotkeys(false);
-        m_agentPage->unbindGame();
-        if (m_cheatCenter) m_cheatCenter->closeSession("waiting-for-bridge-handshake");
-        m_launchStack->setCurrentWidget(m_launcherScroll);
         if (m_launcher->engineProfile().family == engine::RuntimeFamily::Unity) {
+            setSpeedHotkeys(false);
+            m_agentPage->unbindGame();
+            if (m_cheatCenter) m_cheatCenter->closeSession("waiting-for-bridge-handshake");
+            m_launchStack->setCurrentWidget(m_launcherScroll);
             LogManager::instance().addLog(m_currentLang == 1 ? "游戏运行中，控制连接后启动页切换为游戏控制台" : "Game running; the launch tab switches to the game console after the control handshake");
         }
     });
     connect(m_launcher, &GameLauncherWidget::gameFinished, this, [this](int){
+        if (m_nativeSpeedhack) m_nativeSpeedhack->detach(0);
+        if (m_mtoolStore) m_mtoolStore->flushRecordingSync();
+        m_activeNonUnityPid = 0;
         cleanupWebCdpSession();
         cleanupRenPySession();
         setSpeedHotkeys(false);
@@ -672,9 +860,305 @@ void MainWindow::wireSessionSignals()
     });
 }
 
+CheatCenterWindow *MainWindow::ensureCheatCenter()
+{
+    if (m_cheatCenter) return m_cheatCenter;
+    m_cheatCenter = new CheatCenterWindow(m_launchStack);
+    m_launchStack->addWidget(m_cheatCenter);
+    // 能力到达 = 控制已连接：Agent 绑定本会话的客户端（Agent 页本身不随会话重建）
+    connect(m_cheatCenter, &CheatCenterWindow::capabilitiesChanged, this, [this](const QJsonObject &capabilities) {
+        m_agentPage->bindGame(m_cheatCenter->client(), capabilities);
+    });
+    connect(m_cheatCenter, &CheatCenterWindow::speedControlChanged, this, &MainWindow::setSpeedHotkeys);
+    connect(m_sessions, &GameSessionCoordinator::translationSetReady, m_cheatCenter, [this](const QString &sessionId, bool enabled) {
+        if (m_cheatCenter->client()->session().sessionId == sessionId) m_cheatCenter->sendTranslationSet(enabled);
+    });
+    connect(m_sessions, &GameSessionCoordinator::translationStartFailed, m_cheatCenter, [this](const QString &sessionId) {
+        if (m_cheatCenter->client()->session().sessionId == sessionId) m_cheatCenter->rejectTranslationOn();
+    });
+    connect(m_cheatCenter, &CheatCenterWindow::translationOffConfirmed, m_sessions, &GameSessionCoordinator::translationOffConfirmed);
+    connect(m_cheatCenter, &CheatCenterWindow::translationPreferenceChanged, this, [this](bool enabled, const QString &sessionId) {
+        if (sessionId.isEmpty()) return;
+        m_sessions->translationPreferenceChanged(enabled, sessionId);
+        QTimer::singleShot(400, this, [this, sessionId] {
+            if (const int draining = server->translationSessionState(sessionId).value("draining").toInt(); draining > 0)
+                LogManager::instance().addLog(t("翻译：%1 个旧请求收尾中", "Translation: %1 old request(s) draining").arg(draining));
+        });
+    });
+    // 全阵营统一控制接线
+    connect(m_cheatCenter, &CheatCenterWindow::universalSpeedRequested, this, [this](double multiplier) {
+        applyUniversalSpeed(multiplier);
+    });
+    connect(m_cheatCenter, &CheatCenterWindow::universalTranslationToggled, this, &MainWindow::applyUniversalTranslation);
+    connect(m_cheatCenter, &CheatCenterWindow::mtoolImportRequested, this, &MainWindow::handleMToolImport);
+    connect(m_cheatCenter, &CheatCenterWindow::mtoolRecordingToggled, this, &MainWindow::handleMToolRecordingToggled);
+    connect(m_cheatCenter, &CheatCenterWindow::mtoolExportRequested, this, &MainWindow::handleMToolExport);
+    connect(m_cheatCenter, &CheatCenterWindow::mtoolClearRequested, this, &MainWindow::handleMToolClear);
+    connect(m_cheatCenter, &CheatCenterWindow::openAgentRequested, this, [this](const QString &prompt) {
+        if (!m_tabs || !m_agentPage) return;
+        m_tabs->setCurrentWidget(m_agentPage);
+        if (!prompt.isEmpty()) m_agentPage->prefillPrompt(prompt);
+    });
+    connect(m_cheatCenter, &CheatCenterWindow::rpgGoldChangeRequested, this, [this](qint64 gold) {
+        if (!m_webCdpBridge || !m_webCdpBridge->isConnected()) {
+            showToast(this, t("Web CDP 桥接尚未连接", "Web CDP bridge is not connected yet"), true);
+            return;
+        }
+        m_webCdpBridge->request(QStringLiteral("cheats.apply"),
+                                QJsonObject{{QStringLiteral("gold"), gold}},
+                                [this, gold](const QJsonObject &resp) {
+                                    if (resp.value(QStringLiteral("ok")).toBool()) {
+                                        showToast(this, t("已设置金币为 %1", "Gold set to %1").arg(gold), false);
+                                    } else {
+                                        showToast(this, t("设置金币失败", "Failed to set gold"), true);
+                                    }
+                                });
+    });
+    connect(m_cheatCenter, &CheatCenterWindow::rpgNoclipToggled, this, [this](bool enabled) {
+        if (!m_webCdpBridge || !m_webCdpBridge->isConnected()) return;
+        m_webCdpBridge->request(QStringLiteral("cheats.apply"),
+                                QJsonObject{{QStringLiteral("noclip"), enabled}},
+                                {});
+    });
+    return m_cheatCenter;
+}
+
+void MainWindow::syncMToolStatusUi()
+{
+    const QString gd = !m_mtoolGameDir.isEmpty()
+        ? m_mtoolGameDir
+        : (!m_launcher->gameExePath().isEmpty() ? QFileInfo(m_launcher->gameExePath()).absolutePath() : QString());
+    const int fileCount = (m_mtoolStore && !gd.isEmpty()) ? m_mtoolStore->gameImportFiles(gd).size() : 0;
+    const bool recording = (m_mtoolStore && !gd.isEmpty()) ? m_mtoolStore->isRecordingEnabled(gd) : false;
+    const quint64 recorded = m_mtoolStore ? m_mtoolStore->recordedCount() : 0;
+    if (m_launcher) m_launcher->setMToolStatus(fileCount, m_mtoolEntryCount);
+    if (m_cheatCenter) m_cheatCenter->setMToolStatus(fileCount, m_mtoolEntryCount, recorded, recording);
+}
+
+void MainWindow::syncGameDataStatusUi()
+{
+    if (!m_cheatCenter) return;
+    if (m_activeGameDatabase) {
+        m_cheatCenter->setGameDataSummary(m_activeGameDatabase->compactSummaryText(m_currentLang));
+    } else {
+        m_cheatCenter->setGameDataSummary(QString());
+    }
+}
+
+void MainWindow::handleMToolImport(const QString &gameDir)
+{
+    const QString gd = !gameDir.isEmpty()
+        ? gameDir
+        : (!m_mtoolGameDir.isEmpty() ? m_mtoolGameDir
+           : (!m_launcher->gameExePath().isEmpty() ? QFileInfo(m_launcher->gameExePath()).absolutePath() : QString()));
+    if (gd.isEmpty() || !m_mtoolStore) {
+        showToast(this, t("请先选择一个游戏后再导入 MTool JSON", "Pick a game before importing MTool JSON"), true);
+        return;
+    }
+    const QStringList files = QFileDialog::getOpenFileNames(
+        this,
+        t("导入 MTool 翻译 JSON（支持多选）", "Import MTool translation JSON (multi-select)"),
+        gd,
+        t("MTool JSON (*.json);;所有文件 (*)", "MTool JSON (*.json);;All files (*)"));
+    if (files.isEmpty()) return;
+
+    QStringList merged = m_mtoolStore->gameImportFiles(gd);
+    for (const QString &f : files) {
+        if (!merged.contains(f, Qt::CaseInsensitive)) merged.append(f);
+    }
+    QString err;
+    if (!m_mtoolStore->setGameImportFiles(gd, merged, &err)) {
+        showToast(this, t("保存 MTool 导入列表失败：%1", "Failed to save MTool import list: %1").arg(err), true);
+        return;
+    }
+    m_mtoolGameDir = gd;
+    syncMToolStatusUi();
+    m_mtoolStore->loadForGameAsync(gd);
+    LogManager::instance().addLog(t("正在后台加载 %1 个 MTool JSON 文件…", "Loading %1 MTool JSON file(s) in background…").arg(merged.size()));
+}
+
+void MainWindow::handleMToolClear(const QString &gameDir)
+{
+    const QString gd = !gameDir.isEmpty() ? gameDir : m_mtoolGameDir;
+    if (gd.isEmpty() || !m_mtoolStore) return;
+    m_mtoolStore->clearGameImportFiles(gd);
+    m_activeMToolDict.reset();
+    m_mtoolEntryCount = 0;
+    if (server) server->setMToolDictionary(nullptr);
+    syncMToolStatusUi();
+    showToast(this, t("已清空当前游戏的 MTool JSON 词典", "Cleared MTool JSON dictionary for this game"), false);
+}
+
+void MainWindow::handleMToolExport(const QString &gameDir)
+{
+    const QString gd = !gameDir.isEmpty() ? gameDir : m_mtoolGameDir;
+    if (gd.isEmpty() || !m_mtoolStore) return;
+    const QString defaultDest = QDir(gd).filePath(QStringLiteral("ManualTransFile.json"));
+    const QString dest = QFileDialog::getSaveFileName(
+        this,
+        t("导出合并后的 MTool JSON", "Export merged MTool JSON"),
+        defaultDest,
+        t("MTool JSON (*.json);;所有文件 (*)", "MTool JSON (*.json);;All files (*)"));
+    if (dest.isEmpty()) return;
+
+    QString err;
+    int count = 0;
+    if (m_mtoolStore->exportMergedJson(gd, dest, &err, &count)) {
+        showToast(this, t("已导出 %1 条译文到 %2", "Exported %1 entries to %2").arg(count).arg(QFileInfo(dest).fileName()), false);
+        LogManager::instance().addLog(t("✅ 已导出 MTool JSON（%1 条）：%2", "✅ Exported MTool JSON (%1 entries): %2").arg(count).arg(dest.toHtmlEscaped()));
+    } else {
+        showToast(this, t("导出失败：%1", "Export failed: %1").arg(err), true);
+    }
+}
+
+void MainWindow::handleMToolRecordingToggled(const QString &gameDir, bool enabled)
+{
+    const QString gd = !gameDir.isEmpty() ? gameDir : m_mtoolGameDir;
+    if (gd.isEmpty() || !m_mtoolStore) return;
+    m_mtoolStore->setRecordingEnabled(gd, enabled);
+    if (enabled && !m_activeMToolDict) {
+        m_activeMToolDict = std::make_shared<MToolDictionary>();
+        if (server) server->setMToolDictionary(m_activeMToolDict);
+    }
+    m_mtoolStore->setActiveGame(gd, m_activeMToolDict, enabled);
+    syncMToolStatusUi();
+    LogManager::instance().addLog(enabled
+        ? t("已开启 MTool JSON 实时录制（O(1) 增量写入，不阻塞游戏）", "Enabled live MTool JSON recording (O(1) append-only, zero game overhead)")
+        : t("已暂停 MTool JSON 实时录制", "Paused live MTool JSON recording"));
+}
+
+bool MainWindow::applyUniversalSpeed(double multiplier, QString *errorOut, bool showUiToast)
+{
+    const auto family = m_activeEngineProfile.family;
+    if (family == engine::RuntimeFamily::Unity) {
+        if (m_cheatCenter && m_cheatCenter->isSessionConnected()) {
+            m_cheatCenter->client()->request(QStringLiteral("/time/scale"), QByteArrayLiteral("POST"),
+                                             QJsonObject{{QStringLiteral("multiplier"), multiplier}});
+            return true;
+        }
+        if (errorOut) *errorOut = QStringLiteral("Unity bridge is not connected");
+        return false; // Unity 始终走原生 Time.timeScale，绝不注入 Speedhack DLL
+    }
+    if (family == engine::RuntimeFamily::WebCdp) {
+        if (m_webCdpBridge && m_webCdpBridge->isConnected()) {
+            m_webCdpBridge->request(QStringLiteral("speed.set"),
+                                    QJsonObject{{QStringLiteral("multiplier"), multiplier}},
+                                    {});
+            return true;
+        }
+        if (m_webCdpSpeedFallbackNative) {
+            const qint64 pid = m_activeNonUnityPid > 0 ? m_activeNonUnityPid : (m_launcher ? m_launcher->processId() : 0);
+            if (pid > 0 && m_nativeSpeedhack) {
+                QString err;
+                if (!m_nativeSpeedhack->setSpeed(pid, multiplier, m_activeEngineProfile.hasAntiCheat, &err)) {
+                    const QString reason = err.isEmpty() ? QStringLiteral("Native Speedhack fallback failed") : err;
+                    if (errorOut) *errorOut = reason;
+                    LogManager::instance().addLog(t("⚠ 调速失败：%1", "⚠ Speed change failed: %1").arg(reason.toHtmlEscaped()));
+                    if (showUiToast) showToast(this, reason, true);
+                    return false;
+                }
+                if (m_cheatCenter && m_cheatCenter->isUniversalSession() && m_nativeSpeedhack->isInjected(pid)) {
+                    m_cheatCenter->setSpeedModeInfo(
+                        QStringLiteral("按需 Speedhack（已激活 · %1×）").arg(multiplier, 0, 'f', 1),
+                        QStringLiteral("On-demand Speedhack (active · %1×)").arg(multiplier, 0, 'f', 1),
+                        true, "success");
+                }
+                return true;
+            }
+        }
+        const QString msg = t("Web CDP 桥接连接中，请稍候调速", "Web CDP bridge is still connecting; try again in a moment");
+        if (errorOut) *errorOut = msg;
+        if (showUiToast) showToast(this, msg, true);
+        return false; // CDP 握手进行中绝不提前回退原生注入
+    }
+    if (family == engine::RuntimeFamily::RenPy) {
+        if (m_renPyBridge && m_renPyBridge->isConnected()) {
+            m_renPyBridge->setSpeed(multiplier);
+            return true;
+        }
+        const QString msg = t("Ren'Py 桥接连接中，请稍候调速", "Ren'Py bridge is still connecting; try again in a moment");
+        if (errorOut) *errorOut = msg;
+        if (showUiToast) showToast(this, msg, true);
+        return false; // Ren'Py 阵营永不回退到原生 DLL 注入
+    }
+    if (family != engine::RuntimeFamily::NativeMemory) {
+        if (errorOut) *errorOut = QStringLiteral("No active game session for speed control");
+        return false;
+    }
+    const qint64 pid = m_activeNonUnityPid > 0 ? m_activeNonUnityPid : (m_launcher ? m_launcher->processId() : 0);
+    if (pid <= 0 || !m_nativeSpeedhack) {
+        if (errorOut) *errorOut = QStringLiteral("Native game process is not running");
+        return false;
+    }
+    QString err;
+    if (!m_nativeSpeedhack->setSpeed(pid, multiplier, m_activeEngineProfile.hasAntiCheat, &err)) {
+        const QString reason = err.isEmpty() ? QStringLiteral("Native Speedhack failed") : err;
+        if (errorOut) *errorOut = reason;
+        LogManager::instance().addLog(t("⚠ 调速失败：%1", "⚠ Speed change failed: %1").arg(reason.toHtmlEscaped()));
+        if (showUiToast) showToast(this, reason, true);
+        return false;
+    }
+    if (m_cheatCenter && m_cheatCenter->isUniversalSession() && m_nativeSpeedhack->isInjected(pid)) {
+        m_cheatCenter->setSpeedModeInfo(QStringLiteral("原生 Speedhack（已激活）"),
+                                        QStringLiteral("Native Speedhack (active)"),
+                                        true, "success");
+    }
+    return true;
+}
+
+void MainWindow::restoreNonUnitySpeedSync()
+{
+    if (m_webCdpBridge && m_webCdpBridge->isConnected()) {
+        m_webCdpBridge->requestSync(QStringLiteral("speed.set"),
+                                    QJsonObject{{QStringLiteral("multiplier"), 1.0}},
+                                    1500);
+    }
+    if (m_renPyBridge && m_renPyBridge->isConnected()) {
+        m_renPyBridge->setSpeedSync(1.0, 1500);
+    }
+}
+
+void MainWindow::applyUniversalTranslation(bool enabled)
+{
+    const auto family = m_activeEngineProfile.family;
+    if (family == engine::RuntimeFamily::WebCdp) {
+        const QString sid = m_launcher ? m_launcher->sessionId() : QString();
+        if (m_sessions && !sid.isEmpty()) {
+            m_sessions->translationPreferenceChanged(enabled, sid);
+        }
+        if (m_webCdpBridge && m_webCdpBridge->isConnected()) {
+            m_webCdpBridge->setTranslationEnabled(enabled);
+        }
+        if (!enabled && m_sessions && !sid.isEmpty()) {
+            m_sessions->translationOffConfirmed(sid);
+        }
+        return;
+    }
+    if (family == engine::RuntimeFamily::RenPy) {
+        const QString sid = m_renPyTranslationSessionId;
+        if (m_sessions && !sid.isEmpty()) {
+            m_sessions->translationPreferenceChanged(enabled, sid);
+        }
+        if (m_renPyBridge && m_renPyBridge->isConnected()) {
+            QPointer<MainWindow> self(this);
+            m_renPyBridge->request(
+                QStringLiteral("POST"),
+                QStringLiteral("/config/update"),
+                QJsonObject{{QStringLiteral("translationEnabled"), enabled}},
+                [self, enabled, sid](const QJsonObject &) {
+                    if (!self || enabled || !self->m_sessions || sid.isEmpty()) return;
+                    self->m_sessions->translationOffConfirmed(sid);
+                });
+        } else if (!enabled && m_sessions && !sid.isEmpty()) {
+            m_sessions->translationOffConfirmed(sid);
+        }
+    }
+}
+
 void MainWindow::cleanupWebCdpSession()
 {
     ++m_webCdpLaunchGen;
+    m_webCdpSpeedFallbackNative = false;
     if (m_webCdpBridge) {
         m_webCdpBridge->detach();
     }
@@ -685,6 +1169,37 @@ void MainWindow::cleanupWebCdpSession()
         }
         m_webCdpPatchedGameDir.clear();
         m_webCdpPatchedBackup.clear();
+    }
+}
+
+void MainWindow::activateWebCdpNativeSpeedFallback(qint64 pid, const engine::EngineProfile &profile)
+{
+    if (pid <= 0 || m_activeEngineProfile.family != engine::RuntimeFamily::WebCdp) return;
+#ifdef Q_OS_WIN
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+    if (!hProc) return;
+    DWORD exitCode = 0;
+    const bool alive = GetExitCodeProcess(hProc, &exitCode) && exitCode == STILL_ACTIVE;
+    CloseHandle(hProc);
+    if (!alive) return;
+#endif
+    m_webCdpSpeedFallbackNative = true;
+    LogManager::instance().addLog(t(
+        "ℹ 未检测到可用的 Web CDP 调试口（如 NW.js Normal 构建），已优雅降级为按需原生调速（1× 零注入）",
+        "ℹ No Web CDP debugging port available (e.g. NW.js normal build); gracefully degraded to on-demand native speedhack (0 injection at 1×)"));
+    if (m_cheatCenter && m_cheatCenter->isUniversalSession()
+        && m_cheatCenter->activeRuntimeFamily() == engine::RuntimeFamily::WebCdp) {
+        if (profile.hasAntiCheat) {
+            m_cheatCenter->setSpeedModeInfo(
+                QStringLiteral("反作弊保护：禁用调速"),
+                QStringLiteral("Anti-cheat protection: speed disabled"),
+                false, "warning");
+        } else {
+            m_cheatCenter->setSpeedModeInfo(
+                QStringLiteral("按需 Speedhack（NW.js 无调试口，已降级原生调速）"),
+                QStringLiteral("On-demand Speedhack (NW.js no CDP port, native fallback)"),
+                true, "secondary");
+        }
     }
 }
 
@@ -805,6 +1320,7 @@ bool MainWindow::launchNonUnityGame(const engine::EngineProfile &profile,
                     if (!isNwjsCandidate) {
                         LogManager::instance().addLog(
                             t("⚠ Web CDP 桥接连接失败：%1", "⚠ Web CDP bridge attach failed: %1").arg(err));
+                        activateWebCdpNativeSpeedFallback(pid, profile);
                         return;
                     }
                     // Legacy NW.js fallback: patch package.json chromium-args with rollback backup & relaunch
@@ -813,6 +1329,7 @@ bool MainWindow::launchNonUnityGame(const engine::EngineProfile &profile,
                     if (!WebCdpBridge::patchPackageJsonChromiumArgs(profile.gameDir, cdpPort, &backupPath, &patchErr, muteAudio)) {
                         LogManager::instance().addLog(
                             t("⚠ NW.js package.json 回退修补失败：%1", "⚠ Legacy NW.js package.json fallback failed: %1").arg(patchErr));
+                        activateWebCdpNativeSpeedFallback(pid, profile);
                         return;
                     }
                     m_webCdpPatchedGameDir = profile.gameDir;
@@ -847,10 +1364,22 @@ bool MainWindow::launchNonUnityGame(const engine::EngineProfile &profile,
                         cleanupWebCdpSession();
                         return;
                     }
+                    m_activeNonUnityPid = newPid;
                     if (m_launcher) m_launcher->updateNonUnityPid(newPid);
                     if (m_agentPage) m_agentPage->controller().setActiveEngineProfile(profile, newPid);
+                    if (m_cheatCenter && m_cheatCenter->isUniversalSession()) {
+                        m_cheatCenter->openUniversalSession(profile, newPid, profile.supportsTranslation, false);
+                        syncMToolStatusUi();
+                    }
                     if (m_webCdpBridge) {
-                        m_webCdpBridge->attachAsync(cdpPort, newPid, profile.kindId, 15000);
+                        m_webCdpBridge->attachAsync(
+                            cdpPort, newPid, profile.kindId, 15000,
+                            [this, gen, profile, newPid](bool ok2, const QString &err2) {
+                                if (gen != m_webCdpLaunchGen || ok2) return;
+                                LogManager::instance().addLog(
+                                    t("⚠ NW.js 二次 CDP 桥接连接失败：%1", "⚠ NW.js fallback Web CDP attach failed: %1").arg(err2));
+                                activateWebCdpNativeSpeedFallback(newPid, profile);
+                            });
                     }
                 });
         }
@@ -900,12 +1429,10 @@ bool MainWindow::launchNonUnityGame(const engine::EngineProfile &profile,
 
         m_renPyGameDir = profile.gameDir;
         m_renPyHandshakePath = handshakePath;
+        m_renPyTranslationSessionId = sessionId;
 
+        // 会话注册由 GameLauncherWidget::trackPlayingSession() 统一触发（单一 owner，不重复登记）
         const bool effectiveTranslation = translationEnabled && uiCfg.translation_enabled;
-        if (effectiveTranslation && m_sessions) {
-            m_renPyTranslationSessionId = sessionId;
-            m_sessions->translationSessionStarted(sessionId, translationToken, true);
-        }
 
         QProcess process;
         process.setProgram(profile.targetPath);
@@ -1092,13 +1619,43 @@ QJsonObject MainWindow::agentAppState() const
 
 QJsonObject MainWindow::applyAgentAppTool(const QString &tool, const QJsonObject &args)
 {
+    if (tool == "set_game_speed") {
+        const double raw = args.value("multiplier").toDouble(-1.0);
+        if (!std::isfinite(raw) || raw <= 0.0) {
+            return {{"ok", false}, {"error", "invalid-multiplier"}};
+        }
+        const double scale = qBound(0.1, raw, 10.0);
+        QString err;
+        if (!applyUniversalSpeed(scale, &err, false)) {
+            return {{"ok", false}, {"error", err.isEmpty() ? QStringLiteral("speed-change-failed") : err}};
+        }
+        if (m_cheatCenter) {
+            m_cheatCenter->syncSpeedDisplay(scale);
+        }
+        QString mode = QStringLiteral("native-speedhack");
+        if (m_activeEngineProfile.family == engine::RuntimeFamily::Unity) mode = QStringLiteral("unity-timescale");
+        else if (m_activeEngineProfile.family == engine::RuntimeFamily::WebCdp) {
+            mode = m_webCdpSpeedFallbackNative ? QStringLiteral("native-speedhack-fallback") : QStringLiteral("web-cdp");
+        } else if (m_activeEngineProfile.family == engine::RuntimeFamily::RenPy) mode = QStringLiteral("renpy");
+        const qint64 pid = m_activeNonUnityPid > 0 ? m_activeNonUnityPid : (m_launcher ? m_launcher->processId() : 0);
+        const bool usedNative = (m_activeEngineProfile.family == engine::RuntimeFamily::NativeMemory)
+            || (m_activeEngineProfile.family == engine::RuntimeFamily::WebCdp && m_webCdpSpeedFallbackNative);
+        return {
+            {"ok", true},
+            {"multiplier", scale},
+            {"timeScale", scale},
+            {"mode", mode},
+            {"injected", usedNative && m_nativeSpeedhack && m_nativeSpeedhack->isInjected(pid)},
+            {"state", "verified"}
+        };
+    }
     if (tool == "set_deploy_options") {
         for (auto it = args.begin(); it != args.end(); ++it) m_launcher->setDeployOption(it.key(), it.value().toVariant().toBool()); // true 或 "true"
         return {{"applied", m_launcher->deployState().value("options")}};
     }
     if (tool == "launch_game") { // 同「启动游戏」按钮：按钮禁用（启动器忙）时什么都不启动，如实说明原因；同步阶段的失败原因也交给模型
         const QString exe = m_launcher->gameExePath();
-        if (exe.isEmpty()) return {{"error", "no-game-selected"}, {"hint", "Ask the user to pick the game exe in the 启动 tab; you cannot browse for it."}};
+        if (exe.isEmpty()) return {{"error", "no-game-selected"}, {"hint", "Ask the user to pick the game file (.exe / .html) in the 启动 tab; you cannot browse for it."}};
         if (m_launcher->isPlaying())
             return {{"error", "game-running"}, {"hint", "A game is already running; nothing new was started. Ask the user to close the game first if they want to launch again."}};
         if (m_launcher->isBusy())
@@ -1122,9 +1679,12 @@ QJsonObject MainWindow::applyAgentAppTool(const QString &tool, const QJsonObject
                     {"hint", "This game runs without the translation plugin (XUAT was unticked or did not load), so live translation can't be switched. "
                              "Tick XUAT in the launch tab (set_deploy_options) and relaunch to translate this game."}};
         if (unityLive) m_cheatCenter->setTranslationLive(enabled);
-        else if (webLive) m_webCdpBridge->setTranslationEnabled(enabled);
-        else if (renPyLive) m_renPyBridge->request(QStringLiteral("POST"), QStringLiteral("/config/update"), QJsonObject{{QStringLiteral("translationEnabled"), enabled}}, {});
-        else m_translationEnabled->setChecked(enabled);
+        else if (webLive || renPyLive) {
+            applyUniversalTranslation(enabled);
+            if (m_cheatCenter && m_cheatCenter->isUniversalSession()) {
+                m_cheatCenter->setUniversalTranslationState(enabled, true);
+            }
+        } else m_translationEnabled->setChecked(enabled);
         return {{"enabled", enabled}, {"scope", live ? "current-game" : "next-launch"},   // 默认开关拨动即落盘；控制台开关只管当前游戏
                 {"persisted", live ? "no: only this game; the default for later launches is unchanged" : "saved to config.ini now, like flipping the switch"}};
     }
@@ -1249,7 +1809,7 @@ AppConfig MainWindow::getUiConfig() const
     config.dictionary_path = dictionaryCombo->currentText();
     config.glossary_seed = glossarySeedCombo->currentData().toString();
     config.font_name = fontNameCombo->currentData().toString();
-    // Unity Agent
+    // AnonAgent
     config.agent_api_address = m_agentAddress->text().trimmed();
     config.agent_api_key = m_agentKey->text();
     config.agent_model = m_agentModel->currentText().trimmed();
@@ -1614,6 +2174,8 @@ void MainWindow::closeEvent(QCloseEvent *close)
     close->accept();
     if (std::exchange(m_isClosing, true)) return; // 先置位再等回包：等待期间再来的关闭不会重复收尾
     ConfigManager::saveConfig(getUiConfig());
+    if (m_nativeSpeedhack) m_nativeSpeedhack->detach(0);
+    restoreNonUnitySpeedSync();
     cleanupWebCdpSession();
     cleanupRenPySession();
     setSpeedHotkeys(false);

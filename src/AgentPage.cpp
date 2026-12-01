@@ -172,3 +172,14 @@ void AgentPage::updateLanguage(int lang)
     m_clearContext->setText(consoleui::text(lang, "清空上下文", "Clear context"));
     updateRunButton();
 }
+void AgentPage::prefillPrompt(const QString &prompt)
+{
+    if (!m_agentInput) return;
+    if (!prompt.isEmpty()) {
+        m_agentInput->setPlainText(prompt);
+        QTextCursor cursor = m_agentInput->textCursor();
+        cursor.movePosition(QTextCursor::End);
+        m_agentInput->setTextCursor(cursor);
+    }
+    m_agentInput->setFocus();
+}
