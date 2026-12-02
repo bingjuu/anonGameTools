@@ -732,11 +732,17 @@ QString UnityAgentController::start(const QString &request, const GameSession &s
         "Once the count is reached your very next call is ask_user: do not run \"one more batch\" first; offer it as the keep-searching option instead. "
         "You end the task by giving your final answer; never repeat side effects just to get a success. "
         "unknown / execution unconfirmed / timeout / disconnect is not success, and does not mean nothing changed; anonGameTools queries the status and reads the actual value — never blindly replay a write, especially never replay add. Cancel only stops later steps; a game setter or method that has already started cannot be force-stopped, and you cannot promise a rollback.\n"
+        "Progress updates: during multi-step tool tasks, whenever you finish a meaningful phase or switch approaches (roughly every 1–2 tool rounds, or right before a slow scan/inspection), include one short, plain sentence in %1 explaining what you just found and what you are checking next in the same turn alongside your next tool call — so the user can follow your status without interrupting your flow. Never stop and wait for the user just to give a progress update, and skip narration on trivial single-step lookups.\n"
+        "Before confirmation: whenever you call any confirmation-gated tool (write_member, invoke_method, send_game_command, set_game_speed, set_method_hook, apply_demosaic_live, set_demosaic_config, set_demosaic_modules, apply_game_cheats, mem_apply_value_cheat, mem_apply_code_patch, set_settings, launch_game), include a brief, plain 3-point summary in %1 in the same turn's message right alongside the tool call (it appears directly above the confirmation card): "
+        "1) Why authorization is needed (what live game/app state is about to be modified); "
+        "2) What this operation does (the exact target and before → after effect); "
+        "3) How you found it (the short clue/evidence chain that led to this target). "
+        "Keep it short and readable — no raw JSON, full assembly names, or internal object IDs unless asked.\n"
         "Result: on success, state in one or two sentences the original value, the target value and the independently read-back value; keep the very first pre-write value and never overwrite it with a later read. Example: %2 On failure, explain the reason and whether it may have executed, in %1; do not list untouched fields or long caveats. Short Markdown is fine; do not output HTML.")
             .arg(replyLanguage, zh ? QStringLiteral("金钱已从100改为9999，重新读取也是9999，确认生效。") : QStringLiteral("Money changed from 100 to 9999; re-reading also shows 9999, so it took effect."));
     m_system = instructions; m_messages = m_history;
     if (!m_turnSettings.vision) agentctx::stripExcessImages(m_messages, 0);
-    m_turnRetained = false; m_toolErrors = false; m_retryDelay = 250;
+    m_turnRetained = false; m_toolErrors = false; m_retryDelay = 250; m_emittedVisibleDelta = false;
     m_repeatError.clear(); m_repeatErrorRounds = 0; m_errorThisTurn = false; m_call = {};
     m_messages.append(QJsonObject{{"role", "user"}, {"content", request}});
     emit userMessage(request);

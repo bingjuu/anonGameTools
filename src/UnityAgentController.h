@@ -152,6 +152,7 @@ private:
     llm::SseAccumulator m_stream{llm::ApiFormat::Chat};   // 当前流式回复的累加器（askModel 重置）
     QString m_streamText;
     QTimer m_deltaTimer;                                  // 单次 50 ms：合并增量后发 assistantDelta
+    bool m_emittedVisibleDelta = false;
     struct ModelSettings {
         QString address, key, model;
         int contextWindow = 128000;

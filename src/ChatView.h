@@ -28,6 +28,7 @@ public:
     void appendUser(const QString &text);
     void appendAssistant(const QString &markdown);           // 空白文本忽略；有进行中的流式行时原地定稿
     void setStreamingAssistant(const QString &markdown);     // 新建或更新一行进行中的回答（Ruling 20）
+    void finalizeStreamingAssistant();                       // 结束/取消任务时收口末行流式状态
     void appendSystem(const QString &text, bool error = false);
     void startTool(const QString &tool, const QJsonObject &arguments);
     void endTool(const QString &tool, const QString &state, const QString &error);

@@ -125,7 +125,13 @@ bool ChatView::repeatLast(Kind kind, const QString &text)
 
 void ChatView::addRow(Entry entry, int at)
 {
-    if (at < 0) { m_layout->insertWidget(m_layout->count() - 1, entry.row); m_entries.append(entry); return; }
+    if (at < 0) {
+        if (!m_entries.isEmpty() && m_entries.last().kind == Kind::Assistant && m_entries.last().running)
+            m_entries.last().running = false;
+        m_layout->insertWidget(m_layout->count() - 1, entry.row);
+        m_entries.append(entry);
+        return;
+    }
     m_layout->insertWidget(m_layout->indexOf(m_entries[at].row), entry.row);
     m_entries.insert(at, entry);
 }
@@ -211,6 +217,11 @@ void ChatView::setStreamingAssistant(const QString &markdown)
     const auto count = m_entries.size();
     appendAssistant(markdown);   // 有进行中的行则原地更新，否则新建
     if (streaming || m_entries.size() > count) m_entries.last().running = true;
+}
+
+void ChatView::finalizeStreamingAssistant()
+{
+    if (!m_entries.isEmpty() && m_entries.last().kind == Kind::Assistant) m_entries.last().running = false;
 }
 
 void ChatView::appendSystem(const QString &text, bool error)

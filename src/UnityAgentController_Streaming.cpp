@@ -86,7 +86,7 @@ void UnityAgentController::sendModelRequest()
     const auto tools = toolDefinitions();
     auto *reply = postModel(m_messages, tools, stream, m_turnReasoningEffort);
     const int toolsHeur = agentctx::heur(tools);
-    m_stream = llm::SseAccumulator(format); m_streamText.clear();
+    m_stream = llm::SseAccumulator(format); m_streamText.clear(); m_emittedVisibleDelta = false;
     if (stream) {
         // 回复头先于正文：按 Content-Type 决定 SSE 累加或原样保留（Ruling 11）；只流式展示正文，工具调用等 finish 后解析
         connect(reply, &QNetworkReply::metaDataChanged, this, [this, reply] {
@@ -111,7 +111,12 @@ void UnityAgentController::sendModelRequest()
         if (generation != m_generation || !active() || !sameSession()) return;
         if (error != QNetworkReply::NoError) {
             if (status == 429 || status >= 500 || status == 0) {
-                if (!m_streamText.isEmpty()) emit assistantDelta(llm::visibleText(m_streamText) + QStringLiteral("…"));   // 标出被截断的部分正文
+                if (!m_streamText.isEmpty()) {
+                    const auto partial = llm::visibleText(m_streamText);
+                    if (!partial.trimmed().isEmpty()) emit assistantDelta(partial + QStringLiteral("…"));   // 标出被截断的部分正文
+                }
+                m_streamText.clear();
+                m_emittedVisibleDelta = false;
                 const int delay = retryAfter > 0 ? retryAfter * 1000 : m_retryDelay;
                 m_retryDelay = qMin(m_retryDelay * 2, 30000);
                 setState("recovering-network");
@@ -126,6 +131,8 @@ void UnityAgentController::sendModelRequest()
             QByteArray errorBody = bytes;
             if (stream) { m_stream.feed(bytes); errorBody = m_stream.finish(); }
             const auto surface = [this, errorBody, status, reason] {
+                m_streamText.clear();
+                if (m_emittedVisibleDelta) { m_emittedVisibleDelta = false; emit assistantResponse(QString()); }
                 // 响应体（如"密钥错误"）进运行日志便于排查；服务商可能回显密钥，先遮蔽再转义
                 if (!errorBody.isEmpty()) {
                     auto body = QString::fromUtf8(errorBody);
@@ -183,8 +190,15 @@ void UnityAgentController::sendModelRequest()
         }
         m_retryDelay = 250;
         if (stream) m_stream.feed(bytes);
+        m_streamText.clear();
+        const bool hadVisibleDelta = m_emittedVisibleDelta;
+        m_emittedVisibleDelta = false;
         const auto result = llm::parse(m_turnSettings.format, stream ? m_stream.finish() : bytes);
-        if (!result.ok) { fail("invalid-model-response-or-tools-unsupported"); return; }
+        if (!result.ok) {
+            if (hadVisibleDelta) emit assistantResponse(QString());
+            fail("invalid-model-response-or-tools-unsupported");
+            return;
+        }
         // 推理（reasoning_content / 内联 <think> / 结构化 thinking）从不当回答：只进折叠的「思考过程」行；只有真正的正文才是回答。
         // 历史原样保留 reasoning_content：带工具时 DeepSeek 要求回传（Ruling 16）。
         // 回答按流式同一规则取（llm::visibleText）：截断的流里 <think> 没闭合 = 全是推理，去掉开头标签后进思考行，不出回答气泡
@@ -192,7 +206,7 @@ void UnityAgentController::sendModelRequest()
         static const QRegularExpression thinkStart(QStringLiteral(R"(^\s*<think(?:ing)?>)"), QRegularExpression::CaseInsensitiveOption);
         const auto reasoning = result.reasoning.isEmpty() && answer.isEmpty() ? QString(result.text).remove(thinkStart).trimmed() : result.reasoning;
         emit assistantThinking(reasoning, false);
-        if (!answer.trimmed().isEmpty()) emit assistantResponse(answer);
+        if (!answer.trimmed().isEmpty() || hadVisibleDelta) emit assistantResponse(answer);
         m_messages.append(result.message);
         if (result.usageTokens >= 0) { m_anchorUsage = result.usageTokens; m_heurAtAnchor = agentctx::heur(m_system) + toolsHeur + agentctx::heur(m_messages); }
         m_calls = result.message["tool_calls"].toArray(); m_callIndex = 0; m_errorThisTurn = false; m_roundProgress = false; m_roundReset = 0;

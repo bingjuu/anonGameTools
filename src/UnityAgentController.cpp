@@ -149,7 +149,11 @@ QStringList boundToolOutput(const QStringList &output)
 UnityAgentController::UnityAgentController(QObject *parent) : QObject(parent)
 {
     m_deltaTimer.setSingleShot(true); m_deltaTimer.setInterval(50);
-    connect(&m_deltaTimer, &QTimer::timeout, this, [this] { emit assistantDelta(llm::visibleText(m_streamText)); });
+    connect(&m_deltaTimer, &QTimer::timeout, this, [this] {
+        const auto visible = llm::visibleText(m_streamText);
+        if (!visible.trimmed().isEmpty()) m_emittedVisibleDelta = true;
+        emit assistantDelta(visible);
+    });
 }
 
 UnityAgentController::~UnityAgentController()
@@ -367,6 +371,8 @@ void UnityAgentController::cancel()
     if (reply) reply->abort();
     if (m_memAnalyzeCancel) m_memAnalyzeCancel->store(true, std::memory_order_relaxed);
     m_deltaTimer.stop();
+    m_streamText.clear();
+    m_emittedVisibleDelta = false;
     if (m_turnBackend == ActiveBackend::Unity && m_client && !m_bridgeId.isEmpty()) m_client->cancelRequest(m_bridgeId);
     if (wasActive) {
         const auto uncertain = m_stage == "write" || m_stage == "verify" || m_stage == "invoke" || m_stage == "command" || m_stage == "mosaic-apply" || m_stage == "cheats-apply";
@@ -394,6 +400,9 @@ void UnityAgentController::setState(const QString &state)
 
 void UnityAgentController::fail(const QString &reason, const QString &state)
 {
+    m_deltaTimer.stop();
+    m_streamText.clear();
+    m_emittedVisibleDelta = false;
     // 对账/状态查询自身失败不得把"可能已执行"的 unknown 证据改写成 failed——那会诱导模型重试 add
     const bool preserveUnknown = state == "failed" && m_evidence.value("state") == "unknown";
     const QString finalState = preserveUnknown ? QStringLiteral("unknown") : state;

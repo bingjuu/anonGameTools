@@ -80,7 +80,10 @@ AgentPage::AgentPage(QWidget *parent) : QWidget(parent)
     connect(&m_agent, &UnityAgentController::assistantResponse, m_agentLog, &ChatView::appendAssistant);
     connect(&m_agent, &UnityAgentController::assistantDelta, m_agentLog, &ChatView::setStreamingAssistant);
     connect(&m_agent, &UnityAgentController::assistantThinking, m_agentLog, &ChatView::setThinking);
-    connect(&m_agent, &UnityAgentController::finished, m_agentLog, [this] { m_agentLog->setThinking({}, false); });   // 中途结束：去掉残留的「思考中…」
+    connect(&m_agent, &UnityAgentController::finished, m_agentLog, [this] {
+        m_agentLog->setThinking({}, false);
+        m_agentLog->finalizeStreamingAssistant();
+    });   // 中途结束：去掉残留的「思考中…」并收口未定稿的流式回答
     connect(&m_agent, &UnityAgentController::questionRequired, m_agentLog, &ChatView::appendAssistant);
     connect(&m_agent, &UnityAgentController::message, this, [this](const QString &error) {
         m_agentLog->appendSystem(consoleui::error(error, m_lang), true);
