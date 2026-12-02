@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -74,14 +75,26 @@ namespace UnityTools
                         headers[line.Substring(0, colon).Trim()] = line.Substring(colon + 1).Trim();
                     }
                     string length;
-                    int contentLength = 0;
-                    if (headers.TryGetValue("Content-Length", out length)
-                        && (!Int32.TryParse(length, out contentLength) || contentLength < 0)) return;
-                    var body = new byte[contentLength];
-                    var received = 0;
-                    while (received < contentLength)
+                    long contentLength = 0;
+                    const int maxBodyBytes = 1024 * 1024;
+                    if (headers.TryGetValue("Content-Length", out length))
                     {
-                        var count = stream.Read(body, received, contentLength - received);
+                        if (!Int64.TryParse(length, NumberStyles.Integer, CultureInfo.InvariantCulture, out contentLength) || contentLength < 0)
+                        {
+                            WriteErrorResponse(stream, 400, "Bad Request", "{\"ok\":false,\"state\":\"not-executed\",\"error\":\"invalid-content-length\"}");
+                            return;
+                        }
+                        if (contentLength > maxBodyBytes)
+                        {
+                            WriteErrorResponse(stream, 413, "Payload Too Large", "{\"ok\":false,\"state\":\"not-executed\",\"error\":\"payload-too-large\"}");
+                            return;
+                        }
+                    }
+                    var body = new byte[(int)contentLength];
+                    var received = 0;
+                    while (received < (int)contentLength)
+                    {
+                        var count = stream.Read(body, received, (int)contentLength - received);
                         if (count <= 0) return;
                         received += count;
                     }
@@ -94,6 +107,18 @@ namespace UnityTools
                 }
             }
             catch { }
+        }
+
+        private static void WriteErrorResponse(NetworkStream stream, int statusCode, string reasonPhrase, string jsonBody)
+        {
+            var bytes = Encoding.UTF8.GetBytes(jsonBody);
+            var responseHeader = Encoding.ASCII.GetBytes(
+                "HTTP/1.1 " + statusCode + " " + reasonPhrase + "\r\n"
+                + "Content-Type: application/json; charset=utf-8\r\n"
+                + "Content-Length: " + bytes.Length + "\r\n"
+                + "Connection: close\r\n\r\n");
+            stream.Write(responseHeader, 0, responseHeader.Length);
+            stream.Write(bytes, 0, bytes.Length);
         }
 
         private static string ReadLine(NetworkStream stream)

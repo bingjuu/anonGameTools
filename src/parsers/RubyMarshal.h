@@ -38,11 +38,35 @@ struct MarshalValue {
     ValueKind kind = ValueKind::Nil;
     bool boolVal = false;
     StringEncoding encoding = StringEncoding::Unknown;
+    uint8_t rawTag = 0;
+    bool registersObject = false;
+    bool hasIvarWrapper = false;
+    uint8_t regexpOpts = 0;
+    uint8_t bignumSign = 0;
     int64_t intVal = 0;
     double floatVal = 0.0;
     uint32_t symId = kInvalidSymbol;
     uint32_t dataIndex = 0;
     uint32_t count = 0;
+    uint32_t extraIvarStart = 0;
+    uint32_t extraIvarCount = 0;
+    uint32_t defaultValueNode = kInvalidNode;
+    uint32_t rawBlobIndex = kInvalidNode;
+    uint32_t wrapperStart = 0;
+    uint32_t wrapperCount = 0;
+    uint32_t userMarshalClassSym = kInvalidSymbol;
+    uint32_t userMarshalInnerNode = kInvalidNode;
+};
+
+struct WrapperEntry {
+    uint8_t tag = 0; // 'C' or 'e'
+    uint32_t symId = kInvalidSymbol;
+};
+
+struct SymbolMeta {
+    bool hasIvar = false;
+    uint32_t extraIvarStart = 0;
+    uint32_t extraIvarCount = 0;
 };
 
 struct IvarEntry {
@@ -60,12 +84,17 @@ struct MarshalDoc {
     uint32_t rootNode = kInvalidNode;
     std::vector<MarshalValue> nodes;
     std::vector<std::string> symbols;
+    std::vector<SymbolMeta> symbolMeta;
     std::vector<std::string> blobs;
     std::vector<uint32_t> arrayItems;
     std::vector<IvarEntry> ivars;
     std::vector<HashEntry> hashEntries;
+    std::vector<WrapperEntry> wrappers;
 
     static bool parse(const uint8_t *data, size_t size, MarshalDoc &out, QString *errorOut = nullptr);
+
+    bool setStringValue(uint32_t nodeIdx, const QString &utf8Text, bool emitRuby19Utf8Ivar);
+    bool serialize(std::vector<uint8_t> &outBytes, QString *errorOut = nullptr) const;
 
     const MarshalValue *root() const { return resolve(rootNode); }
     const MarshalValue *resolve(uint32_t nodeIdx) const;

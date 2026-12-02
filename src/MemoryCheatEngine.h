@@ -85,8 +85,21 @@ public:
     static QList<ValueType> autoScanTypesForEngine(const QString &engineHint);
     static QString encodingHintForEngine(const QString &engineHint);
 
+    struct ProcessSnapshotEntry {
+        qint64 pid = 0;
+        qint64 parentPid = 0;
+        QString exeName;
+        QString exePath;
+        quint64 workingSet = 0;
+        bool attachable = false;
+    };
+
     // Process enumeration & lifecycle
     QList<ProcessInfo> listGameProcesses(const QString &nameFilter = QString()) const;
+    static qint64 pickUnrealShippingCandidate(qint64 targetPid,
+                                              const QString &targetExePath,
+                                              const QList<ProcessSnapshotEntry> &entries);
+    static qint64 findLiveUnrealShippingPid(qint64 rootPid, const QString &targetExePath);
     qint64 resolveRecommendedRendererPid(qint64 pid) const;
     bool attach(qint64 pid, QString *err = nullptr, const QString &engineHintOverride = QString());
     void detach();

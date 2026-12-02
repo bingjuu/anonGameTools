@@ -41,6 +41,9 @@ public:
     void syncSpeedDisplay(double multiplier); // 静默同步滑块与标签显示（不回发调速请求）
 
     // 统一 4 阵营控制面板状态接口
+    enum class NativeLiveHookKind : uint8_t { None = 0, Rgss, Ue4ss, NativeText };
+    void setNativeLiveHookKind(NativeLiveHookKind kind);
+    void updateUniversalPid(qint64 pid);
     void setUniversalTranslationState(bool enabled, bool active);
     void setUniversalBridgeConnected(bool connected);
     void setSpeedModeInfo(const QString &zhBadge, const QString &enBadge,
@@ -64,6 +67,7 @@ signals:
     void mtoolRecordingToggled(const QString &gameDir, bool enabled);
     void mtoolExportRequested(const QString &gameDir);
     void mtoolClearRequested(const QString &gameDir);
+    void offlineWorkshopRequested(const engine::EngineProfile &profile);
     void openAgentRequested(const QString &prefillPrompt);
     void rpgGoldChangeRequested(qint64 gold);
     void rpgNoclipToggled(bool enabled);
@@ -83,6 +87,7 @@ private:
     void renderTranslationState(const QJsonObject &state);
     void refreshDemosaicStatus();
     void refreshUniversalHeader();
+    QString nativeLiveHookReadyText() const;
     void refreshMToolLabel();
     void refreshSpeedModeLabel();
     void applyCardMode(bool universalNonUnity);
@@ -102,6 +107,7 @@ private:
     QCheckBox *m_mtoolRecordCheck = nullptr;
     QPushButton *m_mtoolExportBtn = nullptr;
     QPushButton *m_mtoolClearBtn = nullptr;
+    QPushButton *m_offlineWorkshopBtn = nullptr;
     int m_mtoolFileCount = 0;
     quint64 m_mtoolEntryCount = 0;
     quint64 m_mtoolRecordedCount = 0;
@@ -163,6 +169,7 @@ private:
     bool m_universalMode = false;
     bool m_universalTranslationSupported = false;
     bool m_universalBridgeConnected = false;
+    NativeLiveHookKind m_nativeLiveHookKind = NativeLiveHookKind::None;
     qint64 m_universalPid = 0;
     engine::EngineProfile m_activeProfile;
     QJsonObject m_capabilities;

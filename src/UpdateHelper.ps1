@@ -22,6 +22,8 @@ function Check-AppFile([string]$relative) {
     } else {
         if ($parts[0] -match '^(?i)(bridge|platforms|generic|imageformats|networkinformation|styles|tls)$' -and $name -match '(?i)\.dll$') { return }
         if ($parts[0] -ceq 'speedhack' -and $parts.Length -eq 2 -and $name -match '^(?i)(speedhack_x64\.dll|speedhack_x86\.dll|speedhack_inject_x86\.exe)$') { return }
+        if ($parts[0] -ceq 'rgss' -and $parts.Length -eq 2 -and $name -ceq 'rgss_bridge_x86.dll') { return }
+        if ($parts[0] -ceq 'native_text' -and $parts.Length -eq 2 -and ($name -ceq 'native_text_bridge_x64.dll' -or $name -ceq 'native_text_bridge_x86.dll')) { return }
         if ($parts[0] -eq 'fonts' -and $name -match '(?i)\.(ttf|otf)$') { return }
         if ($parts[0] -eq 'translations' -and $name -match '(?i)\.qm$') { return }
         if ($parts[0] -eq 'THIRD-PARTY-NOTICES' -and $name -match '(?i)\.(txt|md)$') { return }

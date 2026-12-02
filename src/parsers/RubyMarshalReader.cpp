@@ -1,80 +1,30 @@
-#include "RubyMarshal.h"
+// Copyright 2026 anonGameTools contributors
+// SPDX-License-Identifier: Apache-2.0
 
-#include <QByteArray>
-#include <algorithm>
+#include "RubyMarshalInternal.h"
+
 #include <cmath>
 #include <cstdlib>
-#include <cstring>
-
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
 
 namespace parsers::ruby {
+using detail::decodeShiftJis;
+using detail::isValidUtf8;
+using detail::kMaxBlobBytes;
+using detail::kMaxDepth;
+using detail::kMaxNodes;
+using detail::kMaxSymbols;
+
 namespace {
-
-constexpr int kMaxDepth = 128;
-constexpr size_t kMaxNodes = 4500000;
-constexpr size_t kMaxSymbols = 500000;
-constexpr size_t kMaxBlobBytes = 128u * 1024u * 1024u;
-
-bool isValidUtf8(std::string_view sv)
-{
-    const auto *s = reinterpret_cast<const uint8_t *>(sv.data());
-    size_t i = 0;
-    const size_t n = sv.size();
-    while (i < n) {
-        const uint8_t c = s[i];
-        if (c < 0x80) {
-            ++i;
-        } else if ((c & 0xE0) == 0xC0) {
-            if (i + 1 >= n || (s[i + 1] & 0xC0) != 0x80 || c < 0xC2) return false;
-            i += 2;
-        } else if ((c & 0xF0) == 0xE0) {
-            if (i + 2 >= n || (s[i + 1] & 0xC0) != 0x80 || (s[i + 2] & 0xC0) != 0x80) return false;
-            if (c == 0xE0 && s[i + 1] < 0xA0) return false;
-            i += 3;
-        } else if ((c & 0xF8) == 0xF0) {
-            if (i + 3 >= n || (s[i + 1] & 0xC0) != 0x80 || (s[i + 2] & 0xC0) != 0x80 || (s[i + 3] & 0xC0) != 0x80) return false;
-            if (c > 0xF4 || (c == 0xF0 && s[i + 1] < 0x90) || (c == 0xF4 && s[i + 1] > 0x8F)) return false;
-            i += 4;
-        } else {
-            return false;
-        }
-    }
-    return true;
-}
-
-QString decodeShiftJis(std::string_view sv)
-{
-    if (sv.empty()) return {};
-#ifdef _WIN32
-    const int wlen = MultiByteToWideChar(932, 0, sv.data(), static_cast<int>(sv.size()), nullptr, 0);
-    if (wlen > 0) {
-        QString out(wlen, Qt::Uninitialized);
-        MultiByteToWideChar(932, 0, sv.data(), static_cast<int>(sv.size()),
-                            reinterpret_cast<LPWSTR>(out.data()), wlen);
-        return out;
-    }
-#endif
-    return QString::fromLatin1(sv.data(), static_cast<int>(sv.size()));
-}
 
 class Reader {
 public:
     Reader(const uint8_t *data, size_t size, MarshalDoc &doc, QString *err)
         : m_data(data), m_size(size), m_doc(doc), m_err(err)
     {
-        // Pre-reserve moderately to reduce reallocations on multi-MB .rvdata2 files
         const size_t estNodes = std::min<size_t>(size / 8 + 16, 1000000);
         m_doc.nodes.reserve(estNodes);
         m_doc.symbols.reserve(256);
+        m_doc.symbolMeta.reserve(256);
         m_doc.blobs.reserve(std::min<size_t>(size / 32 + 16, 250000));
         m_objectTable.reserve(std::min<size_t>(estNodes / 2 + 16, 500000));
     }
@@ -161,10 +111,9 @@ private:
         return true;
     }
 
-    bool readBlob(uint32_t &outBlobIdx)
+    bool readBlobOfLen(size_t len, uint32_t &outBlobIdx)
     {
-        size_t len = 0;
-        if (!readLength(len)) return false;
+        if (len > remaining()) return fail("Blob length exceeds remaining Ruby Marshal buffer");
         if (m_totalBlobBytes + len > kMaxBlobBytes) {
             return fail("Ruby Marshal total string/blob size cap exceeded");
         }
@@ -173,6 +122,13 @@ private:
         m_pos += len;
         m_totalBlobBytes += len;
         return true;
+    }
+
+    bool readBlob(uint32_t &outBlobIdx)
+    {
+        size_t len = 0;
+        if (!readLength(len)) return false;
+        return readBlobOfLen(len, outBlobIdx);
     }
 
     bool readSymbol(uint32_t &outSymId, int depth)
@@ -197,12 +153,18 @@ private:
             size_t ivarCount = 0;
             if (!readLength(ivarCount)) return false;
             if (ivarCount > remaining() / 2) return fail("Symbol IVAR count exceeds remaining buffer");
+            std::vector<IvarEntry> local;
+            local.reserve(std::min<size_t>(ivarCount, 16));
             for (size_t i = 0; i < ivarCount; ++i) {
                 uint32_t kSym = kInvalidSymbol;
                 uint32_t valNode = kInvalidNode;
                 if (!readSymbol(kSym, depth + 1)) return false;
                 if (!parseValue(valNode, depth + 1)) return false;
+                local.push_back(IvarEntry{kSym, valNode});
             }
+            const uint32_t start = static_cast<uint32_t>(m_doc.ivars.size());
+            m_doc.ivars.insert(m_doc.ivars.end(), local.begin(), local.end());
+            m_doc.symbolMeta[outSymId] = SymbolMeta{true, start, static_cast<uint32_t>(local.size())};
             return true;
         }
         return fail(QStringLiteral("Expected symbol tag ':', ';', or 'I', got 0x%1").arg(tag, 2, 16, QLatin1Char('0')));
@@ -215,6 +177,7 @@ private:
         if (m_doc.symbols.size() >= kMaxSymbols) return fail("Ruby Marshal symbol table cap exceeded");
         outSymId = static_cast<uint32_t>(m_doc.symbols.size());
         m_doc.symbols.emplace_back(reinterpret_cast<const char *>(m_data + m_pos), len);
+        m_doc.symbolMeta.emplace_back();
         m_pos += len;
         return true;
     }
@@ -237,6 +200,7 @@ private:
         }
         outNode = static_cast<uint32_t>(m_doc.nodes.size());
         m_doc.nodes.emplace_back();
+        m_doc.nodes[outNode].registersObject = registerObj;
         if (registerObj) {
             m_objectTable.push_back(outNode);
         }
@@ -274,38 +238,48 @@ private:
         switch (tag) {
         case '0': {
             if (!allocNode(outNode, false)) return false;
-            m_doc.nodes[outNode].kind = ValueKind::Nil;
+            auto &n = m_doc.nodes[outNode];
+            n.kind = ValueKind::Nil;
+            n.rawTag = '0';
             return true;
         }
         case 'T':
         case 'F': {
             if (!allocNode(outNode, false)) return false;
-            m_doc.nodes[outNode].kind = ValueKind::Bool;
-            m_doc.nodes[outNode].boolVal = (tag == 'T');
+            auto &n = m_doc.nodes[outNode];
+            n.kind = ValueKind::Bool;
+            n.rawTag = tag;
+            n.boolVal = (tag == 'T');
             return true;
         }
         case 'i': {
             int64_t v = 0;
             if (!readFixnum(v)) return false;
             if (!allocNode(outNode, false)) return false;
-            m_doc.nodes[outNode].kind = ValueKind::Int;
-            m_doc.nodes[outNode].intVal = v;
+            auto &n = m_doc.nodes[outNode];
+            n.kind = ValueKind::Int;
+            n.rawTag = 'i';
+            n.intVal = v;
             return true;
         }
         case ':': {
             uint32_t symId = kInvalidSymbol;
             if (!readRawSymbolBody(symId)) return false;
             if (!allocNode(outNode, false)) return false;
-            m_doc.nodes[outNode].kind = ValueKind::Symbol;
-            m_doc.nodes[outNode].symId = symId;
+            auto &n = m_doc.nodes[outNode];
+            n.kind = ValueKind::Symbol;
+            n.rawTag = ':';
+            n.symId = symId;
             return true;
         }
         case ';': {
             uint32_t symId = kInvalidSymbol;
             if (!readSymlinkBody(symId)) return false;
             if (!allocNode(outNode, false)) return false;
-            m_doc.nodes[outNode].kind = ValueKind::Symbol;
-            m_doc.nodes[outNode].symId = symId;
+            auto &n = m_doc.nodes[outNode];
+            n.kind = ValueKind::Symbol;
+            n.rawTag = ';';
+            n.symId = symId;
             return true;
         }
         case '@': {
@@ -315,16 +289,20 @@ private:
                 return fail("Out-of-bounds object link '@' in Ruby Marshal stream");
             }
             if (!allocNode(outNode, false)) return false;
-            m_doc.nodes[outNode].kind = ValueKind::Link;
-            m_doc.nodes[outNode].dataIndex = m_objectTable[static_cast<size_t>(idx)];
+            auto &n = m_doc.nodes[outNode];
+            n.kind = ValueKind::Link;
+            n.rawTag = '@';
+            n.dataIndex = m_objectTable[static_cast<size_t>(idx)];
             return true;
         }
         case '"': {
             if (!allocNode(outNode, allowRegisterObj)) return false;
             uint32_t blobIdx = 0;
             if (!readBlob(blobIdx)) return false;
-            m_doc.nodes[outNode].kind = ValueKind::String;
-            m_doc.nodes[outNode].dataIndex = blobIdx;
+            auto &n = m_doc.nodes[outNode];
+            n.kind = ValueKind::String;
+            n.rawTag = '"';
+            n.dataIndex = blobIdx;
             return true;
         }
         case '/': {
@@ -333,17 +311,18 @@ private:
             if (!readBlob(blobIdx)) return false;
             uint8_t opts = 0;
             if (!readByte(opts)) return false;
-            m_doc.nodes[outNode].kind = ValueKind::String;
-            m_doc.nodes[outNode].dataIndex = blobIdx;
+            auto &n = m_doc.nodes[outNode];
+            n.kind = ValueKind::String;
+            n.rawTag = '/';
+            n.regexpOpts = opts;
+            n.dataIndex = blobIdx;
             return true;
         }
         case 'f': {
             if (!allocNode(outNode, allowRegisterObj)) return false;
-            size_t len = 0;
-            if (!readLength(len)) return false;
-            std::string_view sv(reinterpret_cast<const char *>(m_data + m_pos), len);
-            m_pos += len;
-            // Ruby 1.8 floats may include a '\0' followed by binary mantissa bytes; truncate at '\0'.
+            uint32_t rawBlobIdx = 0;
+            if (!readBlob(rawBlobIdx)) return false;
+            std::string_view sv = m_doc.blobs[rawBlobIdx];
             const size_t nul = sv.find('\0');
             if (nul != std::string_view::npos) sv = sv.substr(0, nul);
             double val = 0.0;
@@ -357,8 +336,11 @@ private:
                 std::string tmp(sv);
                 val = std::strtod(tmp.c_str(), nullptr);
             }
-            m_doc.nodes[outNode].kind = ValueKind::Float;
-            m_doc.nodes[outNode].floatVal = val;
+            auto &n = m_doc.nodes[outNode];
+            n.kind = ValueKind::Float;
+            n.rawTag = 'f';
+            n.floatVal = val;
+            n.rawBlobIndex = rawBlobIdx;
             return true;
         }
         case 'l': {
@@ -371,12 +353,14 @@ private:
             if (words < 0) return fail("Negative Bignum length");
             const uint64_t byteCount = static_cast<uint64_t>(words) * 2ULL;
             if (byteCount > remaining()) return fail("Truncated Bignum payload");
+            uint32_t rawBlobIdx = 0;
+            if (!readBlobOfLen(static_cast<size_t>(byteCount), rawBlobIdx)) return false;
+            const std::string &raw = m_doc.blobs[rawBlobIdx];
             uint64_t mag = 0;
-            const size_t copyBytes = std::min<size_t>(static_cast<size_t>(byteCount), 8);
+            const size_t copyBytes = std::min<size_t>(raw.size(), 8);
             for (size_t i = 0; i < copyBytes; ++i) {
-                mag |= static_cast<uint64_t>(m_data[m_pos + i]) << (8 * i);
+                mag |= static_cast<uint64_t>(static_cast<uint8_t>(raw[i])) << (8 * i);
             }
-            m_pos += static_cast<size_t>(byteCount);
             int64_t signedVal = 0;
             if (sign == '+') {
                 signedVal = (mag > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
@@ -387,8 +371,12 @@ private:
                     ? std::numeric_limits<int64_t>::min()
                     : -static_cast<int64_t>(mag);
             }
-            m_doc.nodes[outNode].kind = ValueKind::Int;
-            m_doc.nodes[outNode].intVal = signedVal;
+            auto &n = m_doc.nodes[outNode];
+            n.kind = ValueKind::Int;
+            n.rawTag = 'l';
+            n.bignumSign = sign;
+            n.intVal = signedVal;
+            n.rawBlobIndex = rawBlobIdx;
             return true;
         }
         case '[': {
@@ -407,9 +395,11 @@ private:
             }
             const uint32_t start = static_cast<uint32_t>(m_doc.arrayItems.size());
             m_doc.arrayItems.insert(m_doc.arrayItems.end(), local.begin(), local.end());
-            m_doc.nodes[outNode].kind = ValueKind::Array;
-            m_doc.nodes[outNode].dataIndex = start;
-            m_doc.nodes[outNode].count = static_cast<uint32_t>(count);
+            auto &n = m_doc.nodes[outNode];
+            n.kind = ValueKind::Array;
+            n.rawTag = '[';
+            n.dataIndex = start;
+            n.count = static_cast<uint32_t>(count);
             return true;
         }
         case '{':
@@ -429,15 +419,18 @@ private:
                 if (!parseValue(v, depth + 1)) return false;
                 local.push_back(HashEntry{k, v});
             }
+            uint32_t defVal = kInvalidNode;
             if (tag == '}') {
-                uint32_t defVal = kInvalidNode;
                 if (!parseValue(defVal, depth + 1)) return false;
             }
             const uint32_t start = static_cast<uint32_t>(m_doc.hashEntries.size());
             m_doc.hashEntries.insert(m_doc.hashEntries.end(), local.begin(), local.end());
-            m_doc.nodes[outNode].kind = ValueKind::Hash;
-            m_doc.nodes[outNode].dataIndex = start;
-            m_doc.nodes[outNode].count = static_cast<uint32_t>(count);
+            auto &n = m_doc.nodes[outNode];
+            n.kind = ValueKind::Hash;
+            n.rawTag = tag;
+            n.dataIndex = start;
+            n.count = static_cast<uint32_t>(count);
+            n.defaultValueNode = defVal;
             return true;
         }
         case 'o':
@@ -462,10 +455,12 @@ private:
             }
             const uint32_t start = static_cast<uint32_t>(m_doc.ivars.size());
             m_doc.ivars.insert(m_doc.ivars.end(), local.begin(), local.end());
-            m_doc.nodes[outNode].kind = ValueKind::Object;
-            m_doc.nodes[outNode].symId = classSym;
-            m_doc.nodes[outNode].dataIndex = start;
-            m_doc.nodes[outNode].count = static_cast<uint32_t>(count);
+            auto &n = m_doc.nodes[outNode];
+            n.kind = ValueKind::Object;
+            n.rawTag = tag;
+            n.symId = classSym;
+            n.dataIndex = start;
+            n.count = static_cast<uint32_t>(count);
             return true;
         }
         case 'I': {
@@ -475,11 +470,14 @@ private:
             if (!readLength(ivarCount)) return false;
             if (ivarCount > remaining() / 2) return fail("IVAR count exceeds remaining buffer");
             StringEncoding detectedEnc = StringEncoding::Unknown;
+            std::vector<IvarEntry> local;
+            local.reserve(std::min<size_t>(ivarCount, 16));
             for (size_t i = 0; i < ivarCount; ++i) {
                 uint32_t kSym = kInvalidSymbol;
                 uint32_t valNode = kInvalidNode;
                 if (!readSymbol(kSym, depth + 1)) return false;
                 if (!parseValue(valNode, depth + 1)) return false;
+                local.push_back(IvarEntry{kSym, valNode});
                 const std::string_view kName = m_doc.symbolName(kSym);
                 if (kName == "E") {
                     const MarshalValue *v = m_doc.resolve(valNode);
@@ -498,9 +496,16 @@ private:
                     }
                 }
             }
-            if (detectedEnc != StringEncoding::Unknown && outNode < m_doc.nodes.size()
-                && m_doc.nodes[outNode].kind == ValueKind::String) {
-                m_doc.nodes[outNode].encoding = detectedEnc;
+            const uint32_t start = static_cast<uint32_t>(m_doc.ivars.size());
+            m_doc.ivars.insert(m_doc.ivars.end(), local.begin(), local.end());
+            if (outNode < m_doc.nodes.size()) {
+                auto &n = m_doc.nodes[outNode];
+                n.hasIvarWrapper = true;
+                n.extraIvarStart = start;
+                n.extraIvarCount = static_cast<uint32_t>(local.size());
+                if (detectedEnc != StringEncoding::Unknown && n.kind == ValueKind::String) {
+                    n.encoding = detectedEnc;
+                }
             }
             return true;
         }
@@ -510,9 +515,11 @@ private:
             if (!readSymbol(classSym, depth + 1)) return false;
             uint32_t blobIdx = 0;
             if (!readBlob(blobIdx)) return false;
-            m_doc.nodes[outNode].kind = ValueKind::UserDefined;
-            m_doc.nodes[outNode].symId = classSym;
-            m_doc.nodes[outNode].dataIndex = blobIdx;
+            auto &n = m_doc.nodes[outNode];
+            n.kind = ValueKind::UserDefined;
+            n.rawTag = 'u';
+            n.symId = classSym;
+            n.dataIndex = blobIdx;
             return true;
         }
         case 'U': {
@@ -521,25 +528,53 @@ private:
             if (!readSymbol(classSym, depth + 1)) return false;
             uint32_t innerNode = kInvalidNode;
             if (!parseValue(innerNode, depth + 1)) return false;
-            m_doc.nodes[outNode] = m_doc.nodes[innerNode];
-            if (m_doc.nodes[outNode].symId == kInvalidSymbol) {
-                m_doc.nodes[outNode].symId = classSym;
-            }
+            // Preserve read compatibility by copying observable fields, while keeping exact 'U' serialization metadata.
+            const MarshalValue innerCopy = m_doc.nodes[innerNode];
+            auto &n = m_doc.nodes[outNode];
+            n.kind = innerCopy.kind;
+            n.boolVal = innerCopy.boolVal;
+            n.encoding = innerCopy.encoding;
+            n.intVal = innerCopy.intVal;
+            n.floatVal = innerCopy.floatVal;
+            n.symId = (innerCopy.symId != kInvalidSymbol) ? innerCopy.symId : classSym;
+            n.dataIndex = innerCopy.dataIndex;
+            n.count = innerCopy.count;
+            n.rawTag = 'U';
+            n.registersObject = allowRegisterObj;
+            n.userMarshalClassSym = classSym;
+            n.userMarshalInnerNode = innerNode;
             return true;
         }
-        case 'C': {
-            uint32_t classSym = kInvalidSymbol;
-            if (!readSymbol(classSym, depth + 1)) return false;
-            if (!parseValue(outNode, depth + 1, allowRegisterObj)) return false;
-            if (outNode < m_doc.nodes.size() && m_doc.nodes[outNode].symId == kInvalidSymbol) {
-                m_doc.nodes[outNode].symId = classSym;
-            }
-            return true;
-        }
+        case 'C':
         case 'e': {
-            uint32_t modSym = kInvalidSymbol;
-            if (!readSymbol(modSym, depth + 1)) return false;
-            return parseValue(outNode, depth + 1, allowRegisterObj);
+            std::vector<WrapperEntry> wraps;
+            uint8_t curTag = tag;
+            while (curTag == 'C' || curTag == 'e') {
+                uint32_t sym = kInvalidSymbol;
+                if (!readSymbol(sym, depth + 1)) return false;
+                wraps.push_back(WrapperEntry{curTag, sym});
+                if (m_pos >= m_size) return fail("Unexpected EOF after Ruby Marshal wrapper tag");
+                if (m_data[m_pos] == 'C' || m_data[m_pos] == 'e') {
+                    curTag = m_data[m_pos++];
+                } else {
+                    break;
+                }
+            }
+            if (!parseValue(outNode, depth + 1, allowRegisterObj)) return false;
+            const uint32_t start = static_cast<uint32_t>(m_doc.wrappers.size());
+            m_doc.wrappers.insert(m_doc.wrappers.end(), wraps.begin(), wraps.end());
+            if (outNode < m_doc.nodes.size()) {
+                auto &n = m_doc.nodes[outNode];
+                n.wrapperStart = start;
+                n.wrapperCount = static_cast<uint32_t>(wraps.size());
+                for (const auto &w : wraps) {
+                    if (w.tag == 'C' && n.symId == kInvalidSymbol) {
+                        n.symId = w.symId;
+                        break;
+                    }
+                }
+            }
+            return true;
         }
         case 'c':
         case 'm':
@@ -547,8 +582,10 @@ private:
             if (!allocNode(outNode, allowRegisterObj)) return false;
             uint32_t blobIdx = 0;
             if (!readBlob(blobIdx)) return false;
-            m_doc.nodes[outNode].kind = ValueKind::ClassRef;
-            m_doc.nodes[outNode].dataIndex = blobIdx;
+            auto &n = m_doc.nodes[outNode];
+            n.kind = ValueKind::ClassRef;
+            n.rawTag = tag;
+            n.dataIndex = blobIdx;
             return true;
         }
         default:
@@ -568,6 +605,7 @@ private:
     std::vector<uint32_t> m_objectTable;
 };
 
+
 } // namespace
 
 bool MarshalDoc::parse(const uint8_t *data, size_t size, MarshalDoc &out, QString *errorOut)
@@ -584,7 +622,7 @@ const MarshalValue *MarshalDoc::resolve(uint32_t nodeIdx) const
         if (cur >= nodes.size()) return nullptr;
         const MarshalValue &v = nodes[cur];
         if (v.kind != ValueKind::Link) return &v;
-        if (v.dataIndex == cur) return nullptr; // self-link cycle guard
+        if (v.dataIndex == cur) return nullptr;
         cur = v.dataIndex;
     }
     return nullptr;
@@ -666,5 +704,6 @@ const MarshalValue *MarshalDoc::objectIvar(const MarshalValue &obj, std::string_
 {
     return resolve(objectIvarNode(obj, ivarName));
 }
+
 
 } // namespace parsers::ruby

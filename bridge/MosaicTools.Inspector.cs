@@ -1,0 +1,502 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.Reflection;
+using SimpleJSON;
+
+namespace UnityTools
+{
+    // 多信号一步式去马赛克诊断（POST /mosaic/inspect，4 ms 帧预算协作让出）
+    public static class MosaicInspector
+    {
+        private sealed class ScoredRow
+        {
+            public int Score;
+            public JSONObject Row;
+        }
+
+        public static IEnumerable<JSONNode> InspectFrames(JSONNode args, MosaicHost host)
+        {
+            if (host == null) throw new ArgumentNullException("host");
+            var query = args == null ? "" : (args["query"].Value ?? "").Trim();
+            var includeAll = args != null && args["includeAll"].AsBool;
+            var limit = args != null && args["limit"].AsInt > 0 ? Math.Min(args["limit"].AsInt, 200) : 50;
+
+            var rendererRows = new List<ScoredRow>();
+            var weakRendererRows = new List<ScoredRow>();
+            var cameraRows = new List<ScoredRow>();
+            var switchRows = new List<ScoredRow>();
+            var unsupported = new JSONArray();
+
+            int rendererCount = 0;
+            int graphicCount = 0;
+            int cameraCount = 0;
+            int behaviourCount = 0;
+            bool hasCubism = false;
+
+            var clock = Stopwatch.StartNew();
+
+            // 1. Renderers
+            if (host.FindRenderers != null)
+            {
+                foreach (var raw in host.FindRenderers())
+                {
+                    if (clock.ElapsedMilliseconds >= 4) { yield return null; clock = Stopwatch.StartNew(); }
+                    try
+                    {
+                        var comp = host.Project(raw);
+                        if (!host.IsAlive(comp)) continue;
+                        ++rendererCount;
+                        var typeName = comp.GetType().FullName ?? "";
+                        if (!hasCubism && typeName.IndexOf("Cubism", StringComparison.OrdinalIgnoreCase) >= 0) hasCubism = true;
+                        InspectRenderable(comp, true, query, host, rendererRows, weakRendererRows);
+                    }
+                    catch (Exception error)
+                    {
+                        unsupported.Add(new JSONObject { ["stage"] = "renderer", ["reason"] = (error.InnerException ?? error).Message });
+                    }
+                }
+            }
+
+            // 2. UI Graphics
+            if (host.FindGraphics != null)
+            {
+                foreach (var raw in host.FindGraphics())
+                {
+                    if (clock.ElapsedMilliseconds >= 4) { yield return null; clock = Stopwatch.StartNew(); }
+                    try
+                    {
+                        var comp = host.Project(raw);
+                        if (!host.IsAlive(comp)) continue;
+                        ++graphicCount;
+                        InspectRenderable(comp, false, query, host, rendererRows, weakRendererRows);
+                    }
+                    catch (Exception error)
+                    {
+                        unsupported.Add(new JSONObject { ["stage"] = "graphic", ["reason"] = (error.InnerException ?? error).Message });
+                    }
+                }
+            }
+
+            // 3. Camera post-processing effects
+            if (host.FindCameras != null)
+            {
+                foreach (var rawCam in host.FindCameras())
+                {
+                    if (clock.ElapsedMilliseconds >= 4) { yield return null; clock = Stopwatch.StartNew(); }
+                    try
+                    {
+                        var cam = host.Project(rawCam);
+                        if (!host.IsAlive(cam)) continue;
+                        ++cameraCount;
+                        foreach (var rawEff in EnumerateCameraEffects(cam, host))
+                        {
+                            var eff = host.Project(rawEff);
+                            if (!host.IsAlive(eff) || host.SameObject(eff, cam)) continue;
+                            InspectCameraEffect(eff, query, host, cameraRows);
+                        }
+                    }
+                    catch (Exception error)
+                    {
+                        unsupported.Add(new JSONObject { ["stage"] = "camera", ["reason"] = (error.InnerException ?? error).Message });
+                    }
+                }
+            }
+
+            // 4. Mosaic switch components (MonoBehaviours — safe field/field-backed property scan via TypeSearch.CollectHierarchyMembers)
+            if (host.FindMonoBehaviours != null)
+            {
+                foreach (var rawMb in host.FindMonoBehaviours())
+                {
+                    if (clock.ElapsedMilliseconds >= 4) { yield return null; clock = Stopwatch.StartNew(); }
+                    try
+                    {
+                        var mb = host.Project(rawMb);
+                        if (!host.IsAlive(mb)) continue;
+                        ++behaviourCount;
+                        var type = mb.GetType();
+                        var fullName = type.FullName ?? "";
+                        if (!hasCubism && fullName.IndexOf("Cubism", StringComparison.OrdinalIgnoreCase) >= 0) hasCubism = true;
+                        if (!MosaicReflect.IsGameBehaviourType(type)) continue;
+                        InspectSwitchBehaviour(mb, type, query, host, switchRows);
+                    }
+                    catch (Exception error)
+                    {
+                        unsupported.Add(new JSONObject { ["stage"] = "switch", ["reason"] = (error.InnerException ?? error).Message });
+                    }
+                }
+            }
+
+            // If no strong/medium renderer hits, surface weak heuristic hits automatically
+            if (includeAll || rendererRows.Count == 0)
+                rendererRows.AddRange(weakRendererRows);
+
+            var result = new JSONObject();
+            var overview = host.SceneSummary != null ? host.SceneSummary() : new JSONObject();
+            overview["runtime"] = host.Runtime ?? "mono";
+            overview["rendererCount"] = rendererCount;
+            overview["graphicCount"] = graphicCount;
+            overview["cameraCount"] = cameraCount;
+            overview["monoBehaviourCount"] = behaviourCount;
+            overview["hasCubism"] = hasCubism;
+            overview["activeUndoBatches"] = LiveDemosaic.UndoStackDepth;
+            overview["eikanya"] = BuildEikanyaStatus();
+
+            result["sceneOverview"] = overview;
+            result["renderers"] = SortAndCap(rendererRows, limit);
+            result["totalRenderers"] = rendererRows.Count;
+            result["cameraEffects"] = SortAndCap(cameraRows, limit);
+            result["switches"] = SortAndCap(switchRows, limit);
+            result["unsupported"] = unsupported;
+
+            // Optional live config readback in the same round-trip when controller passes configGuids
+            if (args != null && args["configGuids"].IsArray && args["configGuids"].Count > 0)
+            {
+                try
+                {
+                    var cfgNode = DemosaicBridge.Config(new JSONObject { ["guids"] = args["configGuids"], ["reload"] = false });
+                    if (cfgNode != null && cfgNode["configs"] != null) result["configs"] = cfgNode["configs"];
+                }
+                catch { }
+            }
+
+            yield return result;
+        }
+
+        private static JSONObject BuildEikanyaStatus()
+        {
+            var status = new JSONObject();
+            status["available"] = DemosaicBridge.ActionsAvailable;
+            if (DemosaicBridge.ActionsAvailable)
+            {
+                try
+                {
+                    var snap = DemosaicBridge.Action(new JSONObject { ["action"] = "status" });
+                    var running = snap != null && snap["error"].Value != "eikanya-not-running" && snap["error"].Value != "eikanya-not-loaded";
+                    status["running"] = running;
+                    if (running)
+                    {
+                        if (snap["processed"] != null) status["processed"] = snap["processed"];
+                        if (snap["scanning"] != null) status["scanning"] = snap["scanning"];
+                    }
+                }
+                catch { status["running"] = false; }
+            }
+            else
+            {
+                status["running"] = false;
+            }
+            return status;
+        }
+
+        private static IEnumerable<object> EnumerateCameraEffects(object cam, MosaicHost host)
+        {
+            if (host.GetCameraEffects != null)
+            {
+                foreach (var item in host.GetCameraEffects(cam)) yield return item;
+                yield break;
+            }
+            var go = MosaicReflect.GetGameObject(cam);
+            if (go == null) yield break;
+            var getComps = go.GetType().GetMethod("GetComponents", MosaicReflect.InstanceFlags, null, Type.EmptyTypes, null);
+            if (getComps == null) yield break;
+            var raw = getComps.Invoke(go, null) as IEnumerable;
+            if (raw == null) yield break;
+            foreach (var item in raw) yield return item;
+        }
+
+        private static void InspectRenderable(object comp, bool isRenderer, string query, MosaicHost host,
+            List<ScoredRow> hits, List<ScoredRow> weakHits)
+        {
+            var go = MosaicReflect.GetGameObject(comp);
+            var goName = MosaicReflect.GetString(go, "name");
+            var parentName = MosaicReflect.ParentName(go);
+            var path = MosaicReflect.HierarchyPath(go);
+            var scene = MosaicReflect.ScenePath(go);
+
+            int bestScore = 0;
+            var signals = new JSONArray();
+            var matchedMaterials = new JSONArray();
+            bool hasActiveProp = false;
+            bool hasActiveKeyword = false;
+            int matchedSlotCount = 0;
+
+            int goScore = ScoreWithQuery(goName, query);
+            if (goScore > 0) { bestScore = Math.Max(bestScore, goScore); signals.Add("object-name:" + goName); }
+            int parentScore = ScoreWithQuery(parentName, query);
+            if (parentScore >= 2) { bestScore = Math.Max(bestScore, parentScore - 1); signals.Add("parent-name:" + parentName); }
+
+            // Check sharedMesh on SkinnedMeshRenderer (no extra GetComponent calls)
+            var sharedMesh = MosaicReflect.GetMember(comp, "sharedMesh");
+            if (sharedMesh != null && host.IsAlive(sharedMesh))
+            {
+                var meshName = MosaicReflect.GetString(sharedMesh, "name");
+                int meshScore = ScoreWithQuery(meshName, query);
+                if (meshScore > 0) { bestScore = Math.Max(bestScore, meshScore); signals.Add("mesh-name:" + meshName); }
+            }
+
+            object rawMats;
+            var materials = MosaicReflect.ReadMaterialList(comp, isRenderer, out rawMats);
+            for (int i = 0; i < materials.Count; ++i)
+            {
+                var mat = materials[i];
+                if (mat == null || !host.IsAlive(mat)) continue;
+                var matName = MosaicReflect.GetString(mat, "name");
+                var shader = MosaicReflect.GetMember(mat, "shader");
+                var shaderAlive = shader != null && host.IsAlive(shader);
+                var shaderName = shaderAlive ? MosaicReflect.GetString(shader, "name") : "";
+
+                int matScore = ScoreWithQuery(matName, query);
+                int shaderScore = ScoreWithQuery(shaderName, query);
+
+                var matchedProps = FindMatchedShaderProperties(mat, shaderAlive ? shader : null);
+                var matchedKws = FindMatchedKeywords(mat);
+
+                bool slotHit = matScore > 0 || shaderScore > 0 || matchedProps.Count > 0 || matchedKws.Count > 0;
+                if (!slotHit) continue;
+
+                ++matchedSlotCount;
+                if (matScore > 0) { bestScore = Math.Max(bestScore, matScore); signals.Add("material:" + matName); }
+                if (shaderScore > 0) { bestScore = Math.Max(bestScore, shaderScore); signals.Add("shader:" + shaderName); }
+                if (matchedProps.Count > 0)
+                {
+                    bestScore = Math.Max(bestScore, 3);
+                    foreach (var p in matchedProps.Children)
+                    {
+                        var val = p["value"].AsFloat;
+                        if (Math.Abs(val) > 1e-4f) hasActiveProp = true;
+                        signals.Add("shader-prop:" + p["name"].Value + "=" + p["value"].Value);
+                    }
+                }
+                if (matchedKws.Count > 0)
+                {
+                    bestScore = Math.Max(bestScore, 3);
+                    hasActiveKeyword = true;
+                    foreach (var kw in matchedKws.Children) signals.Add("keyword:" + kw.Value);
+                }
+
+                var matRow = new JSONObject
+                {
+                    ["index"] = i,
+                    ["name"] = matName,
+                    ["shader"] = shaderName
+                };
+                if (matchedProps.Count > 0) matRow["matchedProperties"] = matchedProps;
+                if (matchedKws.Count > 0) matRow["matchedKeywords"] = matchedKws;
+                matchedMaterials.Add(matRow);
+            }
+
+            if (bestScore <= 0) return;
+
+            string recommended;
+            if (hasActiveProp) recommended = "zero-shader-prop";
+            else if (hasActiveKeyword) recommended = "disable-keyword";
+            else if (isRenderer && materials.Count > 1 && matchedSlotCount > 0 && matchedSlotCount < materials.Count) recommended = "transparent-slot";
+            else recommended = "disable-renderer";
+
+            var row = new JSONObject
+            {
+                ["objectId"] = host.Register(comp),
+                ["gameObjectId"] = go == null ? "" : host.Register(go),
+                ["kind"] = isRenderer ? "renderer" : "graphic",
+                ["type"] = comp.GetType().AssemblyQualifiedName,
+                ["name"] = goName,
+                ["path"] = path,
+                ["scene"] = scene,
+                ["enabled"] = MosaicReflect.GetBool(comp, "enabled", true),
+                ["activeSelf"] = go == null ? true : MosaicReflect.GetBool(go, "activeSelf", true),
+                ["materialCount"] = materials.Count,
+                ["materials"] = matchedMaterials,
+                ["score"] = bestScore + (hasActiveProp ? 2 : 0) + (hasActiveKeyword ? 1 : 0),
+                ["signals"] = signals,
+                ["recommendedMode"] = recommended
+            };
+
+            var entry = new ScoredRow { Score = row["score"].AsInt, Row = row };
+            if (bestScore >= 2) hits.Add(entry);
+            else weakHits.Add(entry);
+        }
+
+        private static JSONArray FindMatchedShaderProperties(object mat, object shader)
+        {
+            var props = new JSONArray();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            bool usedShaderApi = false;
+
+            if (shader != null)
+            {
+                var getCount = shader.GetType().GetMethod("GetPropertyCount", MosaicReflect.InstanceFlags, null, Type.EmptyTypes, null);
+                var getName = shader.GetType().GetMethod("GetPropertyName", MosaicReflect.InstanceFlags, null, new[] { typeof(int) }, null);
+                var getType = shader.GetType().GetMethod("GetPropertyType", MosaicReflect.InstanceFlags, null, new[] { typeof(int) }, null);
+                if (getCount != null && getName != null)
+                {
+                    try
+                    {
+                        int count = Convert.ToInt32(getCount.Invoke(shader, null), CultureInfo.InvariantCulture);
+                        usedShaderApi = count > 0;
+                        for (int i = 0; i < count; ++i)
+                        {
+                            var propName = getName.Invoke(shader, new object[] { i }) as string;
+                            if (!MosaicNames.MatchesShaderProperty(propName) || !seen.Add(propName)) continue;
+                            var propType = getType == null ? "Float" : Convert.ToString(getType.Invoke(shader, new object[] { i }), CultureInfo.InvariantCulture);
+                            if (propType != null && (propType.IndexOf("Texture", StringComparison.OrdinalIgnoreCase) >= 0
+                                || propType.IndexOf("Color", StringComparison.OrdinalIgnoreCase) >= 0
+                                || propType.IndexOf("Vector", StringComparison.OrdinalIgnoreCase) >= 0))
+                                continue;
+                            TryAddFloatProp(mat, propName, propType ?? "Float", props);
+                        }
+                    }
+                    catch { usedShaderApi = false; }
+                }
+            }
+
+            if (!usedShaderApi)
+            {
+                for (int i = 0; i < MosaicNames.CommonShaderProperties.Length; ++i)
+                {
+                    var propName = MosaicNames.CommonShaderProperties[i];
+                    if (!seen.Add(propName)) continue;
+                    try
+                    {
+                        if (MosaicReflect.HasProperty(mat, propName))
+                            TryAddFloatProp(mat, propName, "Float", props);
+                    }
+                    catch { }
+                }
+            }
+
+            return props;
+        }
+
+        private static void TryAddFloatProp(object mat, string propName, string propType, JSONArray props)
+        {
+            try
+            {
+                var val = MosaicReflect.GetFloat(mat, propName);
+                props.Add(new JSONObject
+                {
+                    ["name"] = propName,
+                    ["type"] = propType,
+                    ["value"] = val
+                });
+            }
+            catch { }
+        }
+
+        private static JSONArray FindMatchedKeywords(object mat)
+        {
+            var matched = new JSONArray();
+            try
+            {
+                var kws = MosaicReflect.GetKeywords(mat);
+                for (int i = 0; i < kws.Count; ++i)
+                    if (MosaicNames.MatchesShaderKeyword(kws[i])) matched.Add(kws[i]);
+            }
+            catch { }
+            return matched;
+        }
+
+        private static void InspectCameraEffect(object effect, string query, MosaicHost host, List<ScoredRow> cameraRows)
+        {
+            var typeName = effect.GetType().Name;
+            int score = ScoreWithQuery(typeName, query);
+            if (score <= 0) return;
+
+            var camSignals = new JSONArray();
+            camSignals.Add("camera-effect:" + typeName);
+            var go = MosaicReflect.GetGameObject(effect);
+            var row = new JSONObject
+            {
+                ["objectId"] = host.Register(effect),
+                ["gameObjectId"] = go == null ? "" : host.Register(go),
+                ["kind"] = "camera-effect",
+                ["type"] = effect.GetType().AssemblyQualifiedName,
+                ["name"] = MosaicReflect.GetString(go, "name"),
+                ["path"] = MosaicReflect.HierarchyPath(go),
+                ["scene"] = MosaicReflect.ScenePath(go),
+                ["enabled"] = MosaicReflect.GetBool(effect, "enabled", true),
+                ["score"] = score,
+                ["signals"] = camSignals,
+                ["recommendedMode"] = "disable-camera-effect"
+            };
+            cameraRows.Add(new ScoredRow { Score = score, Row = row });
+        }
+
+        private static void InspectSwitchBehaviour(object mb, Type type, string query, MosaicHost host, List<ScoredRow> switchRows)
+        {
+            int typeScore = ScoreWithQuery(type.Name, query);
+            var members = TypeSearch.CollectHierarchyMembers(type, false);
+            var go = MosaicReflect.GetGameObject(mb);
+
+            for (int i = 0; i < members.Count; ++i)
+            {
+                var member = members[i];
+                if (host.IsField != null && !host.IsField(member)) continue;
+                var field = member as FieldInfo;
+                var prop = member as PropertyInfo;
+                if (field == null && prop == null) continue;
+                if (field != null && field.IsStatic) continue;
+                if (prop != null && (prop.GetGetMethod(true) == null || prop.GetGetMethod(true).IsStatic)) continue;
+
+                var memberType = field != null ? field.FieldType : prop.PropertyType;
+                if (!IsSwitchValueType(memberType)) continue;
+
+                var name = member.Name ?? "";
+                if (name == "enabled" || (member.DeclaringType != null && !MosaicReflect.IsGameBehaviourType(member.DeclaringType))) continue;
+                bool memberMatch = MosaicNames.MatchesSwitchMember(name)
+                    || (!String.IsNullOrEmpty(query) && name.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0);
+                if (!memberMatch && !(typeScore >= 2 && memberType == typeof(bool))) continue;
+
+                object val;
+                try { val = field != null ? field.GetValue(mb) : prop.GetValue(mb, null); }
+                catch { continue; }
+
+                bool writable = field != null ? !(field.IsInitOnly || field.IsLiteral) : prop.CanWrite;
+                int score = Math.Max(typeScore, MosaicNames.MatchScore(name));
+                if (score <= 0) score = 2;
+
+                var row = new JSONObject
+                {
+                    ["objectId"] = host.Register(mb),
+                    ["gameObjectId"] = go == null ? "" : host.Register(go),
+                    ["type"] = type.AssemblyQualifiedName,
+                    ["name"] = MosaicReflect.GetString(go, "name"),
+                    ["path"] = MosaicReflect.HierarchyPath(go),
+                    ["scene"] = MosaicReflect.ScenePath(go),
+                    ["member"] = name,
+                    ["memberType"] = memberType.FullName ?? memberType.Name,
+                    ["value"] = val == null ? "null" : Convert.ToString(val, CultureInfo.InvariantCulture),
+                    ["writable"] = writable,
+                    ["score"] = score,
+                    ["recommendedMode"] = "set-switch"
+                };
+                if (member.DeclaringType != type) row["declaringType"] = member.DeclaringType.FullName ?? member.DeclaringType.Name;
+                switchRows.Add(new ScoredRow { Score = score, Row = row });
+            }
+        }
+
+        private static bool IsSwitchValueType(Type t)
+        {
+            return t == typeof(bool) || t == typeof(int) || t == typeof(float) || t == typeof(byte) || t == typeof(short);
+        }
+
+        private static int ScoreWithQuery(string text, string query)
+        {
+            if (String.IsNullOrEmpty(text)) return 0;
+            int score = MosaicNames.MatchScore(text);
+            if (!String.IsNullOrEmpty(query) && text.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0)
+                score = Math.Max(score, 3);
+            return score;
+        }
+
+        private static JSONArray SortAndCap(List<ScoredRow> list, int limit)
+        {
+            list.Sort((a, b) => b.Score.CompareTo(a.Score));
+            var arr = new JSONArray();
+            for (int i = 0; i < list.Count && i < limit; ++i) arr.Add(list[i].Row);
+            return arr;
+        }
+    }
+}

@@ -10,6 +10,9 @@
 #include <QString>
 #include <QStringList>
 #include <QTimer>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include "ConfigManager.h"
 
 // 本地翻译模型管理器：
@@ -28,6 +31,8 @@ public:
         const char *downloadUrl;
         const char *descZh;
         const char *descEn;
+        const char *mmprojFileName = nullptr;
+        const char *mmprojDownloadUrl = nullptr;
     };
 
     struct ModelEntry {
@@ -60,14 +65,20 @@ public:
 
     static constexpr const char *kDefaultRuntimeUrl =
         "https://github.com/ggml-org/llama.cpp/releases/download/b12843/llama-b12843-bin-win-vulkan-x64.zip";
+    static constexpr const char *kDefaultRuntimeSha256 =
+        "36c21a6f74695b573a9099cc78073d2b880e01c71faf43414c2bc3c1dea90826";
     static constexpr const char *kDefaultModelUrl =
         "https://huggingface.co/SakuraLLM/GalTransl-v4-4B-2601/resolve/main/Galtransl-v4-4B-2601-Q5_K_S.gguf";
     static constexpr const char *kDefaultModelFileName =
         "Galtransl-v4-4B-2601-Q5_K_S.gguf";
 
     static const QList<BuiltInModel> &builtInModels();
+    static const QList<BuiltInModel> &builtInVlmModels();
     static const BuiltInModel *findBuiltInModel(const QString &fileName);
+    static const BuiltInModel *findBuiltInVlmModel(const QString &fileName);
+    static const BuiltInModel *findAnyBuiltInModel(const QString &fileName);
     static QString normalizeModelFileName(const QString &raw);
+    static int defaultVlmPort(const AppConfig &cfg);
 
     explicit LocalModelServer(QObject *parent = nullptr);
     ~LocalModelServer() override;
@@ -79,18 +90,23 @@ public:
     QString runtimeExePath() const;
     QString defaultModelPath() const;
     QString effectiveModelPath(const AppConfig &cfg) const;
+    QString effectiveMmprojPath(const AppConfig &cfg) const;
     QList<ModelEntry> listModels() const;
+    QList<ModelEntry> listVlmModels() const;
     bool isRuntimeReady() const;
     bool isModelReady(const AppConfig &cfg) const;
     bool isReadyToStart(const AppConfig &cfg) const;
 
-    static QStringList buildLaunchArgs(const QString &modelPath, int port, bool gpu, const QString &alias);
+    static QStringList buildLaunchArgs(const QString &modelPath, int port, bool gpu, const QString &alias,
+                                       const QString &mmprojPath = {}, const QString &apiKey = {});
 
     // 状态查询
     State state() const { return m_state; }
     Backend activeBackend() const { return m_activeBackend; }
     int activePort() const { return m_activePort; }
     QString activeModelFileName() const { return m_activeModelFileName; }
+    QString runtimeApiKey() const;
+    std::function<QString()> apiKeyProvider() const;
     QString lastErrorZh() const { return m_lastErrorZh; }
     QString lastErrorEn() const { return m_lastErrorEn; }
     bool isRunning() const { return m_state == State::Running; }
@@ -104,10 +120,13 @@ public:
     void clearErrorIfStopped();
     bool waitForReady(int timeoutMs = 125000);
 
-    // 测试覆盖钩子（仅用于离线单元测试，不增加运行期配置膨胀）
+    // 测试覆盖钩子与端口覆盖（仅用于离线单元测试或独立 VLM 端口，不增加运行期配置膨胀）
     void setBaseDir(const QString &dir);
     void setRuntimeUrl(const QString &url);
+    void setRuntimeSha256ForTest(const QString &hex);
     void setModelUrl(const QString &url);
+    void setMmprojUrl(const QString &url);
+    void setPortOverride(int port);
     void setHealthPollIntervalMs(int ms);
     void setStartupTimeoutMs(int ms);
     void setDownloadIdleTimeoutMs(int ms);
@@ -163,7 +182,10 @@ private:
     // 路径与可覆盖参数
     QString m_baseDirOverride;
     QString m_runtimeUrl = QString::fromLatin1(kDefaultRuntimeUrl);
+    QString m_runtimeSha256OverrideForTest;
     QString m_modelUrlOverride;
+    QString m_mmprojUrlOverride;
+    int m_portOverride = 0;
     int m_healthPollIntervalMs = 250;
     int m_startupTimeoutMs = 120000;
     int m_downloadIdleTimeoutMs = 60000;
@@ -178,6 +200,7 @@ private:
     // 下载状态
     bool m_needDownloadRuntime = false;
     bool m_needDownloadModel = false;
+    bool m_needDownloadMmproj = false;
     QString m_downloadStage;
     QString m_downloadUrl;
     QString m_downloadTargetPath;
@@ -207,4 +230,10 @@ private:
     bool m_stoppingProcess = false;
     QByteArray m_logLineBuffer;
     QStringList m_recentLogs;
+
+    struct ApiKeyHolder {
+        mutable std::mutex mtx;
+        QString key;
+    };
+    std::shared_ptr<ApiKeyHolder> m_apiKeyHolder;
 };

@@ -167,8 +167,28 @@ bool ensureTranslatorPlugin(const QString &gameDir, const QString &sourceDllName
 // 端点插件 + ini 路由（Endpoint/并发/每请求行数/[Custom] Url 端口）
 bool configureTranslationLaunch(const QString &gameDir, const AppConfig &config, bool il2cpp, QString *err);
 
+// —— XUAT [Texture] 图片纹理翻译配置（不触碰其它节与用户键） ——
+struct XuatTextureSettings {
+    bool enableTranslation = true;
+    bool enableDumping = false;
+    bool enableSpriteHooking = false;
+    bool loadUnmodifiedTextures = false;
+    QString textureDirectory = QStringLiteral("Translation\\{Lang}\\Texture");
+    QString hashStrategy = QStringLiteral("FromImageName");
+};
+bool readXuatTextureSettings(const QString &gameDir, XuatTextureSettings &out);
+bool isXuatTextureTranslationEnabled(const QString &gameDir);
+bool configureXuatTextureTranslation(const QString &gameDir,
+                                     const XuatTextureSettings &settings,
+                                     QString *err = nullptr,
+                                     bool commitRestorePoint = true);
+bool configureXuatTextureTranslation(const QString &gameDir, bool enable, QString *err = nullptr);
+
 // —— 以下供内部复用与单元测试 ——
 QDir vendorDir();
+bool isSafeArchiveEntry(const QString &entry);
+QString expectedSha256ForPinnedUrl(const QString &url);
+void setDownloadSha256OverrideForTest(const QString &url, const QString &sha256);
 bool extractZip(const QString &zipPath, const QString &destDir, QString *err = nullptr);
 bool downloadFileSync(const QString &url, const QString &dest, QString *err);
 bool hasPluginDll(const QString &gameDir, const QString &nameContains); // BepInEx/plugins 递归查找

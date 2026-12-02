@@ -1,0 +1,5 @@
+LIBRARY rgss_bridge_x86
+EXPORTS
+    agt_rgss_is_enabled
+    agt_rgss_lookup
+    agt_rgss_poll_version

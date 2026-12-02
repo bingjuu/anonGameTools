@@ -1,0 +1,597 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.IO;
+using System.Reflection;
+
+namespace UnityTools
+{
+    public static partial class FontFallback
+    {
+        // --- Live object discovery & list manipulation (Mono & IL2CPP) ---
+
+        private static List<object> FindLiveFontAssets(RuntimeEnv env)
+        {
+            var result = new List<object>();
+            if (env == null || env.ResourcesType == null || env.TmpFontAssetType == null) return result;
+
+            object raw = null;
+            // Mono: Resources.FindObjectsOfTypeAll(System.Type)
+            var monoMethod = env.ResourcesType.GetMethod("FindObjectsOfTypeAll", StaticFlags, null, new[] { typeof(Type) }, null);
+            if (monoMethod != null)
+            {
+                raw = monoMethod.Invoke(null, new object[] { env.TmpFontAssetType });
+            }
+            else if (env.Il2CppTypeHelper != null)
+            {
+                // IL2CPP: Resources.FindObjectsOfTypeAll(Il2CppSystem.Type) via Il2CppType.From(clrType)
+                var fromMethod = env.Il2CppTypeHelper.GetMethod("From", StaticFlags, null, new[] { typeof(Type) }, null);
+                if (fromMethod != null)
+                {
+                    var il2cppType = fromMethod.Invoke(null, new object[] { env.TmpFontAssetType });
+                    if (il2cppType != null)
+                    {
+                        var il2cppMethod = env.ResourcesType.GetMethod("FindObjectsOfTypeAll", StaticFlags, null, new[] { il2cppType.GetType() }, null);
+                        if (il2cppMethod == null)
+                        {
+                            foreach (var m in env.ResourcesType.GetMethods(StaticFlags))
+                            {
+                                if (m.Name != "FindObjectsOfTypeAll" || m.IsGenericMethodDefinition) continue;
+                                var mp = m.GetParameters();
+                                if (mp.Length == 1 && mp[0].ParameterType.IsInstanceOfType(il2cppType)) { il2cppMethod = m; break; }
+                            }
+                        }
+                        if (il2cppMethod != null) raw = il2cppMethod.Invoke(null, new[] { il2cppType });
+                    }
+                }
+            }
+
+            if (raw == null)
+            {
+                foreach (var m in env.ResourcesType.GetMethods(StaticFlags))
+                {
+                    if (m.Name == "FindObjectsOfTypeAll" && m.IsGenericMethodDefinition && m.GetParameters().Length == 0)
+                    {
+                        raw = m.MakeGenericMethod(env.TmpFontAssetType).Invoke(null, null);
+                        break;
+                    }
+                }
+            }
+
+            if (raw == null) return result;
+            foreach (var item in EnumerateAny(raw))
+            {
+                var projected = CastToType(item, env.TmpFontAssetType);
+                if (!IsUnityNull(projected) && env.TmpFontAssetType.IsInstanceOfType(projected))
+                    result.Add(projected);
+            }
+            return result;
+        }
+
+        private static bool AttachToTmpSettings(Type tmpSettingsType, object settingsInstance, object fallbackAsset)
+        {
+            if (tmpSettingsType == null || IsUnityNull(settingsInstance) || IsUnityNull(fallbackAsset)) return false;
+            object list = null;
+            var staticProp = tmpSettingsType.GetProperty("fallbackFontAssets", StaticFlags);
+            if (staticProp != null && staticProp.CanRead) list = staticProp.GetValue(null, null);
+            if (list == null) list = GetMemberValue(settingsInstance, "m_fallbackFontAssets") ?? GetMemberValue(settingsInstance, "fallbackFontAssets");
+            if (list == null)
+            {
+                var listType = GetMemberDeclaredType(settingsInstance.GetType(), "m_fallbackFontAssets")
+                    ?? GetMemberDeclaredType(settingsInstance.GetType(), "fallbackFontAssets")
+                    ?? (staticProp != null ? staticProp.PropertyType : null);
+                if (listType != null)
+                {
+                    try { list = Activator.CreateInstance(listType); } catch { }
+                    if (list != null)
+                    {
+                        if (!SetMemberValue(settingsInstance, "m_fallbackFontAssets", list))
+                        {
+                            if (!SetMemberValue(settingsInstance, "fallbackFontAssets", list)
+                                && staticProp != null && staticProp.CanWrite)
+                            {
+                                try { staticProp.SetValue(null, list, null); } catch { }
+                            }
+                        }
+                    }
+                }
+            }
+            if (list == null) return false;
+            return ListAddUnique(list, fallbackAsset);
+        }
+
+        private static bool ListAddUnique(object list, object item)
+        {
+            if (list == null || IsUnityNull(item)) return false;
+            var listType = list.GetType();
+            var itemType = item.GetType();
+            var key = new TypePair(listType, itemType);
+            ListAccessors acc;
+            if (!_listAccessCache.TryGetValue(key, out acc))
+            {
+                var countProp = listType.GetProperty("Count", InstanceFlags);
+                var getItem = listType.GetMethod("get_Item", InstanceFlags, null, new[] { typeof(int) }, null);
+                MethodInfo addMethod = null;
+                foreach (var m in listType.GetMethods(InstanceFlags))
+                {
+                    if (m.Name != "Add") continue;
+                    var p = m.GetParameters();
+                    if (p.Length == 1 && p[0].ParameterType.IsAssignableFrom(itemType)) { addMethod = m; break; }
+                }
+                acc = (countProp != null && getItem != null && addMethod != null)
+                    ? new ListAccessors { CountProp = countProp, GetItem = getItem, AddMethod = addMethod }
+                    : null;
+                _listAccessCache[key] = acc;
+            }
+            if (acc == null) return false;
+
+            var count = (int)acc.CountProp.GetValue(list, null);
+            for (int i = 0; i < count; ++i)
+            {
+                var existing = acc.GetItem.Invoke(list, new object[] { i });
+                if (SameObject(existing, item)) return false;
+            }
+            acc.AddMethod.Invoke(list, new[] { item });
+            return true;
+        }
+
+        // --- Persistence, shader & reflection helpers ---
+
+        private static void MarkPersistent(RuntimeEnv env, object obj)
+        {
+            if (IsUnityNull(obj)) return;
+            SetDontUnloadUnusedAsset(obj);
+            if (env != null && env.UnityObjectType != null)
+            {
+                try
+                {
+                    MethodInfo dontDestroy = null;
+                    foreach (var m in env.UnityObjectType.GetMethods(StaticFlags))
+                    {
+                        if (m.Name != "DontDestroyOnLoad") continue;
+                        var p = m.GetParameters();
+                        if (p.Length == 1 && p[0].ParameterType.IsInstanceOfType(obj)) { dontDestroy = m; break; }
+                    }
+                    if (dontDestroy != null) dontDestroy.Invoke(null, new[] { obj });
+                }
+                catch { }
+            }
+        }
+
+        private static void SetDontUnloadUnusedAsset(object obj)
+        {
+            if (IsUnityNull(obj)) return;
+            try
+            {
+                var prop = obj.GetType().GetProperty("hideFlags", InstanceFlags);
+                if (prop == null || !prop.CanRead || !prop.CanWrite) return;
+                var current = Convert.ToInt32(prop.GetValue(obj, null));
+                var updated = current | HideFlagsDontUnloadUnusedAsset;
+                prop.SetValue(obj, prop.PropertyType.IsEnum ? Enum.ToObject(prop.PropertyType, updated) : (object)updated, null);
+            }
+            catch { }
+        }
+
+        private static object GetTmpSettingsInstance(Type tmpSettingsType)
+        {
+            if (tmpSettingsType == null) return null;
+            try
+            {
+                var prop = tmpSettingsType.GetProperty("instance", StaticFlags);
+                if (prop != null && prop.CanRead) return prop.GetValue(null, null);
+                var field = tmpSettingsType.GetField("s_Instance", StaticFlags) ?? tmpSettingsType.GetField("instance", StaticFlags);
+                if (field != null) return field.GetValue(null);
+            }
+            catch { }
+            return null;
+        }
+
+        private static object ConstructMaterial(Type materialType, object shader)
+        {
+            if (materialType == null || shader == null) return null;
+            foreach (var ctor in materialType.GetConstructors(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance))
+            {
+                var p = ctor.GetParameters();
+                if (p.Length == 1 && p[0].ParameterType.IsInstanceOfType(shader))
+                    return ctor.Invoke(new[] { shader });
+            }
+            return null;
+        }
+
+        private static object GetAtlasTexture(object fontAsset)
+        {
+            var tex = GetMemberValue(fontAsset, "atlasTexture");
+            if (!IsUnityNull(tex)) return tex;
+            var textures = GetMemberValue(fontAsset, "atlasTextures");
+            if (textures != null)
+            {
+                foreach (var item in EnumerateAny(textures))
+                    if (!IsUnityNull(item)) return item;
+            }
+            return GetMemberValue(fontAsset, "atlas");
+        }
+
+        private static void InvokeMaterialSetter(object material, string methodName, string propName, object value)
+        {
+            if (IsUnityNull(material) || value == null) return;
+            foreach (var m in material.GetType().GetMethods(InstanceFlags))
+            {
+                if (m.Name != methodName) continue;
+                var p = m.GetParameters();
+                if (p.Length == 2 && p[0].ParameterType == typeof(string) && p[1].ParameterType.IsInstanceOfType(value))
+                {
+                    try { m.Invoke(material, new[] { propName, value }); } catch { }
+                    return;
+                }
+            }
+        }
+
+        private static int GetIntMember(object target, string name, int defaultValue)
+        {
+            var val = GetMemberValue(target, name);
+            if (val == null) return defaultValue;
+            try { return Convert.ToInt32(val); } catch { return defaultValue; }
+        }
+
+        private static object GetMemberValue(object target, string name)
+        {
+            if (target == null) return null;
+            var type = target.GetType();
+            var prop = type.GetProperty(name, InstanceFlags);
+            if (prop != null && prop.CanRead && prop.GetIndexParameters().Length == 0)
+            {
+                try { return prop.GetValue(target, null); } catch { return null; }
+            }
+            var field = type.GetField(name, InstanceFlags);
+            if (field != null)
+            {
+                try { return field.GetValue(target); } catch { return null; }
+            }
+            return null;
+        }
+
+        private static bool SetMemberValue(object target, string name, object value)
+        {
+            if (target == null) return false;
+            var type = target.GetType();
+            var prop = type.GetProperty(name, InstanceFlags);
+            if (prop != null && prop.CanWrite && prop.GetIndexParameters().Length == 0)
+            {
+                prop.SetValue(target, value, null);
+                return true;
+            }
+            var field = type.GetField(name, InstanceFlags);
+            if (field != null)
+            {
+                field.SetValue(target, value);
+                return true;
+            }
+            return false;
+        }
+
+        private static Type GetMemberDeclaredType(Type type, string name)
+        {
+            if (type == null) return null;
+            var prop = type.GetProperty(name, InstanceFlags);
+            if (prop != null) return prop.PropertyType;
+            var field = type.GetField(name, InstanceFlags);
+            return field != null ? field.FieldType : null;
+        }
+
+        private static object CastToType(object obj, Type targetType)
+        {
+            if (obj == null || targetType == null || targetType.IsInstanceOfType(obj)) return obj;
+            var srcType = obj.GetType();
+            var key = new TypePair(srcType, targetType);
+            MethodInfo closed;
+            if (!_castMethodCache.TryGetValue(key, out closed))
+            {
+                closed = null;
+                foreach (var m in srcType.GetMethods(InstanceFlags))
+                {
+                    if (m.Name == "TryCast" && m.IsGenericMethodDefinition && m.GetParameters().Length == 0)
+                    {
+                        try { closed = m.MakeGenericMethod(targetType); } catch { closed = null; }
+                        break;
+                    }
+                }
+                _castMethodCache[key] = closed;
+            }
+            if (closed == null) return obj;
+            try { return closed.Invoke(obj, null); } catch { return obj; }
+        }
+
+        private static IEnumerable<object> EnumerateAny(object collection)
+        {
+            if (collection == null) yield break;
+            var enumerable = collection as IEnumerable;
+            if (enumerable != null)
+            {
+                foreach (var item in enumerable) yield return item;
+                yield break;
+            }
+            var type = collection.GetType();
+            var countProp = type.GetProperty("Count", InstanceFlags) ?? type.GetProperty("Length", InstanceFlags);
+            var getItem = type.GetMethod("get_Item", InstanceFlags, null, new[] { typeof(int) }, null);
+            if (countProp == null || getItem == null) yield break;
+            var count = Convert.ToInt32(countProp.GetValue(collection, null));
+            for (int i = 0; i < count; ++i) yield return getItem.Invoke(collection, new object[] { i });
+        }
+
+        private static readonly Dictionary<Type, PropertyInfo> _pointerPropCache = new Dictionary<Type, PropertyInfo>();
+        private static readonly Dictionary<Type, MethodInfo> _unityEqCache = new Dictionary<Type, MethodInfo>();
+
+        public static bool IsUnityNull(object obj)
+        {
+            if (obj == null) return true;
+            var type = obj.GetType();
+            var ptrProp = GetPointerProperty(type);
+            if (ptrProp != null)
+            {
+                try
+                {
+                    if ((IntPtr)ptrProp.GetValue(obj, null) == IntPtr.Zero) return true;
+                }
+                catch { }
+            }
+            MethodInfo eq;
+            if (!_unityEqCache.TryGetValue(type, out eq))
+            {
+                eq = FindUnityEqualityOperator(type);
+                _unityEqCache[type] = eq;
+            }
+            if (eq != null)
+            {
+                try { return (bool)eq.Invoke(null, new object[] { obj, null }); } catch { }
+            }
+            return false;
+        }
+
+        private static PropertyInfo GetPointerProperty(Type type)
+        {
+            PropertyInfo prop;
+            if (!_pointerPropCache.TryGetValue(type, out prop))
+            {
+                var candidate = type.GetProperty("Pointer", InstanceFlags);
+                prop = (candidate != null && candidate.PropertyType == typeof(IntPtr)) ? candidate : null;
+                _pointerPropCache[type] = prop;
+            }
+            return prop;
+        }
+
+        private static MethodInfo FindUnityEqualityOperator(Type type)
+        {
+            for (var t = type; t != null; t = t.BaseType)
+            {
+                foreach (var eq in t.GetMethods(StaticFlags | BindingFlags.DeclaredOnly))
+                {
+                    if (eq.Name != "op_Equality") continue;
+                    var p = eq.GetParameters();
+                    if (p.Length == 2 && p[0].ParameterType.IsAssignableFrom(type) && p[1].ParameterType.IsAssignableFrom(type))
+                        return eq;
+                }
+            }
+            return null;
+        }
+
+        private static bool SameObject(object a, object b)
+        {
+            if (ReferenceEquals(a, b)) return true;
+            if (a == null || b == null) return false;
+            var ptrA = TryGetIl2CppPointer(a);
+            var ptrB = TryGetIl2CppPointer(b);
+            if (ptrA != IntPtr.Zero && ptrB != IntPtr.Zero) return ptrA == ptrB;
+            return Equals(a, b);
+        }
+
+        internal static IntPtr TryGetIl2CppPointer(object obj)
+        {
+            if (obj == null) return IntPtr.Zero;
+            var prop = GetPointerProperty(obj.GetType());
+            if (prop != null)
+            {
+                try { return (IntPtr)prop.GetValue(obj, null); } catch { }
+            }
+            return IntPtr.Zero;
+        }
+
+        private static object ParseEnum(Type enumType, string name, int fallbackValue)
+        {
+            if (enumType == null) return fallbackValue;
+            if (enumType.IsEnum)
+            {
+                try { return Enum.Parse(enumType, name, true); } catch { }
+                return Enum.ToObject(enumType, fallbackValue);
+            }
+            return fallbackValue;
+        }
+
+        public static Type FindType(string fullName, params string[] assemblyHints)
+        {
+            foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                try
+                {
+                    var found = assembly.GetType(fullName, false);
+                    if (found != null) return found;
+                }
+                catch { }
+            }
+            if (assemblyHints != null)
+            {
+                for (int i = 0; i < assemblyHints.Length; ++i)
+                {
+                    if (String.IsNullOrEmpty(assemblyHints[i])) continue;
+                    try
+                    {
+                        var found = Type.GetType(fullName + ", " + assemblyHints[i], false);
+                        if (found != null) return found;
+                    }
+                    catch { }
+                }
+            }
+            return null;
+        }
+
+        // --- Game root, INI & OS font resolution ---
+
+        private static string ResolveGameRoot(string gameRootOverride)
+        {
+            if (!String.IsNullOrEmpty(gameRootOverride)) return gameRootOverride;
+            try
+            {
+                var pathsType = FindType("BepInEx.Paths");
+                if (pathsType != null)
+                {
+                    var prop = pathsType.GetProperty("GameRootPath", StaticFlags);
+                    var val = prop != null ? prop.GetValue(null, null) as string : null;
+                    if (!String.IsNullOrEmpty(val)) return val;
+                }
+            }
+            catch { }
+            try
+            {
+                var loc = typeof(FontFallback).Assembly.Location;
+                if (!String.IsNullOrEmpty(loc))
+                {
+                    var dir = Path.GetDirectoryName(loc);
+                    if (!String.IsNullOrEmpty(dir))
+                    {
+                        var parent = Directory.GetParent(dir);
+                        var grand = parent != null ? parent.Parent : null;
+                        if (grand != null && String.Equals(parent.Name, "BepInEx", StringComparison.OrdinalIgnoreCase))
+                            return grand.FullName;
+                    }
+                }
+            }
+            catch { }
+            return Environment.CurrentDirectory;
+        }
+
+        private static string ReadConfiguredOverrideFont(string gameRoot)
+        {
+            if (String.IsNullOrEmpty(gameRoot)) return null;
+            var ini = Path.Combine(Path.Combine(Path.Combine(gameRoot, "BepInEx"), "config"), "AutoTranslatorConfig.ini");
+            if (!File.Exists(ini)) return null;
+            try
+            {
+                var inBehaviour = false;
+                foreach (var raw in File.ReadAllLines(ini))
+                {
+                    var line = raw.Trim();
+                    if (line.Length == 0 || line[0] == ';' || line[0] == '#') continue;
+                    if (line[0] == '[' && line[line.Length - 1] == ']')
+                    {
+                        inBehaviour = String.Equals(line, "[Behaviour]", StringComparison.OrdinalIgnoreCase);
+                        continue;
+                    }
+                    if (!inBehaviour) continue;
+                    var eq = line.IndexOf('=');
+                    if (eq <= 0) continue;
+                    if (String.Equals(line.Substring(0, eq).Trim(), "OverrideFont", StringComparison.OrdinalIgnoreCase))
+                        return line.Substring(eq + 1).Trim();
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private static string MatchFontInDirectory(string fontsDir, string fontName)
+        {
+            if (String.IsNullOrEmpty(fontsDir) || !Directory.Exists(fontsDir)) return null;
+
+            string[] mappedFiles = KnownFontFiles(fontName);
+            if (mappedFiles != null)
+            {
+                foreach (var file in mappedFiles)
+                {
+                    var full = Path.Combine(fontsDir, file);
+                    if (File.Exists(full)) return full;
+                }
+            }
+
+            foreach (var candidate in new[] { fontName, fontName + ".ttf", fontName + ".ttc", fontName + ".otf" })
+            {
+                var full = Path.Combine(fontsDir, candidate);
+                if (File.Exists(full)) return full;
+            }
+
+            var targetNorm = NormalizeFontKey(fontName);
+            if (targetNorm.Length == 0) return null;
+
+            string prefixHit = null;
+            string containsHit = null;
+            foreach (var file in Directory.GetFiles(fontsDir))
+            {
+                var ext = Path.GetExtension(file);
+                if (!String.Equals(ext, ".ttf", StringComparison.OrdinalIgnoreCase)
+                    && !String.Equals(ext, ".ttc", StringComparison.OrdinalIgnoreCase)
+                    && !String.Equals(ext, ".otf", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                var stemNorm = NormalizeFontKey(Path.GetFileNameWithoutExtension(file));
+                if (stemNorm == targetNorm) return file;
+                if (prefixHit == null && stemNorm.StartsWith(targetNorm, StringComparison.Ordinal)) prefixHit = file;
+                else if (containsHit == null && stemNorm.IndexOf(targetNorm, StringComparison.Ordinal) >= 0) containsHit = file;
+            }
+            return prefixHit ?? containsHit;
+        }
+
+        private static string PickFallbackOsFont(string fontsDir)
+        {
+            if (String.IsNullOrEmpty(fontsDir) || !Directory.Exists(fontsDir)) return null;
+            foreach (var file in new[] { "MapleMono-NF-CN-Regular.ttf", "msyh.ttc", "msyh.ttf", "msyhbd.ttc", "simhei.ttf", "Deng.ttf", "Deng.ttc", "simsun.ttc" })
+            {
+                var full = Path.Combine(fontsDir, file);
+                if (File.Exists(full)) return full;
+            }
+            return MatchFontInDirectory(fontsDir, "NotoSansSC");
+        }
+
+        private static string[] KnownFontFiles(string fontName)
+        {
+            var key = NormalizeFontKey(fontName);
+            if (key == "maplemononfcn" || key == "maplemono" || key == "maplemononfcnregular")
+                return new[] { "MapleMono-NF-CN-Regular.ttf" };
+            if (key == "microsoftyahei" || key == "微软雅黑" || key == "msyh")
+                return new[] { "msyh.ttc", "msyh.ttf", "msyhbd.ttc" };
+            if (key == "simhei" || key == "黑体")
+                return new[] { "simhei.ttf" };
+            if (key == "simsun" || key == "宋体")
+                return new[] { "simsun.ttc", "simsun.ttf" };
+            if (key == "dengxian" || key == "等线")
+                return new[] { "Deng.ttf", "Deng.ttc", "Dengb.ttf" };
+            if (key == "meiryo")
+                return new[] { "meiryo.ttc" };
+            if (key == "yugothic")
+                return new[] { "YuGothR.ttc", "YuGothM.ttc" };
+            return null;
+        }
+
+        private static string NormalizeFontKey(string text)
+        {
+            if (String.IsNullOrEmpty(text)) return "";
+            var chars = new char[text.Length];
+            int n = 0;
+            for (int i = 0; i < text.Length; ++i)
+            {
+                var c = text[i];
+                if (c == ' ' || c == '-' || c == '_' || c == '\t') continue;
+                chars[n++] = Char.ToLowerInvariant(c);
+            }
+            return new string(chars, 0, n);
+        }
+
+        private static Exception Unwrap(Exception error)
+        {
+            while (error is TargetInvocationException && error.InnerException != null)
+                error = error.InnerException;
+            return error;
+        }
+
+        private static void SafeLog(Action<string> log, string message)
+        {
+            if (log == null) return;
+            try { log(message); } catch { }
+        }
+    }
+}

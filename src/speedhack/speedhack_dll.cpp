@@ -11,10 +11,12 @@
 #endif
 #include <windows.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cwchar>
+#include <intrin.h>
 
 #include "MinHook.h"
 #include "speedhack_shared.h"
@@ -31,52 +33,70 @@ Gtc64Fn g_origGtc64 = nullptr;
 Gtc32Fn g_origGtc32 = nullptr;
 TgtFn   g_origTgt   = nullptr;
 
-HMODULE               g_selfModule      = nullptr;
-HANDLE                g_mapping         = nullptr;
-SpeedhackSharedState *g_shared          = nullptr;
-SRWLOCK               g_sharedLock      = SRWLOCK_INIT;
-volatile LONG         g_unloading       = 0;
-volatile LONG         g_activeHookCalls = 0;
+HMODULE                             g_selfModule = nullptr;
+HANDLE                              g_mapping    = nullptr;
+std::atomic<SpeedhackSharedState *> g_shared{nullptr};
+std::atomic<LONG>                   g_unloading{0};
+std::atomic<LONG>                   g_activeHookCalls{0};
 
 struct HookCallGuard {
-    HookCallGuard() { InterlockedIncrement(&g_activeHookCalls); }
-    ~HookCallGuard() { InterlockedDecrement(&g_activeHookCalls); }
+    HookCallGuard() noexcept { g_activeHookCalls.fetch_add(1, std::memory_order_acq_rel); }
+    ~HookCallGuard() noexcept { g_activeHookCalls.fetch_sub(1, std::memory_order_acq_rel); }
 };
 
-struct MonotonicClock64 {
-    SRWLOCK lock = SRWLOCK_INIT;
-    bool initialized = false;
-    int64_t realBase = 0;
-    int64_t virtualBase = 0;
-    int64_t lastReturned = 0;
-    double multiplier = 1.0;
-    LONG seenGeneration = -1;
+struct alignas(64) LockFreeClock64 {
+    std::atomic<uint32_t> seq{0}; // even = consistent snapshot, odd = cold-path re-anchoring
+    std::atomic<int64_t> realBase{0};
+    std::atomic<int64_t> virtualBase{0};
+    std::atomic<double> multiplier{1.0};
+    std::atomic<LONG> seenGeneration{-1};
+    std::atomic<bool> initialized{false};
+
+    alignas(8) std::atomic<int64_t> lastReturned{0};
+    SRWLOCK anchorLock = SRWLOCK_INIT; // cold path only (init or speed generation change)
 };
 
-struct MonotonicClock32 {
-    SRWLOCK lock = SRWLOCK_INIT;
-    bool initialized = false;
-    uint32_t realBase = 0;
-    uint64_t virtualBase = 0;
-    uint64_t lastReturned = 0;
-    double multiplier = 1.0;
-    LONG seenGeneration = -1;
+struct alignas(64) LockFreeClock32 {
+    std::atomic<uint32_t> seq{0}; // even = consistent snapshot, odd = cold-path re-anchoring
+    std::atomic<uint32_t> realBase{0};
+    std::atomic<uint64_t> virtualBase{0};
+    std::atomic<double> multiplier{1.0};
+    std::atomic<LONG> seenGeneration{-1};
+    std::atomic<bool> initialized{false};
+
+    alignas(8) std::atomic<uint64_t> lastReturned{0};
+    SRWLOCK anchorLock = SRWLOCK_INIT; // cold path only (init, speed change, or 32-bit epoch wrap)
 };
 
-MonotonicClock64 g_qpcClock;
-MonotonicClock64 g_gtc64Clock;
-MonotonicClock32 g_gtc32Clock;
-MonotonicClock32 g_tgtClock;
+LockFreeClock64 g_qpcClock;
+LockFreeClock64 g_gtc64Clock;
+LockFreeClock32 g_gtc32Clock;
+LockFreeClock32 g_tgtClock;
 
-void readCurrentParams(double &multOut, LONG &genOut)
+LONG readCurrentGenerationFast(bool &unloadingOut) noexcept
+{
+    if (g_unloading.load(std::memory_order_acquire) != 0) {
+        unloadingOut = true;
+        return 0;
+    }
+    unloadingOut = false;
+    SpeedhackSharedState *s = g_shared.load(std::memory_order_acquire);
+    if (s && s->magic == kSpeedhackSharedMagic && s->version == kSpeedhackSharedVersion) {
+        const LONG gen = __iso_volatile_load32(reinterpret_cast<const volatile int *>(&s->generation));
+        std::atomic_thread_fence(std::memory_order_acquire);
+        return gen;
+    }
+    return 0;
+}
+
+void readCurrentParams(double &multOut, LONG &genOut) noexcept
 {
     multOut = 1.0;
     genOut = 0;
-    if (InterlockedCompareExchange(&g_unloading, 0, 0) != 0) {
+    if (g_unloading.load(std::memory_order_acquire) != 0) {
         return;
     }
-    AcquireSRWLockShared(&g_sharedLock);
-    SpeedhackSharedState *s = g_shared;
+    SpeedhackSharedState *s = g_shared.load(std::memory_order_acquire);
     if (s && s->magic == kSpeedhackSharedMagic && s->version == kSpeedhackSharedVersion) {
         genOut = InterlockedCompareExchange(&s->generation, 0, 0);
         const double m = speedhackLoadMultiplier(s);
@@ -84,90 +104,247 @@ void readCurrentParams(double &multOut, LONG &genOut)
             multOut = m;
         }
     }
-    ReleaseSRWLockShared(&g_sharedLock);
 }
 
-int64_t stepClock64(MonotonicClock64 &c, int64_t realNow)
+int64_t stepClock64(LockFreeClock64 &c, int64_t realNow) noexcept
 {
-    AcquireSRWLockExclusive(&c.lock);
+    // Lock-free Seqlock + CAS fast path (zero SRWLOCK, zero shared cache-line writes)
+    for (;;) {
+        const uint32_t s1 = c.seq.load(std::memory_order_acquire);
+        if (s1 & 1u) {
+            YieldProcessor();
+            continue;
+        }
+        const bool init = c.initialized.load(std::memory_order_relaxed);
+        const int64_t rBase = c.realBase.load(std::memory_order_relaxed);
+        const int64_t vBase = c.virtualBase.load(std::memory_order_relaxed);
+        const double mult = c.multiplier.load(std::memory_order_relaxed);
+        const LONG seenGen = c.seenGeneration.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint32_t s2 = c.seq.load(std::memory_order_relaxed);
+        if (s1 != s2) {
+            continue;
+        }
 
+        bool unloading = false;
+        const LONG curGen = readCurrentGenerationFast(unloading);
+        if (init && !unloading && curGen == seenGen) {
+            int64_t realDelta = realNow - rBase;
+            if (realDelta < 0) realDelta = 0;
+            const double scaled = static_cast<double>(realDelta) * mult;
+            const int64_t virtNow = vBase + static_cast<int64_t>(scaled);
+
+            int64_t prev = c.lastReturned.load(std::memory_order_acquire);
+            while (virtNow > prev) {
+                if (c.lastReturned.compare_exchange_weak(
+                        prev, virtNow, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    return virtNow;
+                }
+            }
+            return prev;
+        }
+        if (init && unloading && seenGen == 0 && mult == 1.0) {
+            int64_t realDelta = realNow - rBase;
+            if (realDelta < 0) realDelta = 0;
+            const int64_t virtNow = vBase + realDelta;
+            int64_t prev = c.lastReturned.load(std::memory_order_acquire);
+            while (virtNow > prev) {
+                if (c.lastReturned.compare_exchange_weak(
+                        prev, virtNow, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    return virtNow;
+                }
+            }
+            return prev;
+        }
+        break;
+    }
+
+    // Cold path: initialize or re-anchor on speed multiplier / generation change
+    AcquireSRWLockExclusive(&c.anchorLock);
     double mult = 1.0;
     LONG gen = 0;
     readCurrentParams(mult, gen);
 
-    if (!c.initialized) {
-        c.initialized = true;
-        c.realBase = realNow;
-        c.virtualBase = realNow;
-        c.lastReturned = realNow;
-        c.multiplier = mult;
-        c.seenGeneration = gen;
-        ReleaseSRWLockExclusive(&c.lock);
-        return realNow;
+    if (!c.initialized.load(std::memory_order_relaxed)) {
+        const uint32_t s = c.seq.load(std::memory_order_relaxed);
+        c.seq.store(s + 1u, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
+        c.realBase.store(realNow, std::memory_order_relaxed);
+        c.virtualBase.store(realNow, std::memory_order_relaxed);
+        c.multiplier.store(mult, std::memory_order_relaxed);
+        c.seenGeneration.store(gen, std::memory_order_relaxed);
+        c.initialized.store(true, std::memory_order_relaxed);
+
+        int64_t prev = c.lastReturned.load(std::memory_order_acquire);
+        int64_t retVal = realNow;
+        while (retVal > prev) {
+            if (c.lastReturned.compare_exchange_weak(
+                    prev, retVal, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                break;
+            }
+        }
+        if (prev > retVal) retVal = prev;
+        std::atomic_thread_fence(std::memory_order_release);
+        c.seq.store(s + 2u, std::memory_order_relaxed);
+        ReleaseSRWLockExclusive(&c.anchorLock);
+        return retVal;
     }
 
-    int64_t realDelta = realNow - c.realBase;
+    const int64_t curRealBase = c.realBase.load(std::memory_order_relaxed);
+    const int64_t curVirtualBase = c.virtualBase.load(std::memory_order_relaxed);
+    const double curMultiplier = c.multiplier.load(std::memory_order_relaxed);
+    const LONG curSeenGen = c.seenGeneration.load(std::memory_order_relaxed);
+
+    int64_t realDelta = realNow - curRealBase;
     if (realDelta < 0) realDelta = 0;
+    const double scaled = static_cast<double>(realDelta) * curMultiplier;
+    int64_t virtNow = curVirtualBase + static_cast<int64_t>(scaled);
 
-    const double scaled = static_cast<double>(realDelta) * c.multiplier;
-    int64_t virtNow = c.virtualBase + static_cast<int64_t>(scaled);
-    if (virtNow < c.lastReturned) {
-        virtNow = c.lastReturned;
+    int64_t prev = c.lastReturned.load(std::memory_order_acquire);
+    if (virtNow < prev) virtNow = prev;
+
+    if (gen != curSeenGen || mult != curMultiplier) {
+        const uint32_t s = c.seq.load(std::memory_order_relaxed);
+        c.seq.store(s + 1u, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
+        // Re-read high-water mark after marking seq odd to minimize drift with concurrent fast-path readers
+        prev = c.lastReturned.load(std::memory_order_acquire);
+        if (virtNow < prev) virtNow = prev;
+        c.realBase.store(realNow, std::memory_order_relaxed);
+        c.virtualBase.store(virtNow, std::memory_order_relaxed);
+        c.multiplier.store(mult, std::memory_order_relaxed);
+        c.seenGeneration.store(gen, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
+        c.seq.store(s + 2u, std::memory_order_relaxed);
     }
 
-    if (gen != c.seenGeneration || mult != c.multiplier) {
-        c.realBase = realNow;
-        c.virtualBase = virtNow;
-        c.multiplier = mult;
-        c.seenGeneration = gen;
+    while (virtNow > prev) {
+        if (c.lastReturned.compare_exchange_weak(
+                prev, virtNow, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            ReleaseSRWLockExclusive(&c.anchorLock);
+            return virtNow;
+        }
     }
-
-    c.lastReturned = virtNow;
-    ReleaseSRWLockExclusive(&c.lock);
-    return virtNow;
+    ReleaseSRWLockExclusive(&c.anchorLock);
+    return prev;
 }
 
-DWORD stepClock32(MonotonicClock32 &c, uint32_t realNow)
+DWORD stepClock32(LockFreeClock32 &c, uint32_t realNow) noexcept
 {
-    AcquireSRWLockExclusive(&c.lock);
+    // Lock-free Seqlock + CAS fast path
+    for (;;) {
+        const uint32_t s1 = c.seq.load(std::memory_order_acquire);
+        if (s1 & 1u) {
+            YieldProcessor();
+            continue;
+        }
+        const bool init = c.initialized.load(std::memory_order_relaxed);
+        const uint32_t rBase = c.realBase.load(std::memory_order_relaxed);
+        const uint64_t vBase = c.virtualBase.load(std::memory_order_relaxed);
+        const double mult = c.multiplier.load(std::memory_order_relaxed);
+        const LONG seenGen = c.seenGeneration.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint32_t s2 = c.seq.load(std::memory_order_relaxed);
+        if (s1 != s2) {
+            continue;
+        }
 
+        bool unloading = false;
+        const LONG curGen = readCurrentGenerationFast(unloading);
+        if (init && ((!unloading && curGen == seenGen) || (unloading && seenGen == 0 && mult == 1.0))) {
+            uint32_t realDelta = static_cast<uint32_t>(realNow - rBase);
+            if (realDelta > 0x80000000u) {
+                realDelta = 0;
+            } else if (realDelta > 0x10000000u) {
+                break; // Re-anchor periodically before 32-bit wrap
+            }
+            const double scaled = static_cast<double>(realDelta) * mult;
+            const uint64_t virtNow = vBase + static_cast<uint64_t>(scaled);
+
+            uint64_t prev = c.lastReturned.load(std::memory_order_acquire);
+            while (virtNow > prev) {
+                if (c.lastReturned.compare_exchange_weak(
+                        prev, virtNow, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    return static_cast<DWORD>(virtNow & 0xFFFFFFFFu);
+                }
+            }
+            return static_cast<DWORD>(prev & 0xFFFFFFFFu);
+        }
+        break;
+    }
+
+    // Cold path: initialize, re-anchor on generation/multiplier change, or handle 32-bit epoch advance
+    AcquireSRWLockExclusive(&c.anchorLock);
     double mult = 1.0;
     LONG gen = 0;
     readCurrentParams(mult, gen);
 
-    if (!c.initialized) {
-        c.initialized = true;
-        c.realBase = realNow;
-        c.virtualBase = static_cast<uint64_t>(realNow);
-        c.lastReturned = static_cast<uint64_t>(realNow);
-        c.multiplier = mult;
-        c.seenGeneration = gen;
-        ReleaseSRWLockExclusive(&c.lock);
-        return realNow;
+    if (!c.initialized.load(std::memory_order_relaxed)) {
+        const uint32_t s = c.seq.load(std::memory_order_relaxed);
+        c.seq.store(s + 1u, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
+        c.realBase.store(realNow, std::memory_order_relaxed);
+        c.virtualBase.store(static_cast<uint64_t>(realNow), std::memory_order_relaxed);
+        c.multiplier.store(mult, std::memory_order_relaxed);
+        c.seenGeneration.store(gen, std::memory_order_relaxed);
+        c.initialized.store(true, std::memory_order_relaxed);
+
+        const uint64_t initVal = static_cast<uint64_t>(realNow);
+        uint64_t prev = c.lastReturned.load(std::memory_order_acquire);
+        uint64_t retVal = initVal;
+        while (retVal > prev) {
+            if (c.lastReturned.compare_exchange_weak(
+                    prev, retVal, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                break;
+            }
+        }
+        if (prev > retVal) retVal = prev;
+        std::atomic_thread_fence(std::memory_order_release);
+        c.seq.store(s + 2u, std::memory_order_relaxed);
+        ReleaseSRWLockExclusive(&c.anchorLock);
+        return static_cast<DWORD>(retVal & 0xFFFFFFFFu);
     }
 
-    uint32_t realDelta = static_cast<uint32_t>(realNow - c.realBase);
+    const uint32_t curRealBase = c.realBase.load(std::memory_order_relaxed);
+    const uint64_t curVirtualBase = c.virtualBase.load(std::memory_order_relaxed);
+    const double curMultiplier = c.multiplier.load(std::memory_order_relaxed);
+    const LONG curSeenGen = c.seenGeneration.load(std::memory_order_relaxed);
+
+    uint32_t realDelta = static_cast<uint32_t>(realNow - curRealBase);
+    bool wrappedBackward = false;
     if (realDelta > 0x80000000u) {
         realDelta = 0;
-        c.realBase = realNow;
+        wrappedBackward = true;
     }
 
-    const double scaled = static_cast<double>(realDelta) * c.multiplier;
-    uint64_t virtNow = c.virtualBase + static_cast<uint64_t>(scaled);
-    if (virtNow < c.lastReturned) {
-        virtNow = c.lastReturned;
+    const double scaled = static_cast<double>(realDelta) * curMultiplier;
+    uint64_t virtNow = curVirtualBase + static_cast<uint64_t>(scaled);
+    uint64_t prev = c.lastReturned.load(std::memory_order_acquire);
+    if (virtNow < prev) virtNow = prev;
+
+    if (gen != curSeenGen || mult != curMultiplier || realDelta > 0x10000000u || wrappedBackward) {
+        const uint32_t s = c.seq.load(std::memory_order_relaxed);
+        c.seq.store(s + 1u, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
+        prev = c.lastReturned.load(std::memory_order_acquire);
+        if (virtNow < prev) virtNow = prev;
+        c.realBase.store(realNow, std::memory_order_relaxed);
+        c.virtualBase.store(virtNow, std::memory_order_relaxed);
+        c.multiplier.store(mult, std::memory_order_relaxed);
+        c.seenGeneration.store(gen, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
+        c.seq.store(s + 2u, std::memory_order_relaxed);
     }
 
-    if (gen != c.seenGeneration || mult != c.multiplier || realDelta > 0x10000000u) {
-        c.realBase = realNow;
-        c.virtualBase = virtNow;
-        c.multiplier = mult;
-        c.seenGeneration = gen;
+    while (virtNow > prev) {
+        if (c.lastReturned.compare_exchange_weak(
+                prev, virtNow, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            ReleaseSRWLockExclusive(&c.anchorLock);
+            return static_cast<DWORD>(virtNow & 0xFFFFFFFFu);
+        }
     }
-
-    c.lastReturned = virtNow;
-    ReleaseSRWLockExclusive(&c.lock);
-    return static_cast<DWORD>(virtNow & 0xFFFFFFFFu);
+    ReleaseSRWLockExclusive(&c.anchorLock);
+    return static_cast<DWORD>(prev & 0xFFFFFFFFu);
 }
 
 BOOL WINAPI hookedQpc(LARGE_INTEGER *lpPerformanceCount)
@@ -241,16 +418,12 @@ DWORD WINAPI initAndWatchThread(LPVOID)
         return 0;
     }
 
-    AcquireSRWLockExclusive(&g_sharedLock);
     g_mapping = hMap;
-    g_shared = view;
-    ReleaseSRWLockExclusive(&g_sharedLock);
+    g_shared.store(view, std::memory_order_release);
 
     if (MH_Initialize() != MH_OK) {
-        AcquireSRWLockExclusive(&g_sharedLock);
-        g_shared = nullptr;
+        g_shared.store(nullptr, std::memory_order_release);
         g_mapping = nullptr;
-        ReleaseSRWLockExclusive(&g_sharedLock);
         UnmapViewOfFile(view);
         CloseHandle(hMap);
         FreeLibraryAndExitThread(g_selfModule, 3);
@@ -264,10 +437,8 @@ DWORD WINAPI initAndWatchThread(LPVOID)
 
     if (!qpcOk || !gtc64Ok || !gtc32Ok) {
         MH_Uninitialize();
-        AcquireSRWLockExclusive(&g_sharedLock);
-        g_shared = nullptr;
+        g_shared.store(nullptr, std::memory_order_release);
         g_mapping = nullptr;
-        ReleaseSRWLockExclusive(&g_sharedLock);
         UnmapViewOfFile(view);
         CloseHandle(hMap);
         FreeLibraryAndExitThread(g_selfModule, 5);
@@ -297,10 +468,8 @@ DWORD WINAPI initAndWatchThread(LPVOID)
 
     if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) {
         MH_Uninitialize();
-        AcquireSRWLockExclusive(&g_sharedLock);
-        g_shared = nullptr;
+        g_shared.store(nullptr, std::memory_order_release);
         g_mapping = nullptr;
-        ReleaseSRWLockExclusive(&g_sharedLock);
         UnmapViewOfFile(view);
         CloseHandle(hMap);
         FreeLibraryAndExitThread(g_selfModule, 4);
@@ -310,28 +479,26 @@ DWORD WINAPI initAndWatchThread(LPVOID)
     InterlockedExchange(&view->activeFlag, 1);
 
     // Watch for unload signal from host without spinning CPU.
-    while (InterlockedCompareExchange(&g_unloading, 0, 0) == 0) {
+    while (g_unloading.load(std::memory_order_acquire) == 0) {
         if (InterlockedCompareExchange(&view->unloadFlag, 0, 0) != 0) {
             break;
         }
         Sleep(20);
     }
 
-    InterlockedExchange(&g_unloading, 1);
+    g_unloading.store(1, std::memory_order_release);
     MH_DisableHook(MH_ALL_HOOKS);
 
     // Drain all in-flight detour calls before tearing down trampolines and unmapping shared state.
-    for (int i = 0; i < 2000 && InterlockedCompareExchange(&g_activeHookCalls, 0, 0) > 0; ++i) {
+    for (int i = 0; i < 2000 && g_activeHookCalls.load(std::memory_order_acquire) > 0; ++i) {
         Sleep(1);
     }
     Sleep(20);
 
     MH_Uninitialize();
 
-    AcquireSRWLockExclusive(&g_sharedLock);
-    g_shared = nullptr;
+    g_shared.store(nullptr, std::memory_order_release);
     g_mapping = nullptr;
-    ReleaseSRWLockExclusive(&g_sharedLock);
 
     // Signal activeFlag = 0 only AFTER hooks & MinHook are completely torn down so host can safely detach/re-attach.
     InterlockedExchange(&view->activeFlag, 0);
@@ -356,7 +523,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpReserved)
         }
         CloseHandle(hThread);
     } else if (fdwReason == DLL_PROCESS_DETACH) {
-        InterlockedExchange(&g_unloading, 1);
+        g_unloading.store(1, std::memory_order_release);
         (void)lpReserved;
     }
     return TRUE;

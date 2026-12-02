@@ -14,7 +14,7 @@ This product includes the third-party software listed below. Full licence texts 
 ## Compiled into anonGameTools and its bridge plugins
 
 - **nlohmann/json** 3.12.0 — Copyright (c) 2013-2025 Niels Lohmann, MIT.
-- **cpp-httplib** 0.27.0 — Copyright (c) 2025 Yuji Hirose, MIT.
+- **cpp-httplib** 0.69.0 — Copyright (c) 2026 Yuji Hirose, MIT.
 - **SimpleJSON** — Copyright (c) 2012-2017 Markus Göbel (Bunny83), MIT.
 - **Zydis** 4.1.1 — Copyright (c) 2014-2024 Florian Bernd, Copyright (c) 2014-2024 Joel Höner, MIT ([`third_party/zydis/LICENSE`](third_party/zydis/LICENSE)).
 - **AsmJit** 1.21.0 — Copyright (c) 2008-2025 Petr Kobalicek, Zlib ([`third_party/asmjit/LICENSE.md`](third_party/asmjit/LICENSE.md)).
@@ -23,13 +23,13 @@ This product includes the third-party software listed below. Full licence texts 
 
 ## Build references in this repository (`bridge/refs/`, not shipped)
 
-- **BepInEx.dll** 5.4.23.5 — BepInEx contributors, LGPL-2.1 ([`bridge/refs/LICENSE-BepInEx.txt`](bridge/refs/LICENSE-BepInEx.txt)). Source: <https://github.com/BepInEx/BepInEx/tree/v5.4.23.5>.
+- **BepInEx.dll** 5.4.23.5 (compile-time build reference only; runtime deploys **BepInEx** 5.4.23.6) — BepInEx contributors, LGPL-2.1 ([`bridge/refs/LICENSE-BepInEx.txt`](bridge/refs/LICENSE-BepInEx.txt)). Source: <https://github.com/BepInEx/BepInEx/tree/v5.4.23.5>.
 - **0Harmony.dll** 2.9.0 (HarmonyX) — Copyright (c) 2020 BepInEx, MIT.
 - **XUnity.AutoTranslator.Plugin.Core.dll** 5.6.2 (also `il2cpp/`) — Copyright (c) 2018 Bepis, MIT.
 - **Mono.Cecil.dll** 0.10.4 — Copyright (c) 2008-2015 Jb Evain, Copyright (c) 2008-2011 Novell, Inc., MIT.
 - **MonoMod.Utils.dll**, **MonoMod.RuntimeDetour.dll** 22.1.29.1 — Copyright (c) 2015-2020 0x0ade, MIT.
 
-Game-side components (BepInEx, XUnity.AutoTranslator, the demosaic plugins, RuntimeUnityEditor) are downloaded from their official releases at first use and keep their own licences; they are not part of this package.
+Game-side components (BepInEx 5.4.23.6 / BepInEx 6.0.0-be.788, XUnity.AutoTranslator 5.6.2, the demosaic plugins, RuntimeUnityEditor 6.3.2) are downloaded from their official releases at first use and keep their own licences; they are not part of this package.
 
 ## MIT License
 

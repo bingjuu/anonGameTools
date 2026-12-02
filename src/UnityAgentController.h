@@ -123,6 +123,7 @@ private:
     void applyDemosaicConfig();
     void completeDemosaicConfig(const QJsonObject &live, const QString &status, const QString &detail = {});   // status: read-back / not-loaded / reload-failed / unknown
     void applyAppTool(const QString &tool);
+    bool dispatchMemoryTool(const QString &name);
     void applyMemoryCheat();
     void applyMemoryCodePatch();
 

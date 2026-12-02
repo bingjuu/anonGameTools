@@ -374,6 +374,7 @@ EngineProfile detect(const QString &targetPath)
         profile.kind = EngineKind::Godot;
         profile.kindId = QStringLiteral("godot");
         profile.displayName = QStringLiteral("Godot");
+        profile.supportsTranslation = true;
         detectAntiCheat(dir, profile);
         return profile;
     }
@@ -393,11 +394,30 @@ EngineProfile detect(const QString &targetPath)
         }
     }
     if (isUnreal) {
+        // Normalize profile.gameDir when targetPath is <Root>/<Project>/Binaries/Win{64,32}/*-Win{64,32}-Shipping.exe
+        // so UnrealLocresCodec, Ue4ssLiveBridge, and deployment::backupPaths/restoreBackup share one root.
+        const QString leafName = QFileInfo(profile.gameDir).fileName();
+        if (leafName.compare(QStringLiteral("Win64"), Qt::CaseInsensitive) == 0
+            || leafName.compare(QStringLiteral("Win32"), Qt::CaseInsensitive) == 0) {
+            QDir up(profile.gameDir);
+            if (up.cdUp()
+                && QFileInfo(up.absolutePath()).fileName().compare(QStringLiteral("Binaries"), Qt::CaseInsensitive) == 0
+                && up.cdUp()) {
+                const QString projDir = QDir::cleanPath(up.absolutePath());
+                QDir rootUp(projDir);
+                if (rootUp.cdUp() && QFileInfo(rootUp.filePath(QStringLiteral("Engine/Binaries"))).isDir()) {
+                    profile.gameDir = QDir::cleanPath(rootUp.absolutePath());
+                } else if (QFileInfo(projDir + QStringLiteral("/Content")).isDir()) {
+                    profile.gameDir = projDir;
+                }
+            }
+        }
         profile.family = RuntimeFamily::NativeMemory;
         profile.kind = EngineKind::Unreal;
         profile.kindId = QStringLiteral("unreal");
         profile.displayName = QStringLiteral("Unreal Engine");
-        detectAntiCheat(dir, profile);
+        profile.supportsTranslation = true;
+        detectAntiCheat(QDir(profile.gameDir), profile);
         return profile;
     }
 
@@ -410,6 +430,7 @@ EngineProfile detect(const QString &targetPath)
         profile.kind = EngineKind::KiriKiri;
         profile.kindId = QStringLiteral("kirikiri");
         profile.displayName = QStringLiteral("KiriKiri");
+        profile.supportsTranslation = true;
         detectAntiCheat(dir, profile);
         return profile;
     }
@@ -424,6 +445,7 @@ EngineProfile detect(const QString &targetPath)
         profile.kind = EngineKind::WolfRpg;
         profile.kindId = QStringLiteral("wolf-rpg");
         profile.displayName = QStringLiteral("WOLF RPG");
+        profile.supportsTranslation = true;
         detectAntiCheat(dir, profile);
         return profile;
     }
@@ -436,6 +458,7 @@ EngineProfile detect(const QString &targetPath)
         profile.kind = EngineKind::RpgMakerRuby;
         profile.kindId = QStringLiteral("rpgmaker-ruby");
         profile.displayName = QStringLiteral("RPG Maker (Ruby)");
+        profile.supportsTranslation = true;
         detectAntiCheat(dir, profile);
         return profile;
     }
@@ -446,6 +469,7 @@ EngineProfile detect(const QString &targetPath)
         profile.kind = EngineKind::GameMaker;
         profile.kindId = QStringLiteral("gamemaker");
         profile.displayName = QStringLiteral("GameMaker");
+        profile.supportsTranslation = true;
         detectAntiCheat(dir, profile);
         return profile;
     }
@@ -456,21 +480,34 @@ EngineProfile detect(const QString &targetPath)
         profile.kind = EngineKind::Artemis;
         profile.kindId = QStringLiteral("artemis");
         profile.displayName = QStringLiteral("Artemis");
+        profile.supportsTranslation = true;
         detectAntiCheat(dir, profile);
         return profile;
     }
 
-    // 17. Cocos2d-x (checked before generic Lua DLLs because Cocos2d-x games often bundle lua51/luajit)
+    // 17. Pixel Game Maker MV (checked before Cocos2d-x because PGMMV bundles libcocos2d.dll)
+    if (dir.exists(QStringLiteral("Resources/data/project.json"))) {
+        profile.family = RuntimeFamily::NativeMemory;
+        profile.kind = EngineKind::PixelGameMakerMv;
+        profile.kindId = QStringLiteral("pgmmv");
+        profile.displayName = QStringLiteral("Pixel Game Maker MV");
+        profile.supportsTranslation = true;
+        detectAntiCheat(dir, profile);
+        return profile;
+    }
+
+    // 18. Cocos2d-x (checked before generic Lua DLLs because Cocos2d-x games often bundle lua51/luajit)
     if (dir.exists(QStringLiteral("libcocos2d.dll"))) {
         profile.family = RuntimeFamily::NativeMemory;
         profile.kind = EngineKind::Cocos2dx;
         profile.kindId = QStringLiteral("cocos2dx");
         profile.displayName = QStringLiteral("Cocos2d-x");
+        profile.supportsTranslation = true;
         detectAntiCheat(dir, profile);
         return profile;
     }
 
-    // 18. LÖVE / Lua
+    // 19. LÖVE / Lua
     if (dir.exists(QStringLiteral("love.dll"))
         || dir.exists(QStringLiteral("lua51.dll"))
         || dir.exists(QStringLiteral("lua53.dll"))
@@ -480,11 +517,12 @@ EngineProfile detect(const QString &targetPath)
         profile.kind = EngineKind::LoveLua;
         profile.kindId = QStringLiteral("love-lua");
         profile.displayName = QStringLiteral("LÖVE / Lua");
+        profile.supportsTranslation = true;
         detectAntiCheat(dir, profile);
         return profile;
     }
 
-    // 19. SiglusEngine (checked after Godot; Scene.pck without GDPC + Gameexe.dat)
+    // 20. SiglusEngine (checked after Godot; Scene.pck without GDPC + Gameexe.dat)
     if (fileName.compare(QStringLiteral("SiglusEngine.exe"), Qt::CaseInsensitive) == 0
         || dir.exists(QStringLiteral("SiglusEngine.exe"))
         || (dir.exists(QStringLiteral("Gameexe.dat"))
@@ -494,22 +532,24 @@ EngineProfile detect(const QString &targetPath)
         profile.kind = EngineKind::Siglus;
         profile.kindId = QStringLiteral("siglus");
         profile.displayName = QStringLiteral("SiglusEngine");
+        profile.supportsTranslation = true;
         detectAntiCheat(dir, profile);
         return profile;
     }
 
-    // 20. YU-RIS
+    // 21. YU-RIS
     if (hasAnyFileMatching(dir, {QStringLiteral("*.ypf")})
         || hasAnyFileMatching(QDir(dir.filePath(QStringLiteral("pac"))), {QStringLiteral("*.ypf")})) {
         profile.family = RuntimeFamily::NativeMemory;
         profile.kind = EngineKind::YuRis;
         profile.kindId = QStringLiteral("yuris");
         profile.displayName = QStringLiteral("YU-RIS");
+        profile.supportsTranslation = true;
         detectAntiCheat(dir, profile);
         return profile;
     }
 
-    // 21. AliceSoft
+    // 22. AliceSoft
     if (fileName.compare(QStringLiteral("System40.exe"), Qt::CaseInsensitive) == 0
         || dir.exists(QStringLiteral("System40.exe"))
         || dir.exists(QStringLiteral("AliceStart.ini"))
@@ -518,11 +558,12 @@ EngineProfile detect(const QString &targetPath)
         profile.kind = EngineKind::AliceSoft;
         profile.kindId = QStringLiteral("alicesoft");
         profile.displayName = QStringLiteral("AliceSoft");
+        profile.supportsTranslation = true;
         detectAntiCheat(dir, profile);
         return profile;
     }
 
-    // 22. BGI / AdvHD
+    // 23. BGI / AdvHD
     if (fileName.compare(QStringLiteral("AdvHD.exe"), Qt::CaseInsensitive) == 0
         || fileName.compare(QStringLiteral("BGI.exe"), Qt::CaseInsensitive) == 0
         || dir.exists(QStringLiteral("AdvHD.exe"))
@@ -532,11 +573,12 @@ EngineProfile detect(const QString &targetPath)
         profile.kind = EngineKind::BgiAdvHd;
         profile.kindId = QStringLiteral("bgi-advhd");
         profile.displayName = QStringLiteral("BGI / AdvHD");
+        profile.supportsTranslation = true;
         detectAntiCheat(dir, profile);
         return profile;
     }
 
-    // 23. Java
+    // 24. Java
     const bool hasJar = hasAnyFileMatching(dir, {QStringLiteral("*.jar")})
         || hasAnyFileMatching(QDir(dir.filePath(QStringLiteral("lib"))), {QStringLiteral("*.jar")});
     if (hasJar
@@ -548,16 +590,31 @@ EngineProfile detect(const QString &targetPath)
         profile.kind = EngineKind::Java;
         profile.kindId = QStringLiteral("java");
         profile.displayName = QStringLiteral("Java");
+        profile.supportsTranslation = true;
         detectAntiCheat(dir, profile);
         return profile;
     }
 
-    // 24. Native fallback for any valid existing .exe
+    // 25. SRPG Studio (data.dts starts with "SDTS" magic alongside runtime.rts or system.dat)
+    static constexpr char kSrpgMagic[4] = {'S', 'D', 'T', 'S'};
+    if (hasFileWithMagic4(dir.filePath(QStringLiteral("data.dts")), kSrpgMagic)
+        && (dir.exists(QStringLiteral("runtime.rts")) || dir.exists(QStringLiteral("system.dat")))) {
+        profile.family = RuntimeFamily::NativeMemory;
+        profile.kind = EngineKind::SrpgStudio;
+        profile.kindId = QStringLiteral("srpg-studio");
+        profile.displayName = QStringLiteral("SRPG Studio");
+        profile.supportsTranslation = true;
+        detectAntiCheat(dir, profile);
+        return profile;
+    }
+
+    // 26. Native fallback for any valid existing .exe
     if (isFile && suffix == QStringLiteral("exe")) {
         profile.family = RuntimeFamily::NativeMemory;
         profile.kind = EngineKind::Native;
         profile.kindId = QStringLiteral("native");
         profile.displayName = QStringLiteral("Native");
+        profile.supportsTranslation = true;
         detectAntiCheat(dir, profile);
         return profile;
     }
@@ -584,13 +641,15 @@ QString kindToHintString(EngineKind kind)
     case EngineKind::RpgMakerRuby: return QStringLiteral("rpgmaker-ruby");
     case EngineKind::GameMaker:    return QStringLiteral("gamemaker");
     case EngineKind::LoveLua:      return QStringLiteral("love-lua");
-    case EngineKind::Artemis:      return QStringLiteral("artemis");
-    case EngineKind::Cocos2dx:     return QStringLiteral("cocos2dx");
+    case EngineKind::Artemis:          return QStringLiteral("artemis");
+    case EngineKind::PixelGameMakerMv: return QStringLiteral("pgmmv");
+    case EngineKind::Cocos2dx:         return QStringLiteral("cocos2dx");
     case EngineKind::Siglus:       return QStringLiteral("siglus");
     case EngineKind::YuRis:        return QStringLiteral("yuris");
     case EngineKind::AliceSoft:    return QStringLiteral("alicesoft");
     case EngineKind::BgiAdvHd:     return QStringLiteral("bgi-advhd");
     case EngineKind::Java:         return QStringLiteral("java");
+    case EngineKind::SrpgStudio:   return QStringLiteral("srpg-studio");
     case EngineKind::Native:
     case EngineKind::Unknown:      return QStringLiteral("native");
     }

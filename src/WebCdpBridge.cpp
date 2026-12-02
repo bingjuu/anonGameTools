@@ -1,4 +1,5 @@
 #include "WebCdpBridge.h"
+#include "WebCdpBridgeInternal.h"
 #include "bridge_runtime_js.h"
 
 #include <QCryptographicHash>
@@ -7,57 +8,24 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QHostAddress>
-#include <QJsonArray>
 #include <QJsonDocument>
 #include <QNetworkProxy>
 #include <QNetworkReply>
-#include <QNetworkRequest>
 #include <QPointer>
-#include <QRandomGenerator>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QTcpServer>
 #include <QTimer>
 #include <QUuid>
-#include <QtEndian>
-#include <cstring>
 
 #ifdef Q_OS_WIN
 #include <windows.h>
 #endif
 
+using namespace webcdp_detail;
+
 namespace {
-
-// Escape U+2028/U+2029 so compact UTF-8 JSON is always valid inside a JS expression literal.
-QString jsonToJsLiteral(const QByteArray &compactJson)
-{
-    QString s = QString::fromUtf8(compactJson);
-    s.replace(QChar(0x2028), QStringLiteral("\\u2028"));
-    s.replace(QChar(0x2029), QStringLiteral("\\u2029"));
-    return s;
-}
-
-QString jsStringLiteral(const QString &value)
-{
-    const QByteArray arr = QJsonDocument(QJsonArray{value}).toJson(QJsonDocument::Compact);
-    // Strip outer '[' and ']' to obtain a valid JSON/JS quoted string literal
-    return jsonToJsLiteral(arr.mid(1, arr.size() - 2));
-}
-
-bool isIgnoredTargetUrl(const QString &url)
-{
-    return url.startsWith(QLatin1String("devtools://"), Qt::CaseInsensitive)
-        || url.startsWith(QLatin1String("chrome://"), Qt::CaseInsensitive)
-        || url.startsWith(QLatin1String("edge://"), Qt::CaseInsensitive)
-        || url.contains(QLatin1String("_generated_background_page"), Qt::CaseInsensitive);
-}
-
-bool isExtensionTargetUrl(const QString &url)
-{
-    return url.startsWith(QLatin1String("chrome-extension://"), Qt::CaseInsensitive)
-        || url.startsWith(QLatin1String("extension://"), Qt::CaseInsensitive);
-}
 
 #ifdef Q_OS_WIN
 QString queryRegDefaultString(HKEY rootKey, const wchar_t *subKey, DWORD flags)
@@ -81,368 +49,6 @@ QString queryRegDefaultString(HKEY rootKey, const wchar_t *subKey, DWORD flags)
 } // namespace
 
 // ============================================================================
-// LocalWebSocketClient (RFC 6455 loopback client over QTcpSocket)
-// ============================================================================
-
-LocalWebSocketClient::LocalWebSocketClient(QObject *parent)
-    : QObject(parent)
-{
-}
-
-LocalWebSocketClient::~LocalWebSocketClient()
-{
-    if (m_socket) {
-        m_socket->disconnect(this);
-        m_socket->abort();
-        m_socket->deleteLater();
-        m_socket = nullptr;
-    }
-}
-
-QByteArray LocalWebSocketClient::computeAcceptKey(const QByteArray &secWebSocketKey)
-{
-    static const QByteArray kGuid = QByteArrayLiteral("258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-    return QCryptographicHash::hash(secWebSocketKey + kGuid, QCryptographicHash::Sha1).toBase64();
-}
-
-bool LocalWebSocketClient::isConnected() const
-{
-    return m_state == State::Open && m_socket && m_socket->state() == QAbstractSocket::ConnectedState;
-}
-
-void LocalWebSocketClient::connectToUrl(const QUrl &wsUrl)
-{
-    if (m_socket) {
-        m_socket->disconnect(this);
-        m_socket->abort();
-        m_socket->deleteLater();
-        m_socket = nullptr;
-    }
-
-    m_url = wsUrl;
-    m_readBuffer.clear();
-    m_fragmentBuffer.clear();
-    m_inFragment = false;
-    m_fragmentOpcode = 0;
-
-    if (wsUrl.scheme().compare(QStringLiteral("ws"), Qt::CaseInsensitive) != 0
-        || wsUrl.host().isEmpty()
-        || wsUrl.port() <= 0) {
-        m_state = State::Disconnected;
-        emit errorOccurred(QStringLiteral("Invalid WebSocket URL: %1").arg(wsUrl.toString()));
-        return;
-    }
-
-    m_socket = new QTcpSocket(this);
-    m_socket->setProxy(QNetworkProxy::NoProxy);
-    connect(m_socket, &QTcpSocket::connected, this, &LocalWebSocketClient::onSocketConnected);
-    connect(m_socket, &QTcpSocket::readyRead, this, &LocalWebSocketClient::onSocketReadyRead);
-    connect(m_socket, &QTcpSocket::disconnected, this, &LocalWebSocketClient::onSocketDisconnected);
-    connect(m_socket, &QTcpSocket::errorOccurred, this, &LocalWebSocketClient::onSocketError);
-
-    m_state = State::ConnectingTcp;
-    m_socket->connectToHost(wsUrl.host(), static_cast<quint16>(wsUrl.port()));
-}
-
-void LocalWebSocketClient::close(quint16 code, const QString &reason)
-{
-    if (!m_socket) {
-        m_state = State::Disconnected;
-        return;
-    }
-    if (m_state == State::Open) {
-        QByteArray payload;
-        const quint16 beCode = qToBigEndian(code);
-        payload.append(reinterpret_cast<const char *>(&beCode), 2);
-        if (!reason.isEmpty()) payload.append(reason.toUtf8().left(123));
-        sendFrame(0x8, payload);
-        m_state = State::Closing;
-        m_socket->flush();
-        m_socket->disconnectFromHost();
-        return;
-    }
-    m_state = State::Disconnected;
-    m_socket->abort();
-}
-
-bool LocalWebSocketClient::sendTextMessage(const QString &message)
-{
-    if (!isConnected()) return false;
-    return sendFrame(0x1, message.toUtf8());
-}
-
-void LocalWebSocketClient::onSocketConnected()
-{
-    quint32 rawKey[4] = {};
-    QRandomGenerator::global()->fillRange(rawKey, 4);
-    m_wsKey = QByteArray(reinterpret_cast<const char *>(rawKey), 16).toBase64();
-    m_expectedAccept = computeAcceptKey(m_wsKey);
-
-    QString pathAndQuery = m_url.path(QUrl::FullyEncoded);
-    if (pathAndQuery.isEmpty()) pathAndQuery = QStringLiteral("/");
-    if (m_url.hasQuery()) {
-        pathAndQuery += QLatin1Char('?') + m_url.query(QUrl::FullyEncoded);
-    }
-
-    const QByteArray req = "GET " + pathAndQuery.toUtf8() + " HTTP/1.1\r\n"
-                           "Host: " + m_url.host().toUtf8() + ":" + QByteArray::number(m_url.port()) + "\r\n"
-                           "Upgrade: websocket\r\n"
-                           "Connection: Upgrade\r\n"
-                           "Sec-WebSocket-Key: " + m_wsKey + "\r\n"
-                           "Sec-WebSocket-Version: 13\r\n\r\n";
-
-    m_state = State::Handshaking;
-    m_socket->write(req);
-    m_socket->flush();
-}
-
-void LocalWebSocketClient::onSocketReadyRead()
-{
-    if (!m_socket) return;
-    QPointer<LocalWebSocketClient> guard(this);
-    m_readBuffer.append(m_socket->readAll());
-
-    if (m_state == State::Handshaking) {
-        processHandshake();
-        if (!guard) return;
-    }
-    if (m_state == State::Open) {
-        processFrames();
-    }
-}
-
-void LocalWebSocketClient::onSocketDisconnected()
-{
-    const bool wasOpenOrClosing = (m_state == State::Open || m_state == State::Closing);
-    m_state = State::Disconnected;
-    m_readBuffer.clear();
-    m_fragmentBuffer.clear();
-    m_inFragment = false;
-    if (wasOpenOrClosing) {
-        emit disconnected();
-    }
-}
-
-void LocalWebSocketClient::onSocketError(QAbstractSocket::SocketError socketError)
-{
-    if (m_state == State::Closing && socketError == QAbstractSocket::RemoteHostClosedError) {
-        return;
-    }
-    const QString msg = m_socket ? m_socket->errorString() : QStringLiteral("WebSocket TCP error");
-    failAndClose(msg);
-}
-
-void LocalWebSocketClient::failAndClose(const QString &error)
-{
-    QPointer<LocalWebSocketClient> guard(this);
-    const bool wasOpen = (m_state == State::Open);
-    m_state = State::Disconnected;
-    if (m_socket) {
-        m_socket->disconnect(this);
-        m_socket->abort();
-        m_socket->deleteLater();
-        m_socket = nullptr;
-    }
-    emit errorOccurred(error);
-    if (!guard) return;
-    if (wasOpen) {
-        emit disconnected();
-    }
-}
-
-void LocalWebSocketClient::processHandshake()
-{
-    const qsizetype hdrEnd = m_readBuffer.indexOf("\r\n\r\n");
-    if (hdrEnd < 0) {
-        if (m_readBuffer.size() > 65536) {
-            failAndClose(QStringLiteral("WebSocket handshake header too large"));
-        }
-        return;
-    }
-
-    const QByteArray headerBlock = m_readBuffer.left(hdrEnd);
-    m_readBuffer.remove(0, hdrEnd + 4);
-
-    const QList<QByteArray> lines = headerBlock.split('\n');
-    if (lines.isEmpty()) {
-        failAndClose(QStringLiteral("Empty WebSocket handshake response"));
-        return;
-    }
-    const QByteArray statusLine = lines[0].trimmed();
-    if (!statusLine.startsWith("HTTP/1.1 101") && !statusLine.startsWith("HTTP/1.0 101")) {
-        failAndClose(QStringLiteral("Unexpected WebSocket status: %1").arg(QString::fromUtf8(statusLine)));
-        return;
-    }
-
-    QHash<QByteArray, QByteArray> headers;
-    for (int i = 1; i < lines.size(); ++i) {
-        const QByteArray line = lines[i].trimmed();
-        const qsizetype colon = line.indexOf(':');
-        if (colon > 0) {
-            headers.insert(line.left(colon).trimmed().toLower(), line.mid(colon + 1).trimmed());
-        }
-    }
-
-    if (headers.value("upgrade").toLower() != "websocket"
-        || !headers.value("connection").toLower().contains("upgrade")
-        || headers.value("sec-websocket-accept") != m_expectedAccept) {
-        failAndClose(QStringLiteral("WebSocket handshake Sec-WebSocket-Accept mismatch"));
-        return;
-    }
-
-    m_state = State::Open;
-    QPointer<LocalWebSocketClient> guard(this);
-    emit connected();
-    if (!guard) return;
-}
-
-void LocalWebSocketClient::processFrames()
-{
-    QStringList completedMessages;
-    bool receivedClose = false;
-    QByteArray closePayload;
-
-    qsizetype off = 0;
-    const qsizetype total = m_readBuffer.size();
-    while (total - off >= 2) {
-        const quint8 b0 = static_cast<quint8>(m_readBuffer[off]);
-        const quint8 b1 = static_cast<quint8>(m_readBuffer[off + 1]);
-        const bool fin = (b0 & 0x80) != 0;
-        const quint8 opcode = b0 & 0x0F;
-        const bool masked = (b1 & 0x80) != 0;
-        quint64 payloadLen = b1 & 0x7F;
-        qsizetype hdrLen = 2;
-
-        if (payloadLen == 126) {
-            if (total - off < hdrLen + 2) break;
-            quint16 be16 = 0;
-            std::memcpy(&be16, m_readBuffer.constData() + off + hdrLen, 2);
-            payloadLen = qFromBigEndian(be16);
-            hdrLen += 2;
-        } else if (payloadLen == 127) {
-            if (total - off < hdrLen + 8) break;
-            quint64 be64 = 0;
-            std::memcpy(&be64, m_readBuffer.constData() + off + hdrLen, 8);
-            payloadLen = qFromBigEndian(be64);
-            hdrLen += 8;
-        }
-
-        quint8 maskKey[4] = {};
-        if (masked) {
-            if (total - off < hdrLen + 4) break;
-            std::memcpy(maskKey, m_readBuffer.constData() + off + hdrLen, 4);
-            hdrLen += 4;
-        }
-
-        const quint64 avail = static_cast<quint64>(total - off - hdrLen);
-        if (avail < payloadLen) break;
-
-        QByteArray payload(m_readBuffer.constData() + off + hdrLen, static_cast<qsizetype>(payloadLen));
-        if (masked) {
-            for (qsizetype i = 0; i < payload.size(); ++i) {
-                payload[i] = static_cast<char>(static_cast<quint8>(payload[i]) ^ maskKey[i & 3]);
-            }
-        }
-        off += hdrLen + static_cast<qsizetype>(payloadLen);
-
-        // RFC 6455 §5.4: control frames (opcode >= 0x8) may arrive between data fragments.
-        if (opcode == 0x9) {
-            // Ping -> immediately reply with masked Pong containing the exact same payload
-            sendFrame(0xA, payload);
-            continue;
-        }
-        if (opcode == 0xA) {
-            // Pong -> ignore
-            continue;
-        }
-        if (opcode == 0x8) {
-            // Close
-            receivedClose = true;
-            closePayload = payload.left(2);
-            break;
-        }
-
-        if (opcode == 0x1 || opcode == 0x2) {
-            if (fin) {
-                if (opcode == 0x1) completedMessages.append(QString::fromUtf8(payload));
-            } else {
-                m_inFragment = true;
-                m_fragmentOpcode = opcode;
-                m_fragmentBuffer = payload;
-            }
-        } else if (opcode == 0x0 && m_inFragment) {
-            m_fragmentBuffer.append(payload);
-            if (fin) {
-                if (m_fragmentOpcode == 0x1) {
-                    completedMessages.append(QString::fromUtf8(m_fragmentBuffer));
-                }
-                m_fragmentBuffer.clear();
-                m_inFragment = false;
-                m_fragmentOpcode = 0;
-            }
-        }
-    }
-
-    if (off > 0) {
-        m_readBuffer.remove(0, off);
-    }
-
-    QPointer<LocalWebSocketClient> guard(this);
-    for (const QString &msg : std::as_const(completedMessages)) {
-        emit textMessageReceived(msg);
-        if (!guard || m_state != State::Open) return;
-    }
-
-    if (receivedClose && m_state == State::Open) {
-        sendFrame(0x8, closePayload);
-        m_state = State::Closing;
-        if (m_socket) {
-            m_socket->flush();
-            m_socket->disconnectFromHost();
-        }
-    }
-}
-
-bool LocalWebSocketClient::sendFrame(quint8 opcode, const QByteArray &payload)
-{
-    if (!m_socket || m_socket->state() != QAbstractSocket::ConnectedState) return false;
-
-    const quint64 len = static_cast<quint64>(payload.size());
-    QByteArray frame;
-    frame.reserve(static_cast<qsizetype>(len) + 14);
-    frame.append(static_cast<char>(0x80 | (opcode & 0x0F)));
-
-    if (len <= 125) {
-        frame.append(static_cast<char>(0x80 | static_cast<quint8>(len)));
-    } else if (len <= 65535) {
-        frame.append(static_cast<char>(0x80 | 126));
-        const quint16 be16 = qToBigEndian(static_cast<quint16>(len));
-        frame.append(reinterpret_cast<const char *>(&be16), 2);
-    } else {
-        frame.append(static_cast<char>(0x80 | 127));
-        const quint64 be64 = qToBigEndian(len);
-        frame.append(reinterpret_cast<const char *>(&be64), 8);
-    }
-
-    const quint32 randMask = QRandomGenerator::global()->generate();
-    quint8 mask[4] = {};
-    std::memcpy(mask, &randMask, 4);
-    frame.append(reinterpret_cast<const char *>(mask), 4);
-
-    const qsizetype payloadOffset = frame.size();
-    frame.resize(payloadOffset + payload.size());
-    const char *src = payload.constData();
-    char *dst = frame.data() + payloadOffset;
-    for (qsizetype i = 0; i < payload.size(); ++i) {
-        dst[i] = static_cast<char>(static_cast<quint8>(src[i]) ^ mask[i & 3]);
-    }
-
-    const qint64 written = m_socket->write(frame);
-    m_socket->flush();
-    return written == frame.size();
-}
-
-// ============================================================================
 // WebCdpBridge
 // ============================================================================
 
@@ -458,7 +64,11 @@ WebCdpBridge::WebCdpBridge(QObject *parent)
     m_attachDeadlineTimer->setSingleShot(true);
     connect(m_attachDeadlineTimer, &QTimer::timeout, this, [this]() {
         if (m_attaching) {
-            finishAttach(false, QStringLiteral("Timed out waiting for CDP target on port %1").arg(m_cdpPort));
+            if (m_transportMode == TransportMode::NwjsPluginHttp) {
+                finishAttach(false, QStringLiteral("Timed out waiting for NW.js plugin bridge handshake"));
+            } else {
+                finishAttach(false, QStringLiteral("Timed out waiting for CDP target on port %1").arg(m_cdpPort));
+            }
         }
     });
 }
@@ -666,11 +276,20 @@ void WebCdpBridge::setDemosaicEnabled(bool enabled)
 
 void WebCdpBridge::pushRuntimeConfigUpdate()
 {
-    const QJsonObject cfg{
+    QJsonObject cfg{
         {QStringLiteral("engineHint"), m_engineHint},
         {QStringLiteral("translationEnabled"), m_translationEnabled},
         {QStringLiteral("demosaicEnabled"), m_demosaicEnabled}
     };
+    if (m_transportMode == TransportMode::NwjsPluginHttp) {
+        if (!m_translationBaseUrl.isEmpty()) {
+            cfg.insert(QStringLiteral("translationUrl"), m_translationBaseUrl + QStringLiteral("/batch"));
+            cfg.insert(QStringLiteral("translationSession"), m_translationSessionId);
+            cfg.insert(QStringLiteral("translationToken"), m_translationToken);
+        }
+        sendPluginHttpRequest(QStringLiteral("POST"), QStringLiteral("/config/update"), cfg, {}, 5000);
+        return;
+    }
     const QString expr = QStringLiteral("window.__agtUpdateConfig && window.__agtUpdateConfig(%1)")
                              .arg(jsonToJsLiteral(QJsonDocument(cfg).toJson(QJsonDocument::Compact)));
     sendCdpCommand(QStringLiteral("Runtime.evaluate"),
@@ -693,6 +312,9 @@ QString WebCdpBridge::buildBootstrapScript() const
 
 bool WebCdpBridge::isConnected() const
 {
+    if (m_transportMode == TransportMode::NwjsPluginHttp) {
+        return m_connected && m_pluginPort > 0;
+    }
     return m_connected && m_ws && m_ws->isConnected();
 }
 
@@ -704,6 +326,7 @@ void WebCdpBridge::attachAsync(quint16 cdpPort,
 {
     detach();
 
+    m_transportMode = TransportMode::CdpWebSocket;
     m_cdpPort = cdpPort;
     m_pid = pid;
     m_engineHint = engineHint;
@@ -721,6 +344,40 @@ void WebCdpBridge::attachAsync(quint16 cdpPort,
     m_attachDeadlineTimer->start(qMax(500, timeoutMs));
     m_pollTimer->start();
     pollTargets();
+}
+
+void WebCdpBridge::attachNwjsPluginAsync(const QString &handshakePath,
+                                         const QString &expectedSessionId,
+                                         const QString &token,
+                                         qint64 pid,
+                                         const QString &engineHint,
+                                         int timeoutMs,
+                                         std::function<void(bool ok, const QString &error)> onDone)
+{
+    detach();
+
+    m_transportMode = TransportMode::NwjsPluginHttp;
+    m_pluginHandshakePath = handshakePath;
+    m_pluginExpectedSessionId = expectedSessionId;
+    m_pluginSessionId = expectedSessionId;
+    m_pluginToken = token;
+    m_pluginPort = 0;
+    m_pid = pid;
+    m_engineHint = engineHint;
+    m_attaching = true;
+    m_connected = false;
+    m_pollInFlight = false;
+    m_capabilities = QJsonObject{};
+    m_attachCallback = std::move(onDone);
+
+    if (handshakePath.isEmpty() || token.isEmpty()) {
+        finishAttach(false, QStringLiteral("Invalid NW.js plugin handshake parameters"));
+        return;
+    }
+
+    m_attachDeadlineTimer->start(qMax(500, timeoutMs));
+    m_pollTimer->start();
+    pollNwjsHandshake();
 }
 
 bool WebCdpBridge::attach(quint16 cdpPort, qint64 pid, const QString &engineHint, int timeoutMs)
@@ -763,17 +420,41 @@ void WebCdpBridge::failAllPendingCdp(const QString &reason)
 
 void WebCdpBridge::detach()
 {
+    QPointer<WebCdpBridge> guard(this);
     ++m_generation;
     const bool wasConnected = m_connected;
-    m_connected = false;
-    m_pollInFlight = false;
+    const bool wasAttaching = m_attaching;
 
     if (m_pollTimer) m_pollTimer->stop();
     if (m_attachDeadlineTimer) m_attachDeadlineTimer->stop();
 
-    // Cancel any in-flight HTTP replies safely
+    // Move out all callbacks and reset ALL session fields BEFORE invoking any callback or signal,
+    // so re-entrant attachAsync()/attachNwjsPluginAsync() inside a callback is never clobbered.
     const QList<QNetworkReply *> replies = m_inflightReplies.values();
     m_inflightReplies.clear();
+    auto pendingHttp = std::move(m_pendingPluginHttp);
+    m_pendingPluginHttp.clear();
+    auto attachCb = std::move(m_attachCallback);
+    m_attachCallback = nullptr;
+    auto pendingCdp = std::move(m_pendingCdp);
+    m_pendingCdp.clear();
+
+    LocalWebSocketClient *ws = m_ws;
+    m_ws = nullptr;
+
+    m_connected = false;
+    m_attaching = false;
+    m_pollInFlight = false;
+    m_capabilities = QJsonObject{};
+    m_cdpPort = 0;
+    m_pluginPort = 0;
+    m_pluginHandshakePath.clear();
+    m_pluginExpectedSessionId.clear();
+    m_pluginSessionId.clear();
+    m_pluginToken.clear();
+    m_transportMode = TransportMode::CdpWebSocket;
+    m_pid = 0;
+
     for (QNetworkReply *reply : replies) {
         if (reply) {
             reply->disconnect(this);
@@ -781,27 +462,36 @@ void WebCdpBridge::detach()
             reply->deleteLater();
         }
     }
-
-    // Fail any pending CDP calls cleanly
-    failAllPendingCdp(QStringLiteral("detached"));
-
-    if (m_ws) {
-        m_ws->disconnect(this);
-        m_ws->close();
-        m_ws->deleteLater();
-        m_ws = nullptr;
+    if (ws) {
+        ws->disconnect(this);
+        ws->close();
+        ws->deleteLater();
     }
 
-    if (m_attaching) {
-        m_attaching = false;
-        auto cb = std::move(m_attachCallback);
-        m_attachCallback = nullptr;
-        if (cb) cb(false, QStringLiteral("detached"));
+    for (auto it = pendingHttp.begin(); it != pendingHttp.end(); ++it) {
+        if (it.value()) {
+            it.value()(QJsonObject{{QStringLiteral("ok"), false},
+                                   {QStringLiteral("state"), QStringLiteral("error")},
+                                   {QStringLiteral("error"), QStringLiteral("detached")}});
+        }
+        if (!guard) return;
     }
 
-    m_capabilities = QJsonObject{};
-    m_cdpPort = 0;
-    m_pid = 0;
+    for (auto it = pendingCdp.begin(); it != pendingCdp.end(); ++it) {
+        if (it->timer) {
+            it->timer->stop();
+            it->timer->deleteLater();
+        }
+        if (it->callback) {
+            it->callback(QJsonObject{{QStringLiteral("error"), QJsonObject{{QStringLiteral("message"), QStringLiteral("detached")}}}});
+        }
+        if (!guard) return;
+    }
+
+    if (wasAttaching && attachCb) {
+        attachCb(false, QStringLiteral("detached"));
+        if (!guard) return;
+    }
 
     if (wasConnected) {
         emit disconnected();
@@ -812,6 +502,7 @@ void WebCdpBridge::finishAttach(bool ok, const QString &error)
 {
     if (!m_attaching) return;
     m_attaching = false;
+    m_pollInFlight = false;
     m_pollTimer->stop();
     m_attachDeadlineTimer->stop();
     auto cb = std::move(m_attachCallback);
@@ -821,6 +512,7 @@ void WebCdpBridge::finishAttach(bool ok, const QString &error)
         emit connected(m_capabilities);
     } else {
         m_connected = false;
+        m_pluginPort = 0;
         failAllPendingCdp(error.isEmpty() ? QStringLiteral("attach-failed") : error);
         if (m_ws) {
             m_ws->disconnect(this);
@@ -833,354 +525,4 @@ void WebCdpBridge::finishAttach(bool ok, const QString &error)
         }
     }
     if (cb) cb(ok, error);
-}
-
-void WebCdpBridge::pollTargets()
-{
-    if (!m_attaching || m_pollInFlight || m_ws) return;
-    m_pollInFlight = true;
-    const quint64 gen = m_generation;
-
-    QNetworkRequest req(QUrl(QStringLiteral("http://127.0.0.1:%1/json/list").arg(m_cdpPort)));
-    req.setTransferTimeout(1500);
-    QNetworkReply *reply = m_nam.get(req);
-    m_inflightReplies.insert(reply);
-
-    connect(reply, &QNetworkReply::finished, this, [this, reply, gen]() {
-        m_inflightReplies.remove(reply);
-        reply->deleteLater();
-        if (gen != m_generation || !m_attaching) return;
-        m_pollInFlight = false;
-
-        if (reply->error() != QNetworkReply::NoError) return;
-
-        const QJsonDocument doc = QJsonDocument::fromJson(reply->readAll());
-        if (!doc.isArray()) return;
-
-        QString fallbackWs;
-        QString nwjsExtWs;
-        QString bestWs;
-        const QJsonArray arr = doc.array();
-        for (const QJsonValue &val : arr) {
-            const QJsonObject obj = val.toObject();
-            const QString type = obj.value(QStringLiteral("type")).toString();
-            const QString url = obj.value(QStringLiteral("url")).toString();
-            const QString wsUrl = obj.value(QStringLiteral("webSocketDebuggerUrl")).toString();
-            const bool isRenderTarget = (type == QLatin1String("page") || type == QLatin1String("app"));
-            if (wsUrl.isEmpty() || !isRenderTarget || isIgnoredTargetUrl(url)) {
-                continue;
-            }
-            if (isExtensionTargetUrl(url)) {
-                // NW.js (RPG Maker MV/MZ) hosts the main game index.html under chrome-extension://<id>/.
-                if (nwjsExtWs.isEmpty()) nwjsExtWs = wsUrl;
-                continue;
-            }
-            if (url != QLatin1String("about:blank")) {
-                bestWs = wsUrl;
-                break;
-            }
-            if (fallbackWs.isEmpty()) fallbackWs = wsUrl;
-        }
-        const QString chosen = !bestWs.isEmpty() ? bestWs : (!nwjsExtWs.isEmpty() ? nwjsExtWs : fallbackWs);
-        if (!chosen.isEmpty()) {
-            m_pollTimer->stop();
-            connectWebSocket(QUrl(chosen));
-        }
-    });
-}
-
-void WebCdpBridge::connectWebSocket(const QUrl &wsUrl)
-{
-    const quint64 gen = m_generation;
-    m_ws = new LocalWebSocketClient(this);
-    connect(m_ws, &LocalWebSocketClient::connected, this, [this, gen]() {
-        if (gen != m_generation) return;
-        initializeCdpSession();
-    });
-    connect(m_ws, &LocalWebSocketClient::textMessageReceived, this, [this, gen](const QString &msg) {
-        if (gen != m_generation) return;
-        handleWsMessage(msg);
-    });
-    connect(m_ws, &LocalWebSocketClient::errorOccurred, this, [this, gen](const QString &err) {
-        if (gen != m_generation) return;
-        if (m_attaching) {
-            finishAttach(false, err);
-        } else {
-            emit logMessage(QStringLiteral("WebCdpBridge WebSocket error: %1").arg(err));
-        }
-    });
-    connect(m_ws, &LocalWebSocketClient::disconnected, this, [this, gen]() {
-        if (gen != m_generation) return;
-        if (m_attaching) {
-            finishAttach(false, QStringLiteral("WebSocket disconnected during attach"));
-        } else if (m_connected) {
-            m_connected = false;
-            failAllPendingCdp(QStringLiteral("ws-disconnected"));
-            emit disconnected();
-        }
-    });
-    m_ws->connectToUrl(wsUrl);
-}
-
-void WebCdpBridge::initializeCdpSession()
-{
-    const quint64 gen = m_generation;
-    const QString bootstrap = buildBootstrapScript();
-
-    sendCdpCommand(QStringLiteral("Runtime.enable"), QJsonObject{}, {}, 5000);
-    sendCdpCommand(QStringLiteral("Page.enable"), QJsonObject{}, {}, 5000);
-    sendCdpCommand(QStringLiteral("Runtime.addBinding"),
-                   QJsonObject{{QStringLiteral("name"), QStringLiteral("__agtTranslateBatch")}},
-                   {},
-                   5000);
-    sendCdpCommand(QStringLiteral("Page.addScriptToEvaluateOnNewDocument"),
-                   QJsonObject{{QStringLiteral("source"), bootstrap}},
-                   {},
-                   5000);
-    sendCdpCommand(QStringLiteral("Runtime.evaluate"),
-                   QJsonObject{
-                       {QStringLiteral("expression"), bootstrap},
-                       {QStringLiteral("returnByValue"), true}
-                   },
-                   [this, gen](const QJsonObject &resp) {
-                       if (gen != m_generation || !m_attaching) return;
-                       if (resp.contains(QStringLiteral("error"))) {
-                           finishAttach(false, QStringLiteral("Failed to inject bridge_runtime.js"));
-                           return;
-                       }
-                       // Query capabilities from installed runtime (request() already allows m_attaching)
-                       request(QStringLiteral("capabilities"), QJsonObject{}, [this, gen](const QJsonObject &capResp) {
-                           if (gen != m_generation || !m_attaching) return;
-                           if (capResp.value(QStringLiteral("ok")).toBool()) {
-                               m_capabilities = capResp.value(QStringLiteral("result")).toObject();
-                               finishAttach(true, QString());
-                           } else {
-                               finishAttach(false, capResp.value(QStringLiteral("error")).toString(QStringLiteral("capabilities-failed")));
-                           }
-                       }, 5000);
-                   },
-                   8000);
-}
-
-void WebCdpBridge::sendCdpCommand(const QString &method,
-                                  const QJsonObject &params,
-                                  std::function<void(const QJsonObject &)> cb,
-                                  int timeoutMs)
-{
-    if (!m_ws || !m_ws->isConnected()) {
-        if (cb) cb(QJsonObject{{QStringLiteral("error"), QJsonObject{{QStringLiteral("message"), QStringLiteral("not-connected")}}}});
-        return;
-    }
-
-    const int id = m_nextCdpId++;
-    const QJsonObject payload{
-        {QStringLiteral("id"), id},
-        {QStringLiteral("method"), method},
-        {QStringLiteral("params"), params}
-    };
-
-    if (cb) {
-        auto *timer = new QTimer(this);
-        timer->setSingleShot(true);
-        connect(timer, &QTimer::timeout, this, [this, id]() {
-            auto it = m_pendingCdp.find(id);
-            if (it == m_pendingCdp.end()) return;
-            auto callback = std::move(it->callback);
-            if (it->timer) it->timer->deleteLater();
-            m_pendingCdp.erase(it);
-            if (callback) {
-                callback(QJsonObject{{QStringLiteral("error"), QJsonObject{{QStringLiteral("message"), QStringLiteral("cdp-timeout")}}}});
-            }
-        });
-        timer->start(qMax(500, timeoutMs));
-        m_pendingCdp.insert(id, PendingCdpCall{std::move(cb), timer});
-    }
-
-    const QString text = QString::fromUtf8(QJsonDocument(payload).toJson(QJsonDocument::Compact));
-    if (!m_ws->sendTextMessage(text)) {
-        auto it = m_pendingCdp.find(id);
-        if (it != m_pendingCdp.end()) {
-            auto callback = std::move(it->callback);
-            if (it->timer) {
-                it->timer->stop();
-                it->timer->deleteLater();
-            }
-            m_pendingCdp.erase(it);
-            if (callback) {
-                callback(QJsonObject{{QStringLiteral("error"), QJsonObject{{QStringLiteral("message"), QStringLiteral("ws-send-failed")}}}});
-            }
-        }
-    }
-}
-
-void WebCdpBridge::handleWsMessage(const QString &msg)
-{
-    const QJsonDocument doc = QJsonDocument::fromJson(msg.toUtf8());
-    if (!doc.isObject()) return;
-    const QJsonObject obj = doc.object();
-
-    if (obj.contains(QStringLiteral("id"))) {
-        const int id = obj.value(QStringLiteral("id")).toInt();
-        auto it = m_pendingCdp.find(id);
-        if (it != m_pendingCdp.end()) {
-            auto callback = std::move(it->callback);
-            if (it->timer) {
-                it->timer->stop();
-                it->timer->deleteLater();
-            }
-            m_pendingCdp.erase(it);
-            if (callback) callback(obj);
-        }
-        return;
-    }
-
-    const QString method = obj.value(QStringLiteral("method")).toString();
-    if (method == QLatin1String("Runtime.bindingCalled")) {
-        handleBindingCalled(obj.value(QStringLiteral("params")).toObject());
-    }
-}
-
-void WebCdpBridge::handleBindingCalled(const QJsonObject &params)
-{
-    if (params.value(QStringLiteral("name")).toString() != QLatin1String("__agtTranslateBatch")) {
-        return;
-    }
-    const QJsonObject payload = QJsonDocument::fromJson(params.value(QStringLiteral("payload")).toString().toUtf8()).object();
-    const QString requestId = payload.value(QStringLiteral("requestId")).toString();
-    const QJsonArray texts = payload.value(QStringLiteral("texts")).toArray();
-
-    if (requestId.isEmpty()) return;
-    if (texts.isEmpty()) {
-        resolveJsTranslation(requestId, QJsonArray{}, QString());
-        return;
-    }
-    if (m_translationBaseUrl.isEmpty()) {
-        resolveJsTranslation(requestId, QJsonValue::Null, QStringLiteral("translation-endpoint-not-configured"));
-        return;
-    }
-
-    const quint64 gen = m_generation;
-    QNetworkRequest req(QUrl(m_translationBaseUrl + QStringLiteral("/batch")));
-    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json; charset=utf-8"));
-    if (!m_translationSessionId.isEmpty()) {
-        req.setRawHeader("X-UnityTools-Translation-Session", m_translationSessionId.toUtf8());
-    }
-    if (!m_translationToken.isEmpty()) {
-        req.setRawHeader("X-UnityTools-Translation-Token", m_translationToken.toUtf8());
-    }
-    req.setTransferTimeout(15000);
-
-    const QByteArray body = QJsonDocument(QJsonObject{{QStringLiteral("texts"), texts}}).toJson(QJsonDocument::Compact);
-    QNetworkReply *reply = m_nam.post(req, body);
-    m_inflightReplies.insert(reply);
-
-    connect(reply, &QNetworkReply::finished, this, [this, reply, gen, requestId]() {
-        m_inflightReplies.remove(reply);
-        reply->deleteLater();
-        if (gen != m_generation || !m_ws || !m_ws->isConnected()) return;
-
-        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        if (reply->error() != QNetworkReply::NoError || status != 200) {
-            resolveJsTranslation(requestId, QJsonValue::Null,
-                                 QStringLiteral("http-%1: %2").arg(status).arg(reply->errorString()));
-            return;
-        }
-        const QJsonObject respObj = QJsonDocument::fromJson(reply->readAll()).object();
-        const QJsonValue translations = respObj.value(QStringLiteral("translations"));
-        if (!translations.isArray()) {
-            resolveJsTranslation(requestId, QJsonValue::Null, QStringLiteral("invalid-translation-response"));
-            return;
-        }
-        resolveJsTranslation(requestId, translations, QString());
-    });
-}
-
-void WebCdpBridge::resolveJsTranslation(const QString &requestId, const QJsonValue &translations, const QString &error)
-{
-    if (!m_ws || !m_ws->isConnected()) return;
-    const QString reqLit = jsStringLiteral(requestId);
-    const QString trLit = translations.isArray()
-                              ? jsonToJsLiteral(QJsonDocument(translations.toArray()).toJson(QJsonDocument::Compact))
-                              : QStringLiteral("null");
-    const QString errLit = error.isEmpty() ? QStringLiteral("null") : jsStringLiteral(error);
-    const QString expr = QStringLiteral("window.__agtResolveTranslate && window.__agtResolveTranslate(%1, %2, %3)")
-                             .arg(reqLit, trLit, errLit);
-    sendCdpCommand(QStringLiteral("Runtime.evaluate"),
-                   QJsonObject{{QStringLiteral("expression"), expr}, {QStringLiteral("returnByValue"), true}},
-                   {},
-                   5000);
-}
-
-void WebCdpBridge::request(const QString &action,
-                           const QJsonObject &args,
-                           std::function<void(const QJsonObject &)> cb,
-                           int timeoutMs)
-{
-    if (!m_ws || !m_ws->isConnected() || (!m_connected && !m_attaching)) {
-        if (cb) cb(QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("not-connected")}});
-        return;
-    }
-
-    const QString actionLit = jsStringLiteral(action);
-    const QString argsLit = jsonToJsLiteral(QJsonDocument(args).toJson(QJsonDocument::Compact));
-    const QString expr = QStringLiteral(
-                             "(function(){"
-                             "if(typeof window.__agtDispatch!=='function')return JSON.stringify({ok:false,state:'error',error:'runtime-not-installed'});"
-                             "try{return JSON.stringify(window.__agtDispatch(%1,%2));}"
-                             "catch(e){return JSON.stringify({ok:false,state:'error',error:String(e&&e.message?e.message:e)});}"
-                             "})()")
-                             .arg(actionLit, argsLit);
-
-    sendCdpCommand(QStringLiteral("Runtime.evaluate"),
-                   QJsonObject{
-                       {QStringLiteral("expression"), expr},
-                       {QStringLiteral("returnByValue"), true},
-                       {QStringLiteral("awaitPromise"), true}
-                   },
-                   [cb = std::move(cb)](const QJsonObject &cdpResp) {
-                       if (!cb) return;
-                       if (cdpResp.contains(QStringLiteral("error"))) {
-                           const QString msg = cdpResp.value(QStringLiteral("error")).toObject().value(QStringLiteral("message")).toString();
-                           cb(QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("state"), QStringLiteral("error")}, {QStringLiteral("error"), msg}});
-                           return;
-                       }
-                       const QJsonObject resObj = cdpResp.value(QStringLiteral("result")).toObject();
-                       if (resObj.contains(QStringLiteral("exceptionDetails"))) {
-                           const QString desc = resObj.value(QStringLiteral("exceptionDetails")).toObject()
-                                                    .value(QStringLiteral("text")).toString(QStringLiteral("js-exception"));
-                           cb(QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("state"), QStringLiteral("error")}, {QStringLiteral("error"), desc}});
-                           return;
-                       }
-                       const QString rawJson = resObj.value(QStringLiteral("result")).toObject().value(QStringLiteral("value")).toString();
-                       const QJsonDocument parsed = QJsonDocument::fromJson(rawJson.toUtf8());
-                       if (!parsed.isObject()) {
-                           cb(QJsonObject{{QStringLiteral("ok"), false}, {QStringLiteral("state"), QStringLiteral("error")}, {QStringLiteral("error"), QStringLiteral("invalid-rpc-payload")}});
-                           return;
-                       }
-                       cb(parsed.object());
-                   },
-                   timeoutMs);
-}
-
-QJsonObject WebCdpBridge::requestSync(const QString &action, const QJsonObject &args, int timeoutMs)
-{
-    bool done = false;
-    QJsonObject result{{QStringLiteral("ok"), false}, {QStringLiteral("error"), QStringLiteral("timeout")}};
-    QEventLoop loop;
-    QPointer<WebCdpBridge> guard(this);
-
-    request(action, args, [&](const QJsonObject &resp) {
-        done = true;
-        result = resp;
-        if (loop.isRunning()) loop.quit();
-    }, timeoutMs);
-
-    if (!done && guard) {
-        QTimer safety;
-        safety.setSingleShot(true);
-        connect(&safety, &QTimer::timeout, &loop, &QEventLoop::quit);
-        safety.start(qMax(1000, timeoutMs + 1000));
-        loop.exec();
-    }
-    return result;
 }

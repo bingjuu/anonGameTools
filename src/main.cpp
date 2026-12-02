@@ -7,6 +7,7 @@
 #include <cstring>
 #include "Deployment.h"
 #include "MainWindow.h"
+#include "image_translate/ImageTextRenderer.h"
 
 int main(int argCount, char **args)
 {
@@ -22,6 +23,8 @@ int main(int argCount, char **args)
         deployment::installFontMachineWide();
         return 0;
     }
+
+    imgtr::ImageTextRenderer::warmupFonts();
 
     MainWindow window;
     window.show();

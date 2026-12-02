@@ -9,11 +9,13 @@
 #include <atomic>
 #include <deque>
 #include <functional>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include "ConfigManager.h"
 #include "LlmApi.h"
 #include "httplib.h"
@@ -46,6 +48,7 @@ public:
     // MTool JSON 词典 O(1) 0ms 拦截与实时录制回调（线程安全替换）
     void setMToolDictionary(std::shared_ptr<const MToolDictionary> dict);
     void setTranslationRecorder(std::function<void(const std::string &, const std::string &)> recorder);
+    void setLocalModelApiKeyProvider(std::function<QString()> provider);
 
     // 会话级实时翻译准入：控制台“启用翻译”即时控制当前游戏，不影响其他游戏与无身份的本地路径
     quint64 registerTranslationSession(const QString &sessionId, const QString &token, bool enabled);
@@ -64,6 +67,8 @@ public:
     static bool isLoopbackUrl(const QString &url);
     static QString localModelAlias(const AppConfig &cfg);
     static EffectiveEndpoint effectiveEndpoint(const AppConfig &cfg);
+    static void notifyProxyChanged();
+    static quint64 proxyEpoch();
 
     // 纯函数（不出网）：批量规范消息——格式要求在 system（经 *system 返回），user 为 JSON 输入数组
     static QJsonArray buildMessages(const AppConfig &cfg, const QString &text, const QList<QPair<QString, QString>> &history,
@@ -103,6 +108,7 @@ private:
     AppConfig m_settings;
     QStringList m_keyRing;
     int m_keyCursor = 0;
+    std::function<QString()> m_localApiKeyProvider;
 
     // 生命周期：监听器与监听线程归当前一轮运行所有；stop 时整体移交给收尾线程
     std::unique_ptr<httplib::Server> m_listener;
@@ -113,9 +119,16 @@ private:
     std::atomic<bool> m_haltRequested{false};
     std::atomic<bool> m_tearingDown{false};
 
-    // 按客户端地址保存的历史轮次
+    // 按客户端地址保存的历史轮次（有界 O(1) LRU，上限 4096）
+    static constexpr size_t kMaxTurnClients = 4096;
+    struct ClientTurnEntry {
+        QString client;
+        Turns turns;
+        qint64 lastUsedMs = 0;
+    };
     std::mutex m_turnsLock;
-    std::map<QString, Turns> m_turnsByClient;
+    std::list<ClientTurnEntry> m_turnLru;
+    std::unordered_map<std::string, std::list<ClientTurnEntry>::iterator> m_turnsByClient;
 
     std::map<QString, std::shared_ptr<TranslationSession>> m_translationSessions;
     mutable std::mutex m_translationSessionMutex;

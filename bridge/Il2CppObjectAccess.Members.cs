@@ -1,0 +1,503 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using System.Reflection;
+using Il2CppInterop.Runtime.InteropTypes;
+using SimpleJSON;
+
+namespace UnityTools
+{
+    internal sealed partial class Il2CppObjectAccess
+    {
+        internal object TryCastToType(Il2CppObjectBase native, Type targetType)
+        {
+            if (native == null || native.WasCollected || native.Pointer == IntPtr.Zero || !Il2CppNativeRuntime.IsSafeProjectionType(targetType)) return native;
+            if (targetType.IsInstanceOfType(native)) return native;
+            if (FailedCastTypes.Contains(targetType)) return native;
+            try
+            {
+                MethodInfo cast;
+                if (!castMethods.TryGetValue(targetType, out cast))
+                    castMethods[targetType] = cast = CastMethod.MakeGenericMethod(targetType);
+                return cast.Invoke(native, null) ?? native;
+            }
+            catch (Exception error)
+            {
+                var inner = error;
+                while (inner is TargetInvocationException && inner.InnerException != null)
+                    inner = inner.InnerException;
+                if (inner is TypeInitializationException || inner is MissingMethodException || inner is NotSupportedException)
+                    FailedCastTypes.Add(targetType);
+                return native;
+            }
+        }
+
+        private object WrapNativeValue(object raw, Type expectedType)
+        {
+            if (raw == null) return null;
+            if (raw is IntPtr)
+            {
+                var ptr = (IntPtr)raw;
+                if (ptr == IntPtr.Zero) return null;
+                raw = Project(new Il2CppObjectBase(ptr));
+            }
+            var native = raw as Il2CppObjectBase;
+            if (native != null)
+            {
+                if (Il2CppNativeRuntime.IsSafeProjectionType(expectedType)
+                    && expectedType.FullName != "Il2CppSystem.Object"
+                    && !expectedType.IsInstanceOfType(native))
+                {
+                    return TryCastToType(native, expectedType);
+                }
+                return native;
+            }
+            return Il2CppNativeRuntime.CoerceNativeScalarForExpectedType(raw, expectedType);
+        }
+
+        private static Type InferCollectionValueType(Type collectionType, bool isDictionary)
+        {
+            if (collectionType == null) return null;
+            if (collectionType.IsArray) return collectionType.GetElementType();
+            if (collectionType.IsGenericType && !collectionType.ContainsGenericParameters)
+            {
+                var args = collectionType.GetGenericArguments();
+                if (isDictionary && args.Length == 2) return args[1];
+                if (!isDictionary && args.Length == 1) return args[0];
+            }
+            var indexer = Indexer(collectionType);
+            return indexer != null ? indexer.PropertyType : null;
+        }
+
+        private static Type InferDictionaryKeyType(Type dictType)
+        {
+            if (dictType == null) return null;
+            if (dictType.IsGenericType && !dictType.ContainsGenericParameters)
+            {
+                var args = dictType.GetGenericArguments();
+                if (args.Length == 2) return args[0];
+            }
+            var indexer = Indexer(dictType);
+            if (indexer != null)
+            {
+                var parms = indexer.GetIndexParameters();
+                if (parms.Length == 1) return parms[0].ParameterType;
+            }
+            return null;
+        }
+
+        internal List<object> TryReadListForBridge(object target, int maxItems)
+        {
+            var native = target as Il2CppObjectBase;
+            if (native == null || native.WasCollected || native.Pointer == IntPtr.Zero) return null;
+            List<object> raw;
+            if (!Il2CppNativeRuntime.TryReadNativeList(native.Pointer, out raw, maxItems))
+            {
+                // Also handle native IL2CPP arrays via TryReadNativeArray
+                var full = NativeTypeName(native, true);
+                if (String.IsNullOrEmpty(full) || !full.EndsWith("[]", StringComparison.Ordinal)) return null;
+                if (!Il2CppNativeRuntime.TryReadNativeArray(native.Pointer, out raw, maxItems)) return null;
+            }
+            var elemType = InferCollectionValueType(target.GetType(), false);
+            var wrapped = new List<object>(raw.Count);
+            for (int i = 0; i < raw.Count; ++i) wrapped.Add(WrapNativeValue(raw[i], elemType));
+            return wrapped;
+        }
+
+        internal List<KeyValuePair<object, object>> TryReadDictionaryForBridge(object target, int maxEntries)
+        {
+            var native = target as Il2CppObjectBase;
+            if (native == null || native.WasCollected || native.Pointer == IntPtr.Zero) return null;
+            List<KeyValuePair<object, object>> raw;
+            if (!Il2CppNativeRuntime.TryReadNativeDictionary(native.Pointer, out raw, maxEntries)) return null;
+            var keyType = InferDictionaryKeyType(target.GetType());
+            var valType = InferCollectionValueType(target.GetType(), true);
+            var wrapped = new List<KeyValuePair<object, object>>(raw.Count);
+            for (int i = 0; i < raw.Count; ++i)
+                wrapped.Add(new KeyValuePair<object, object>(WrapNativeValue(raw[i].Key, keyType), WrapNativeValue(raw[i].Value, valType)));
+            return wrapped;
+        }
+
+        private static JSONArray Path(JSONNode args)
+        {
+            JSONArray path;
+            if (args["path"] != null) path = args["path"].AsArray;
+            else { path = new JSONArray(); if (!String.IsNullOrEmpty(args["member"].Value)) path.Add(args["member"].Value); }
+            if (path == null || path.Count == 0) throw new InvalidOperationException("member-path-required"); return path;
+        }
+        private object Resolve(object root, JSONArray path) { var current = root; foreach (var step in path.Children) current = Project(Get(current, step)); return current; }
+        private static PropertyInfo Indexer(Type type) { return type.GetProperties(Flags).FirstOrDefault(p => p.Name == "Item" && p.GetIndexParameters().Length == 1); }
+        private static int Count(object value)
+        {
+            var native = value as Il2CppObjectBase;
+            if (native != null && !native.WasCollected && native.Pointer != IntPtr.Zero)
+            {
+                int nativeCount;
+                if (Il2CppNativeRuntime.TryGetNativeCollectionCount(native.Pointer, out nativeCount))
+                    return nativeCount;
+            }
+            var count = value.GetType().GetProperty("Count") ?? value.GetType().GetProperty("Length");
+            if (count == null) throw new InvalidOperationException("unsupported-collection"); return Convert.ToInt32(count.GetValue(value), CultureInfo.InvariantCulture);
+        }
+        private static object Version(object value)
+        {
+            var native = value as Il2CppObjectBase;
+            if (native != null && !native.WasCollected && native.Pointer != IntPtr.Zero)
+            {
+                var klass = Il2CppNativeRuntime.GetObjectClass(native.Pointer);
+                Il2CppNativeRuntime.NativeFieldDesc verField;
+                object verObj;
+                if (klass != IntPtr.Zero
+                    && (Il2CppNativeRuntime.TryFindField(klass, "_version", false, out verField) || Il2CppNativeRuntime.TryFindField(klass, "version", false, out verField))
+                    && Il2CppNativeRuntime.TryReadField(native.Pointer, verField, out verObj))
+                    return verObj;
+            }
+            var property = value.GetType().GetProperty("_version", Flags) ?? value.GetType().GetProperty("version", Flags);
+            var field = value.GetType().GetField("_version", Flags);
+            return property != null ? property.GetValue(value) : field == null ? null : field.GetValue(value);
+        }
+        internal bool TryNativeMemberReadForBridge(object parent, MemberInfo member, out object value)
+        {
+            return TryNativeMemberRead(parent, member, out value);
+        }
+
+        internal bool TryNativeMemberWriteForBridge(object parent, MemberInfo member, object value)
+        {
+            return TryNativeMemberWrite(parent, member, value);
+        }
+
+        // 返回 GameAssembly.dll 中的原始字段名（如日文 "paraコイン" / "para好感度"），仅在类已初始化或活体实例上解析，绝不触发休眠 .cctor。
+        public static string TryGetNativeFieldName(object parent, MemberInfo member)
+        {
+            if (parent == null || member == null || !FieldBacked(member)) return null;
+            Il2CppNativeRuntime.NativeFieldDesc nf = null;
+            var staticType = parent as Type;
+            if (staticType != null)
+            {
+                var klass = Il2CppNativeRuntime.FindNativeClass(staticType);
+                if (klass == IntPtr.Zero || !Il2CppNativeRuntime.IsClassInitialized(klass)) return null;
+                if (!TryResolveNativeField(klass, member, true, out nf)) return null;
+            }
+            else
+            {
+                var native = parent as Il2CppObjectBase;
+                if (native == null || native.WasCollected || native.Pointer == IntPtr.Zero) return null;
+                var objKlass = Il2CppNativeRuntime.GetObjectClass(native.Pointer);
+                if (objKlass == IntPtr.Zero) return null;
+                bool staticMember = IsStaticMember(member);
+                if (staticMember && !Il2CppNativeRuntime.IsClassInitialized(objKlass)) return null;
+                if (!TryResolveNativeField(objKlass, member, staticMember, out nf)) return null;
+            }
+            if (nf == null || String.IsNullOrEmpty(nf.Name) || String.Equals(nf.Name, member.Name, StringComparison.Ordinal))
+                return null;
+            return nf.Name;
+        }
+
+        private static bool IsStaticMember(MemberInfo member)
+        {
+            var field = member as FieldInfo;
+            if (field != null) return field.IsStatic;
+            var property = member as PropertyInfo;
+            if (property != null)
+            {
+                var accessor = property.GetGetMethod(true) ?? property.GetSetMethod(true);
+                return accessor != null && accessor.IsStatic;
+            }
+            return false;
+        }
+
+        private static bool TryResolveNativeField(IntPtr klass, MemberInfo member, bool staticOnly, out Il2CppNativeRuntime.NativeFieldDesc field)
+        {
+            field = null;
+            if (klass == IntPtr.Zero || member == null) return false;
+            if (Il2CppNativeRuntime.TryFindField(klass, member.Name, staticOnly, out field))
+                return true;
+            var property = member as PropertyInfo;
+            if (property == null) return false;
+            var declaring = property.DeclaringType;
+            if (declaring == null) return false;
+            if (staticOnly)
+            {
+                if (!Il2CppNativeRuntime.IsClassInitialized(klass)) return false;
+                var declKlass = Il2CppNativeRuntime.FindNativeClass(declaring);
+                if (declKlass != IntPtr.Zero && !Il2CppNativeRuntime.IsClassInitialized(declKlass)) return false;
+            }
+            FieldInfo ptrField;
+            if (!GetNativeFieldPtrs(declaring).TryGetValue(property.Name, out ptrField) || ptrField == null)
+                return false;
+            IntPtr fieldPtr;
+            if (!NativeFieldPtrValues.TryGetValue(ptrField, out fieldPtr))
+            {
+                try
+                {
+                    var raw = ptrField.GetValue(null);
+                    fieldPtr = raw is IntPtr ? (IntPtr)raw : IntPtr.Zero;
+                }
+                catch
+                {
+                    fieldPtr = IntPtr.Zero;
+                }
+                NativeFieldPtrValues[ptrField] = fieldPtr;
+            }
+            if (fieldPtr == IntPtr.Zero) return false;
+            return Il2CppNativeRuntime.TryFindFieldByPtr(klass, fieldPtr, staticOnly, out field);
+        }
+
+        private bool TryNativeMemberRead(object parent, MemberInfo member, out object value)
+        {
+            value = null;
+            if (parent == null || member == null || !FieldBacked(member)) return false;
+            var expectedType = member is FieldInfo ? ((FieldInfo)member).FieldType : ((PropertyInfo)member).PropertyType;
+            var staticType = parent as Type;
+            if (staticType != null)
+            {
+                var klass = Il2CppNativeRuntime.FindNativeClass(staticType);
+                Il2CppNativeRuntime.NativeFieldDesc nf;
+                object raw;
+                if (klass != IntPtr.Zero && TryResolveNativeField(klass, member, true, out nf)
+                    && Il2CppNativeRuntime.TryReadField(IntPtr.Zero, nf, out raw))
+                {
+                    value = WrapNativeValue(raw, expectedType);
+                    return true;
+                }
+                return false;
+            }
+            var native = parent as Il2CppObjectBase;
+            if (native == null || native.WasCollected || native.Pointer == IntPtr.Zero) return false;
+            var objKlass = Il2CppNativeRuntime.GetObjectClass(native.Pointer);
+            bool staticMember = IsStaticMember(member);
+            Il2CppNativeRuntime.NativeFieldDesc instField;
+            object instRaw;
+            if (objKlass != IntPtr.Zero && TryResolveNativeField(objKlass, member, staticMember, out instField)
+                && Il2CppNativeRuntime.TryReadField(staticMember ? IntPtr.Zero : native.Pointer, instField, out instRaw))
+            {
+                value = WrapNativeValue(instRaw, expectedType);
+                return true;
+            }
+            return false;
+        }
+        private bool TryNativeMemberWrite(object parent, MemberInfo member, object value)
+        {
+            if (parent == null || member == null || !FieldBacked(member)) return false;
+            var staticType = parent as Type;
+            if (staticType != null)
+            {
+                var klass = Il2CppNativeRuntime.FindNativeClass(staticType);
+                Il2CppNativeRuntime.NativeFieldDesc nf;
+                if (klass != IntPtr.Zero && TryResolveNativeField(klass, member, true, out nf)
+                    && Il2CppNativeRuntime.TryWriteField(IntPtr.Zero, nf, value))
+                    return true;
+                return false;
+            }
+            var native = parent as Il2CppObjectBase;
+            if (native == null || native.WasCollected || native.Pointer == IntPtr.Zero) return false;
+            var objKlass = Il2CppNativeRuntime.GetObjectClass(native.Pointer);
+            bool staticMember = IsStaticMember(member);
+            Il2CppNativeRuntime.NativeFieldDesc instField;
+            if (objKlass != IntPtr.Zero && TryResolveNativeField(objKlass, member, staticMember, out instField)
+                && Il2CppNativeRuntime.TryWriteField(staticMember ? IntPtr.Zero : native.Pointer, instField, value))
+                return true;
+            return false;
+        }
+        private object Key(object parent, JSONNode step, PropertyInfo indexer)
+        {
+            var type = indexer.GetIndexParameters()[0].ParameterType;
+            if (step["key"] != null) return ConvertValue(step["key"].IsObject ? step["key"] : new JSONObject { ["text"] = step["key"].Value }, type);
+            if (step["index"] == null || !Int32.TryParse(step["index"].Value, out var index) || index < 0 || index >= Count(parent)) throw new InvalidOperationException("index-out-of-range");
+            return index;
+        }
+        private object Get(object parent, JSONNode step)
+        {
+            if (!Alive(parent)) throw new InvalidOperationException("stale-reference");
+            if (step.IsString)
+            {
+                var member = Member(RuntimeType(parent), step.Value);
+                object nativeVal;
+                if (TryNativeMemberRead(parent, member, out nativeVal)) return nativeVal;
+                var field = member as FieldInfo;
+                return field != null ? field.GetValue(Instance(parent)) : ((PropertyInfo)member).GetValue(Instance(parent));
+            }
+            if (step["index"] != null && Int32.TryParse(step["index"].Value, out var nativeIndex))
+            {
+                if (nativeIndex < 0) throw new InvalidOperationException("index-out-of-range");
+                var listItems = TryReadListForBridge(parent, nativeIndex + 1);
+                if (listItems != null)
+                {
+                    if (nativeIndex >= listItems.Count) throw new InvalidOperationException("index-out-of-range");
+                    return listItems[nativeIndex];
+                }
+            }
+            var indexer = Indexer(parent.GetType());
+            if (step["key"] != null)
+            {
+                var dictEntries = TryReadDictionaryForBridge(parent, 2048);
+                if (dictEntries != null)
+                {
+                    object lookupKey = indexer != null
+                        ? Key(parent, step, indexer)
+                        : (step["key"].IsObject ? step["key"]["text"].Value : step["key"].Value);
+                    for (int i = 0; i < dictEntries.Count; ++i)
+                    {
+                        if (Il2CppNativeRuntime.NativeKeyEquals(dictEntries[i].Key, lookupKey))
+                            return dictEntries[i].Value;
+                        if (indexer == null && dictEntries[i].Key != null && lookupKey is string
+                            && String.Equals(Convert.ToString(dictEntries[i].Key, CultureInfo.InvariantCulture), (string)lookupKey, StringComparison.Ordinal))
+                            return dictEntries[i].Value;
+                    }
+                    if (dictEntries.Count < 2048 || indexer == null) throw new InvalidOperationException("missing-key");
+                }
+                if (indexer == null) throw new InvalidOperationException("unsupported-collection");
+                var key = Key(parent, step, indexer);
+                var contains = parent.GetType().GetMethod("ContainsKey", new[] { key.GetType() }); if (contains == null || !(bool)contains.Invoke(parent, new[] { key })) throw new InvalidOperationException("missing-key");
+                return indexer.GetValue(parent, new[] { key });
+            }
+            if (indexer == null) throw new InvalidOperationException("unsupported-collection");
+            return indexer.GetValue(parent, new[] { Key(parent, step, indexer) });
+        }
+        private void Set(object parent, JSONNode step, object value)
+        {
+            Writable(parent, step);
+            if (step.IsString)
+            {
+                var member = Member(RuntimeType(parent), step.Value);
+                if (TryNativeMemberWrite(parent, member, value)) return;
+                var field = member as FieldInfo;
+                var declared = field != null ? field.FieldType : ((PropertyInfo)member).PropertyType;
+                var managedVal = value;
+                if (NullableValue.IsIl2CppNullableType(declared) && (managedVal == null || !declared.IsInstanceOfType(managedVal)))
+                    managedVal = BoxIl2CppNullable(declared, managedVal);
+                if (field != null) field.SetValue(Instance(parent), managedVal);
+                else ((PropertyInfo)member).SetValue(Instance(parent), managedVal);
+                return;
+            }
+            var indexer = Indexer(parent.GetType());
+            if (indexer == null) throw new InvalidOperationException("unsupported-collection");
+            Get(parent, step);
+            indexer.SetValue(parent, value, new[] { Key(parent, step, indexer) });
+        }
+        private static void Writable(object parent, JSONNode step)
+        {
+            var member = step.IsString ? Member(RuntimeType(parent), step.Value) : Indexer(parent.GetType());
+            var field = member as FieldInfo; var property = member as PropertyInfo;
+            if (field != null ? field.IsInitOnly || field.IsLiteral : property == null || !property.CanWrite) throw new InvalidOperationException("readonly-member");
+        }
+        private static Type DeclaredType(object parent, JSONNode step)
+        {
+            if (step.IsString)
+            {
+                var member = Member(RuntimeType(parent), step.Value);
+                var field = member as FieldInfo;
+                return field != null ? field.FieldType : ((PropertyInfo)member).PropertyType;
+            }
+            var parentType = parent.GetType();
+            var indexer = Indexer(parentType);
+            if (indexer != null) return indexer.PropertyType;
+            return InferCollectionValueType(parentType, step["key"] != null) ?? typeof(object);
+        }
+        private static MemberInfo Member(Type type, string name)
+        {
+            for (var current = type; current != null; current = current.BaseType)
+            {
+                var property = current.GetProperty(name, Flags | BindingFlags.DeclaredOnly);
+                if (property != null && property.GetIndexParameters().Length == 0 && SafeMember(property) && !current.FullName.StartsWith("Il2CppInterop.")) return property;
+                var field = current.GetField(name, Flags | BindingFlags.DeclaredOnly);
+                if (field != null && SafeMember(field) && (current.IsValueType || GameType(current))) return field;
+            }
+            throw new MissingMemberException(type.FullName, name);
+        }
+        private bool TryConvertInnerNullable(JSONNode value, Type nullableType, out object plainInner)
+        {
+            plainInner = null;
+            if (!NullableValue.IsIl2CppNullableType(nullableType)) return false;
+            if (value["objectId"] != null) return false;
+            if (value["null"].AsBool)
+            {
+                plainInner = null;
+                return true;
+            }
+            var innerType = NullableValue.UnderlyingType(nullableType);
+            if (innerType == null) return false;
+            plainInner = ConvertValue(value, innerType);
+            return true;
+        }
+
+        private static object BoxIl2CppNullable(Type type, object plainInner)
+        {
+            if (plainInner == null) return Activator.CreateInstance(type);
+            if (type.IsInstanceOfType(plainInner)) return plainInner;
+            const BindingFlags instFlags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            var hasProp = type.GetProperty("hasValue", instFlags) ?? type.GetProperty("has_value", instFlags);
+            var valProp = type.GetProperty("value", instFlags);
+            if (hasProp != null && hasProp.CanWrite && hasProp.GetIndexParameters().Length == 0
+                && valProp != null && valProp.CanWrite && valProp.GetIndexParameters().Length == 0)
+            {
+                var boxed = Activator.CreateInstance(type);
+                valProp.SetValue(boxed, plainInner, null);
+                hasProp.SetValue(boxed, true, null);
+                return boxed;
+            }
+            return Activator.CreateInstance(type, plainInner);
+        }
+
+        private object ConvertValue(JSONNode value, Type type)
+        {
+            if (value["objectId"] != null) { var target = Target(value["objectId"].Value); if (!type.IsInstanceOfType(target)) throw new InvalidCastException("object-type-mismatch"); return target; }
+            if (NullableValue.IsIl2CppNullableType(type))
+            {
+                object plainInner;
+                if (TryConvertInnerNullable(value, type, out plainInner))
+                    return BoxIl2CppNullable(type, plainInner);
+            }
+            if (value["null"].AsBool) { if (type.IsValueType && Nullable.GetUnderlyingType(type) == null) throw new InvalidCastException("null-for-value-type"); return null; }
+            type = Nullable.GetUnderlyingType(type) ?? type;
+            var text = value["text"].Value;
+            if (type == typeof(string)) return text;
+            if (type.IsEnum) return Enum.Parse(type, text, false);
+            if (type == typeof(decimal)) return NumericValue.ParseDecimalExact(text);
+            if (type.IsPrimitive) return Convert.ChangeType(text, type, CultureInfo.InvariantCulture);
+            throw new InvalidCastException("unsupported-interop-value-type");
+        }
+        private static void AddNumericMetadata(JSONObject result, Type type)
+        {
+            var actual = type.IsEnum ? Enum.GetUnderlyingType(type) : type;
+            if (actual == typeof(byte) || actual == typeof(sbyte) || actual == typeof(short) || actual == typeof(ushort)
+                || actual == typeof(int) || actual == typeof(uint) || actual == typeof(long) || actual == typeof(ulong))
+            {
+                result["bits"] = actual == typeof(byte) || actual == typeof(sbyte) ? 8 : actual == typeof(short) || actual == typeof(ushort) ? 16 : actual == typeof(int) || actual == typeof(uint) ? 32 : 64;
+                result["signed"] = actual == typeof(sbyte) || actual == typeof(short) || actual == typeof(int) || actual == typeof(long);
+            }
+            else if (actual == typeof(decimal)) { result["bits"] = 128; result["signed"] = true; }
+            if (type.IsEnum) result["enum"] = true;
+        }
+        private static bool SameDescriptor(JSONNode expected, JSONNode actual)
+        {
+            foreach (var field in new[] { "type", "projectionType", "bits", "signed", "enum", "null", "text", "objectId" })
+                if (expected[field].ToString() != actual[field].ToString()) return false;
+            return true;
+        }
+        private JSONObject Describe(object value, Type declared, string root = null, JSONArray path = null)
+        {
+            value = Project(value);
+            if (value == null) return new JSONObject { ["type"] = declared.AssemblyQualifiedName, ["null"] = true };
+            object unwrapped;
+            Type unwrappedType;
+            bool hasNullable;
+            if (NullableValue.TryUnwrap(value, declared, out unwrapped, out unwrappedType, out hasNullable))
+            {
+                if (!hasNullable || unwrapped == null) return new JSONObject { ["type"] = declared.AssemblyQualifiedName, ["null"] = true };
+                value = unwrapped;
+            }
+            var type = value.GetType();
+            var result = new JSONObject { ["type"] = declared.AssemblyQualifiedName, ["projectionType"] = type.AssemblyQualifiedName, ["null"] = false };
+            if (type.IsPrimitive || type.IsEnum || value is string || value is decimal)
+            {
+                var nativeObj = value as Il2CppObjectBase;
+                result["text"] = nativeObj != null ? NativeTypeName(nativeObj, false) : Convert.ToString(value, CultureInfo.InvariantCulture);
+                AddNumericMetadata(result, type);
+            }
+            else if (!type.IsValueType) { var id = Register(value, root, path); result["objectId"] = id; if (!String.IsNullOrEmpty(root)) result["parentId"] = root; }
+            return result;
+        }
+    }
+}

@@ -49,6 +49,7 @@ public:
     void updateNonUnityPid(qint64 newPid); // Web CDP legacy NW.js 重启回退时无缝切换追踪 PID
     bool isBusy() const { return m_busy; }   // 忙 = 「启动游戏」按钮禁用（部署 / 启动中或游戏运行中）
     bool isPlaying() const { return m_busy && m_phase == Phase::Playing; }   // 忙且游戏已进入正常游玩
+    bool isGameDirRunning(const QString &gameDir) const;
     QString gameExePath() const { return m_exePath; } // 运行面板/语言写入定位游戏用
     const engine::EngineProfile &engineProfile() const { return m_engineProfile; }
     qint64 processId() const { return m_pid; }
@@ -65,6 +66,7 @@ public:
     // 纯逻辑：多引擎目标校验（.exe / .html / .htm）与旧 Unity *_Data 校验兼容包装
     static bool validateGameTarget(const QString &targetPath);
     static bool validateGameExe(const QString &exePath);
+    static bool isUnrealShippingExePath(const QString &exePath);
     void updateDeployStatus();                // 依据 m_exePath 刷新各部署项 ✓/✗ 与去马赛克模块行（Agent 改模块后也调用）
     void setLanguage(int language);           // 0 = English，1 = 中文；重刷静态文案与当前游戏的检测结果
     void setMToolStatus(int fileCount, quint64 entryCount);
@@ -73,9 +75,11 @@ signals:
     void engineDetected(const engine::EngineProfile &profile);
     void mtoolImportRequested(const QString &gameDir);
     void mtoolClearRequested(const QString &gameDir);
+    void offlineWorkshopRequested(const engine::EngineProfile &profile);
     void aboutToLaunch(const QString &gameDir, bool xuat); // 部署前发出（同步直连），主窗口落盘当前 UI 配置；xuat = 本次部署/启用 XUAT
     void gameLaunched();                      // 游戏进程成功拉起
     void nonUnityGameLaunched(const engine::EngineProfile &profile, qint64 pid);
+    void nonUnityPidRedirected(qint64 oldPid, qint64 newPid); // Unreal 根引导器无缝切换到 Shipping 主进程
     void bridgeSessionReady(const GameSession &session); // Bridge 握手已匹配当前 PID/runtime
     void gameFinished(int exitCode);          // 游戏退出（PID 轮询发现）
     void launchFailed(const QString &reason); // 校验/部署/启动失败
@@ -104,6 +108,7 @@ private:
     void trackPlayingSession();
     void newControlIdentity(bool il2cpp);
     void syncRepairButtons(); // 一键清理 / 还原：跟随「启动游戏」可点状态；还原另需该游戏已有备份
+    QString effectiveGameDir() const;
 
     QString t(const char *chinese, const char *english) const;
     void showStatus(const QString &chinese, const QString &english, const char *tone = "secondary"); // 记两种语言，切语言时重显
@@ -118,6 +123,7 @@ private:
     QLabel *m_mtoolStatus = nullptr;
     QPushButton *m_mtoolImportBtn = nullptr;
     QPushButton *m_mtoolClearBtn = nullptr;
+    QPushButton *m_offlineWorkshopBtn = nullptr;
     QList<QPair<QString, int>> m_saveDirs;
     QLabel *m_dropLabel = nullptr;
     QLabel *m_engineLabel = nullptr;
@@ -170,6 +176,7 @@ private:
     QString m_handshakePath;
     bool m_busy = false;
     bool m_pollConnected = false;
+    bool m_unrealPidRedirected = false;
     QDateTime m_launchStartedUtc;
     bool m_injectionFailureReported = false;
     bool m_chainloaderConfirmed = false;

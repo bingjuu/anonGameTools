@@ -31,12 +31,14 @@ enum class EngineKind {
     GameMaker,
     LoveLua,
     Artemis,
+    PixelGameMakerMv,
     Cocos2dx,
     Siglus,
     YuRis,
     AliceSoft,
     BgiAdvHd,
     Java,
+    SrpgStudio,
     Native,
     Unknown
 };

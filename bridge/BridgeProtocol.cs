@@ -487,8 +487,10 @@ namespace UnityTools
         private readonly string runtime;
         private readonly Action<Action> enqueue;
         private readonly Func<string, JSONNode, JSONNode> route;
+        private const int MaxAcknowledgedFingerprints = 4096;
         private readonly Dictionary<string, RequestRecord> requests = new Dictionary<string, RequestRecord>();
         private readonly Dictionary<string, string> acknowledgedFingerprints = new Dictionary<string, string>();
+        private readonly Queue<string> acknowledgedOrder = new Queue<string>();
         private readonly HashSet<string> cancelledBeforeArrival = new HashSet<string>();
         private bool closed;
         private int _pendingFrames;
@@ -518,11 +520,28 @@ namespace UnityTools
             return deadline > 0 && Now >= deadline - marginMs;
         }
 
+        public static bool ConstantTimeEquals(string a, string b)
+        {
+            if (a == null || b == null) return a == null && b == null;
+            var lenA = a.Length;
+            var lenB = b.Length;
+            var maxLen = lenA > lenB ? lenA : lenB;
+            int diff = lenA ^ lenB;
+            for (var i = 0; i < maxLen; ++i)
+            {
+                var ca = i < lenA ? (int)a[i] : 0;
+                var cb = i < lenB ? (int)b[i] : 0;
+                diff |= ca ^ cb;
+            }
+            return diff == 0;
+        }
+
         public string Handle(string method, string path, string body, IDictionary<string, string> headers)
         {
             var requestId = Header(headers, "X-UnityTools-Request");
             if (String.IsNullOrEmpty(sessionId) || String.IsNullOrEmpty(token) || String.IsNullOrEmpty(requestId)
-                || Header(headers, "X-UnityTools-Session") != sessionId || Header(headers, "X-UnityTools-Token") != token)
+                || !ConstantTimeEquals(Header(headers, "X-UnityTools-Session"), sessionId)
+                || !ConstantTimeEquals(Header(headers, "X-UnityTools-Token"), token))
                 return Envelope(requestId, "not-executed", null, "unauthorized");
 
             var control = path == "/requests/cancel" || path == "/requests/status" || path == "/requests/ack";
@@ -755,6 +774,15 @@ namespace UnityTools
                 return Envelope(requestId, "not-executed", null, "request-not-found");
             if (target.executing || target.response == null) return Envelope(requestId, "not-executed", null, "request-not-finished");
             target.outcome = null;
+            if (!acknowledgedFingerprints.ContainsKey(id))
+            {
+                while (acknowledgedOrder.Count >= MaxAcknowledgedFingerprints)
+                {
+                    var oldest = acknowledgedOrder.Dequeue();
+                    acknowledgedFingerprints.Remove(oldest);
+                }
+                acknowledgedOrder.Enqueue(id);
+            }
             acknowledgedFingerprints[id] = target.fingerprint;
             requests.Remove(id);
             return Envelope(requestId, "completed", new JSONObject(), null);
@@ -766,6 +794,7 @@ namespace UnityTools
             {
                 closed = true;
                 acknowledgedFingerprints.Clear();
+                acknowledgedOrder.Clear();
                 foreach (var pair in requests)
                 {
                     if (pair.Value.response != null) continue;

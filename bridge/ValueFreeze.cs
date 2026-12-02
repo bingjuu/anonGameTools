@@ -39,6 +39,7 @@ namespace UnityTools
 
         private sealed class FreezeEntry
         {
+            public int EntryIndex = -1;
             public string FreezeId;
             public string ObjectId;
             public object Root;
@@ -191,7 +192,9 @@ namespace UnityTools
                     if (sameTarget || sameId)
                     {
                         existing = _entries[i];
+                        existing.EntryIndex = -1;
                         entry.FreezeId = existing.FreezeId;
+                        entry.EntryIndex = i;
                         _entries[i] = entry;
                         break;
                     }
@@ -199,6 +202,7 @@ namespace UnityTools
                 if (existing == null)
                 {
                     entry.FreezeId = "fz-" + (++_seq);
+                    entry.EntryIndex = _entries.Count;
                     _entries.Add(entry);
                 }
                 _activeCount = _entries.Count;
@@ -219,6 +223,19 @@ namespace UnityTools
             };
         }
 
+        private void SwapRemoveAt(int index)
+        {
+            int last = _entries.Count - 1;
+            _entries[index].EntryIndex = -1;
+            if (index < last)
+            {
+                var moved = _entries[last];
+                _entries[index] = moved;
+                moved.EntryIndex = index;
+            }
+            _entries.RemoveAt(last);
+        }
+
         public bool Remove(string freezeId)
         {
             if (String.IsNullOrEmpty(freezeId)) return false;
@@ -228,7 +245,7 @@ namespace UnityTools
                 {
                     if (_entries[i].FreezeId == freezeId)
                     {
-                        _entries.RemoveAt(i);
+                        SwapRemoveAt(i);
                         _activeCount = _entries.Count;
                         return true;
                     }
@@ -249,6 +266,7 @@ namespace UnityTools
                 if (all)
                 {
                     int n = _entries.Count;
+                    for (int i = 0; i < n; ++i) _entries[i].EntryIndex = -1;
                     _entries.Clear();
                     _activeCount = 0;
                     return n;
@@ -259,7 +277,7 @@ namespace UnityTools
                     {
                         if (_entries[i].FreezeId == freezeId)
                         {
-                            _entries.RemoveAt(i);
+                            SwapRemoveAt(i);
                             _activeCount = _entries.Count;
                             return 1;
                         }
@@ -277,7 +295,7 @@ namespace UnityTools
                     bool matchPath = pathKey == null || _entries[i].PathKey == pathKey;
                     if (matchObj && matchPath)
                     {
-                        _entries.RemoveAt(i);
+                        SwapRemoveAt(i);
                         ++removed;
                     }
                 }
@@ -338,7 +356,12 @@ namespace UnityTools
                 lock (_gate)
                 {
                     for (int i = 0; i < dead.Count; ++i)
-                        _entries.Remove(dead[i]);
+                    {
+                        var d = dead[i];
+                        int idx = d.EntryIndex;
+                        if (idx >= 0 && idx < _entries.Count && ReferenceEquals(_entries[idx], d))
+                            SwapRemoveAt(idx);
+                    }
                     _activeCount = _entries.Count;
                 }
             }
@@ -349,6 +372,7 @@ namespace UnityTools
         {
             lock (_gate)
             {
+                for (int i = 0; i < _entries.Count; ++i) _entries[i].EntryIndex = -1;
                 _entries.Clear();
                 _activeCount = 0;
             }

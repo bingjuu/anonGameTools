@@ -275,13 +275,18 @@ QToolTip { background: palette(base); color: palette(text); border: 1px solid pa
 /* ---- 表格 ---- */
 QTableWidget, QTableView { background: palette(base); alternate-background-color: palette(button); border: 1px solid palette(mid); border-radius: 8px; gridline-color: palette(mid); selection-background-color: palette(accent); selection-color: palette(highlighted-text); }
 QHeaderView::section { background: palette(button); color: palette(text); border: none; border-bottom: 1px solid palette(mid); padding: 8px 8px; font-weight: 600; }
-/* 卡片内的成员表（R2）：不再自带边框与底色，表头透明只留底部细线 */
-QTableWidget#objectMembers { border: none; border-radius: 0; background: transparent; }
-QTableWidget#objectMembers QHeaderView { background: transparent; } /* Fusion 会给表头控件本身铺 button 色：去掉，表头同卡片底色 */
+/* 卡片内的成员表与工坊抽样表（R2）：不再自带边框与底色，表头透明只留底部细线 */
+QTableWidget#objectMembers, QTableWidget#workshopSampleTable, QTableWidget#imgFileTable { border: none; border-radius: 0; background: transparent; }
+QTableWidget#objectMembers QHeaderView, QTableWidget#workshopSampleTable QHeaderView, QTableWidget#imgFileTable QHeaderView { background: transparent; } /* Fusion 会给表头控件本身铺 button 色：去掉，表头同卡片底色 */
 /* 左右内边距 0（同行文字）：首列文字贴卡内左缘；末列右对齐（CheatCenterWindow 设对齐），文字右缘贴卡内右缘 */
-QTableWidget#objectMembers QHeaderView::section { background: transparent; padding: 8px 0; }
+QTableWidget#objectMembers QHeaderView::section, QTableWidget#workshopSampleTable QHeaderView::section, QTableWidget#imgFileTable QHeaderView::section { background: transparent; padding: 8px 0; }
 /* 行文字左内边距 -3：抵消样式给单元格文字留的 3px 边距（PM_FocusFrameHMargin + 1），行文字与表头、卡内标签同一左缘 */
-QTableWidget#objectMembers::item { border: none; border-bottom: 1px solid palette(mid); padding: 0 0 0 -3px; }
+QTableWidget#objectMembers::item, QTableWidget#workshopSampleTable::item, QTableWidget#imgFileTable::item { border: none; border-bottom: 1px solid palette(mid); padding: 0 0 0 -3px; }
+QLabel#imgPreviewBefore, QLabel#imgPreviewAfter { background: palette(window); border: 1px solid palette(mid); border-radius: 8px; padding: 6px; color: palette(placeholder-text); }
+
+/* ---- 进度条 ---- */
+QProgressBar { background: palette(button); border: none; border-radius: 4px; min-height: 8px; max-height: 8px; }
+QProgressBar::chunk { background: palette(accent); border-radius: 4px; }
 
 /* ---- 菜单 ---- */
 QMenu { background: palette(base); color: palette(text); border: 1px solid palette(mid); padding: 4px; }
@@ -294,7 +299,9 @@ QMenu::separator { height: 1px; background: palette(mid); margin: 4px 8px; }
 GameLauncherWidget, QWidget#pageContent, QWidget#logPage { background: palette(window); }
 QScrollArea#launcherScroll, QScrollArea#launcherScroll > QWidget#qt_scrollarea_viewport,
 QScrollArea#pageScroll, QScrollArea#pageScroll > QWidget#qt_scrollarea_viewport,
-QScrollArea#controlScroll, QScrollArea#controlScroll > QWidget#qt_scrollarea_viewport { background: palette(window); border: none; }
+QScrollArea#controlScroll, QScrollArea#controlScroll > QWidget#qt_scrollarea_viewport,
+QScrollArea#workshopTextScroll, QScrollArea#workshopTextScroll > QWidget#qt_scrollarea_viewport,
+QScrollArea#workshopImageScroll, QScrollArea#workshopImageScroll > QWidget#qt_scrollarea_viewport { background: palette(window); border: none; }
 
 /* ---- 滚动条：6px 圆角滑块，无箭头 ---- */
 QScrollBar:vertical { background: transparent; width: 6px; margin: 0; border: none; }

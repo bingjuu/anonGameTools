@@ -1,9 +1,11 @@
 #pragma once
 
+#include <QByteArray>
 #include <QString>
 #include <QStringList>
 #include <QVector>
 #include <cstdint>
+#include <functional>
 
 namespace parsers::wolf {
 
@@ -54,5 +56,40 @@ bool parseCommonEventFile(const QString &datPath,
                           QString *errorOut = nullptr);
 
 bool parseBasicDataDir(const QString &gameDir, WolfParseResult &out);
+
+enum class WolfTextEncoding : uint8_t {
+    Utf8 = 0,
+    Cp936,
+    Cp932,
+    SystemAcp
+};
+
+struct WolfStringSpan {
+    uint32_t byteOffset = 0;
+    uint32_t byteLength = 0;
+    QString text;
+    QString contextKey;
+    QString category;
+};
+
+bool extractDatStringSpans(const QByteArray &rawBytes,
+                           const QString &relPath,
+                           QVector<WolfStringSpan> &outSpans,
+                           bool *isUtf8Out = nullptr,
+                           QString *errorOut = nullptr);
+
+bool extractMpsStringSpans(const QByteArray &rawBytes,
+                           const QString &relPath,
+                           QVector<WolfStringSpan> &outSpans,
+                           bool *isUtf8Out = nullptr,
+                           QString *errorOut = nullptr);
+
+bool rewriteBinaryWithSpans(const QByteArray &originalBytes,
+                            const QVector<WolfStringSpan> &spans,
+                            const std::function<bool(const QString &, QString &)> &lookupFn,
+                            WolfTextEncoding targetEncoding,
+                            QByteArray &outBytes,
+                            int *replacedCountOut = nullptr,
+                            QString *errorOut = nullptr);
 
 } // namespace parsers::wolf

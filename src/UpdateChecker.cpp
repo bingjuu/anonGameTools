@@ -19,7 +19,17 @@ namespace {
 bool validMetadata(const QJsonObject &meta)
 {
     static const QRegularExpression asset(QStringLiteral("^[A-Za-z0-9][A-Za-z0-9._-]*\\.zip$"));
+    static const QRegularExpression setupAsset(QStringLiteral("^[A-Za-z0-9][A-Za-z0-9._-]*\\.exe$"));
     static const QRegularExpression digest(QStringLiteral("^[A-Fa-f0-9]{64}$"));
+    const bool hasSetupAsset = meta.contains(QStringLiteral("setupAsset"));
+    const bool hasSetupSha = meta.contains(QStringLiteral("setupSha256"));
+    if (hasSetupAsset || hasSetupSha) {
+        if (!hasSetupAsset || !hasSetupSha)
+            return false;
+        if (!setupAsset.match(meta.value(QStringLiteral("setupAsset")).toString()).hasMatch()
+            || !digest.match(meta.value(QStringLiteral("setupSha256")).toString()).hasMatch())
+            return false;
+    }
     return UpdateChecker::compareVersions(meta.value("version").toString(), "0.0.0") != -2
         && asset.match(meta.value("asset").toString()).hasMatch()
         && digest.match(meta.value("sha256").toString()).hasMatch()
@@ -111,6 +121,10 @@ void UpdateChecker::downloadAndPrepare(const QJsonObject &meta)
     cleanWorkspace(); m_workspace = std::make_unique<QTemporaryDir>(QDir::tempPath() + "/UnityTools-update-XXXXXX");
     if (!m_workspace->isValid()) { finishFailure("update-workspace-create-failed"); return; }
     m_setup = installedCopy(); // 安装版下载 setup 并静默覆盖安装，「应用和功能」里的版本号才会跟着变
+    if (m_setup && (!meta.contains(QStringLiteral("setupAsset")) || !meta.contains(QStringLiteral("setupSha256")))) {
+        finishFailure("invalid-update-metadata");
+        return;
+    }
     m_downloadFile = m_workspace->filePath(m_setup ? "setup.exe" : "update.zip");
     m_pendingSha = meta.value(m_setup ? "setupSha256" : "sha256").toString(); m_busy = true;
     auto *reply = get(m_baseUrl + "/releases/download/v" + meta.value("version").toString() + "/" + meta.value(m_setup ? "setupAsset" : "asset").toString(), 180000); m_reply = reply;

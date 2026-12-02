@@ -15,6 +15,36 @@ QJsonValue jsonValue(const QString &text)
     const QJsonArray wrapped = QJsonDocument::fromJson("[" + text.toUtf8() + "]", &error).array();
     return error.error == QJsonParseError::NoError && wrapped.size() == 1 ? wrapped.first() : QJsonValue(text);
 }
+
+struct ImageAttachment {
+    QString mime;
+    QString base64;
+};
+
+QList<ImageAttachment> extractImages(QJsonObject &message)
+{
+    QList<ImageAttachment> out;
+    const QJsonObject single = message.take(QStringLiteral("_image")).toObject();
+    const QString b64 = single.value(QStringLiteral("base64")).toString();
+    if (!b64.isEmpty())
+        out.append({single.value(QStringLiteral("mime")).toString(QStringLiteral("image/jpeg")), b64});
+    const QJsonArray many = message.take(QStringLiteral("_images")).toArray();
+    for (const QJsonValue &v : many) {
+        const QJsonObject obj = v.toObject();
+        const QString itemB64 = obj.value(QStringLiteral("base64")).toString();
+        if (!itemB64.isEmpty())
+            out.append({obj.value(QStringLiteral("mime")).toString(QStringLiteral("image/jpeg")), itemB64});
+    }
+    return out;
+}
+
+QJsonObject openAiImageUrlPart(const ImageAttachment &att)
+{
+    return QJsonObject{
+        {"type", "image_url"},
+        {"image_url", QJsonObject{{"url", QStringLiteral("data:%1;base64,%2").arg(att.mime, att.base64)}, {"detail", QStringLiteral("high")}}}
+    };
+}
 }
 
 namespace llm {
@@ -76,23 +106,35 @@ QJsonObject buildBody(ApiFormat f, const QString &model, const QString &system, 
             QJsonArray parts{QJsonObject{{"type", "text"}, {"text", QStringLiteral("[Game screenshot attached from capture_game_screenshot]")}}};
             for (const auto &imgVal : pendingImages) {
                 const QJsonObject img = imgVal.toObject();
-                const QString mime = img.value("mime").toString(QStringLiteral("image/jpeg"));
                 const QString b64 = img.value("base64").toString();
                 if (b64.isEmpty()) continue;
-                parts.append(QJsonObject{
-                    {"type", "image_url"},
-                    {"image_url", QJsonObject{{"url", QStringLiteral("data:%1;base64,%2").arg(mime, b64)}, {"detail", QStringLiteral("high")}}}
-                });
+                parts.append(openAiImageUrlPart({img.value("mime").toString(QStringLiteral("image/jpeg")), b64}));
             }
             if (parts.size() > 1) all.append(QJsonObject{{"role", "user"}, {"content", parts}});
             pendingImages = {};
         };
         for (const auto &value : messages) {
             QJsonObject message = value.toObject();
-            const bool isTool = message.value("role").toString() == "tool";
+            const QString role = message.value("role").toString();
+            const bool isTool = role == "tool";
             if (!isTool) flushImages();
-            const QJsonObject img = message.take("_image").toObject();
-            if (isTool && !img.value("base64").toString().isEmpty()) pendingImages.append(img);
+            const QList<ImageAttachment> imgs = extractImages(message);
+            if (isTool) {
+                for (const ImageAttachment &att : imgs)
+                    pendingImages.append(QJsonObject{{"mime", att.mime}, {"base64", att.base64}});
+            } else if (role == "user" && !imgs.isEmpty()) {
+                QJsonArray parts;
+                if (message.value("content").isArray()) {
+                    parts = message.value("content").toArray();
+                } else {
+                    const QString text = message.value("content").toString();
+                    if (!text.isEmpty())
+                        parts.append(QJsonObject{{"type", "text"}, {"text", text}});
+                }
+                for (const ImageAttachment &att : imgs)
+                    parts.append(openAiImageUrlPart(att));
+                message["content"] = parts;
+            }
             message.remove("_native"); message.remove("is_error");
             all.append(message);
         }
@@ -120,14 +162,12 @@ QJsonObject buildBody(ApiFormat f, const QString &model, const QString &system, 
     QJsonArray turns;
     QHash<QString, QString> callNames;   // Gemini functionResponse 需要对应调用的函数名
     for (const auto &value : messages) {
-        const QJsonObject message = value.toObject();
+        QJsonObject message = value.toObject();
         const QString role = message.value("role").toString();
         const QString content = message.value("content").toString();
         const QJsonArray calls = message.value("tool_calls").toArray();
-        const QJsonObject image = message.value("_image").toObject();
-        const QString imageMime = image.value("mime").toString(QStringLiteral("image/jpeg"));
-        const QString imageBase64 = image.value("base64").toString();
-        const bool hasImage = !imageBase64.isEmpty();
+        const QList<ImageAttachment> imgs = extractImages(message);
+        const bool hasImage = !imgs.isEmpty();
         const bool native = role == "assistant" && message.contains("_native");
         QJsonArray items;
         if (native) items = message.value("_native").toArray();
@@ -145,16 +185,26 @@ QJsonObject buildBody(ApiFormat f, const QString &model, const QString &system, 
             if (role == "tool") {
                 QJsonValue output = content;
                 if (hasImage) {
-                    output = QJsonArray{
-                        QJsonObject{{"type", "input_text"}, {"text", content}},
-                        QJsonObject{{"type", "input_image"},
-                                    {"image_url", QStringLiteral("data:%1;base64,%2").arg(imageMime, imageBase64)},
-                                    {"detail", QStringLiteral("auto")}}
-                    };
+                    QJsonArray outParts{QJsonObject{{"type", "input_text"}, {"text", content}}};
+                    for (const ImageAttachment &att : imgs) {
+                        outParts.append(QJsonObject{{"type", "input_image"},
+                                                    {"image_url", QStringLiteral("data:%1;base64,%2").arg(att.mime, att.base64)},
+                                                    {"detail", QStringLiteral("auto")}});
+                    }
+                    output = outParts;
                 }
                 turns.append(QJsonObject{{"type", "function_call_output"}, {"call_id", message.value("tool_call_id")}, {"output", output}});
-            }
-            else if (!native && (!content.isEmpty() || calls.isEmpty()))
+            } else if (!native && hasImage) {
+                QJsonArray outParts;
+                if (!content.isEmpty())
+                    outParts.append(QJsonObject{{"type", "input_text"}, {"text", content}});
+                for (const ImageAttachment &att : imgs) {
+                    outParts.append(QJsonObject{{"type", "input_image"},
+                                                {"image_url", QStringLiteral("data:%1;base64,%2").arg(att.mime, att.base64)},
+                                                {"detail", QStringLiteral("high")}});
+                }
+                turns.append(QJsonObject{{"role", role}, {"content", outParts}});
+            } else if (!native && (!content.isEmpty() || calls.isEmpty()))
                 turns.append(QJsonObject{{"role", role}, {"content", content}});
             for (const auto &item : items) turns.append(item);
             continue;
@@ -163,11 +213,12 @@ QJsonObject buildBody(ApiFormat f, const QString &model, const QString &system, 
         if (role == "tool" && f == ApiFormat::Anthropic) {
             QJsonValue resultContent = content;
             if (hasImage) {
-                resultContent = QJsonArray{
-                    QJsonObject{{"type", "text"}, {"text", content}},
-                    QJsonObject{{"type", "image"},
-                                {"source", QJsonObject{{"type", "base64"}, {"media_type", imageMime}, {"data", imageBase64}}}}
-                };
+                QJsonArray outParts{QJsonObject{{"type", "text"}, {"text", content}}};
+                for (const ImageAttachment &att : imgs) {
+                    outParts.append(QJsonObject{{"type", "image"},
+                                                {"source", QJsonObject{{"type", "base64"}, {"media_type", att.mime}, {"data", att.base64}}}});
+                }
+                resultContent = outParts;
             }
             QJsonObject result{{"type", "tool_result"}, {"tool_use_id", message.value("tool_call_id")}, {"content", resultContent}};
             if (error) result["is_error"] = true;
@@ -177,9 +228,16 @@ QJsonObject buildBody(ApiFormat f, const QString &model, const QString &system, 
             QJsonObject functionResponse{{"name", callNames.value(id)}, {"response", QJsonObject{{error ? "error" : "result", jsonValue(content)}}}};
             if (!id.startsWith("gemini-")) functionResponse["id"] = id;   // 原调用带真实 id 时回带；合成 id 不发
             items.append(QJsonObject{{"functionResponse", functionResponse}});
-            if (hasImage) items.append(QJsonObject{{"inlineData", QJsonObject{{"mimeType", imageMime}, {"data", imageBase64}}}});
-        } else if (!native && !content.isEmpty()) {
-            items.prepend(f == ApiFormat::Anthropic ? QJsonObject{{"type", "text"}, {"text", content}} : QJsonObject{{"text", content}});
+            for (const ImageAttachment &att : imgs)
+                items.append(QJsonObject{{"inlineData", QJsonObject{{"mimeType", att.mime}, {"data", att.base64}}}});
+        } else if (!native) {
+            if (!content.isEmpty())
+                items.prepend(f == ApiFormat::Anthropic ? QJsonObject{{"type", "text"}, {"text", content}} : QJsonObject{{"text", content}});
+            for (const ImageAttachment &att : imgs) {
+                items.append(f == ApiFormat::Anthropic
+                                 ? QJsonObject{{"type", "image"}, {"source", QJsonObject{{"type", "base64"}, {"media_type", att.mime}, {"data", att.base64}}}}
+                                 : QJsonObject{{"inlineData", QJsonObject{{"mimeType", att.mime}, {"data", att.base64}}}});
+            }
         }
         // 同角色相邻消息合并（含连续工具结果合并为一条 user）
         const QString turnRole = role != "assistant" ? "user" : f == ApiFormat::Anthropic ? "assistant" : "model";

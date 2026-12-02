@@ -6,9 +6,12 @@
 #include "LlmApi.h"
 #include "LoadingOverlay.h"
 #include "LocalModelServer.h"
+#include "NwjsPluginBridge.h"
 #include "TranslationServer.h"
+#include "Ue4ssLiveBridge.h"
 #include <atomic>
 #include <memory>
+#include <optional>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QLabel>
@@ -35,12 +38,14 @@ class MToolDictionary;
 class MToolTranslationStore;
 class MemoryCheatEngine;
 class NativeSpeedhack;
+class NativeTextBridge;
 class QScrollArea;
 class QStackedWidget;
 class QTabWidget;
 class QTimer;
 class QVBoxLayout;
 class RenPyBridge;
+class RgssLiveBridge;
 class SwitchCheckBox;
 class UpdateChecker;
 class WebCdpBridge;
@@ -61,6 +66,8 @@ public:
     [[nodiscard]] LocalModelServer *localModelServer() const { return m_localModel; }
     [[nodiscard]] WebCdpBridge *webCdpBridge() const { return m_webCdpBridge; }
     [[nodiscard]] RenPyBridge *renPyBridge() const { return m_renPyBridge; }
+    [[nodiscard]] RgssLiveBridge *rgssLiveBridge() const { return m_rgssBridge; }
+    [[nodiscard]] NativeTextBridge *nativeTextBridge() const { return m_nativeTextBridge; }
     [[nodiscard]] MToolTranslationStore *mtoolStore() const { return m_mtoolStore; }
     [[nodiscard]] NativeSpeedhack *nativeSpeedhack() const { return m_nativeSpeedhack; }
     [[nodiscard]] gamedata::GameDataIndex *gameDataIndex() const { return m_gameDataIndex; }
@@ -90,6 +97,7 @@ private slots:
     void onInstallFontClicked(); // 提权安装内置字体到机器级（UAC）
     // 运行日志
     void appendLogLine(const QString &html);
+    void flushPendingLogs();
     void showLogMenu(const QPoint &pos);
     // 外观：主题与语言（切换时整窗淡入）
     void switchTheme();
@@ -105,6 +113,7 @@ private slots:
 
 private:
     friend class TestUiStartup;
+    friend class TestAgentController;
 
     // —— 窗口骨架（设置页各分区实现在 MainWindowSettings.cpp）——
     void buildWindow();
@@ -120,6 +129,7 @@ private:
     void handleMToolClear(const QString &gameDir);
     void handleMToolExport(const QString &gameDir);
     void handleMToolRecordingToggled(const QString &gameDir, bool enabled);
+    void handleOpenOfflineWorkshop(const engine::EngineProfile &profile);
     void syncMToolStatusUi();
     void syncGameDataStatusUi();
     bool applyUniversalSpeed(double multiplier, QString *errorOut = nullptr, bool showUiToast = true);
@@ -134,6 +144,24 @@ private:
     void cleanupWebCdpSession();
     void activateWebCdpNativeSpeedFallback(qint64 pid, const engine::EngineProfile &profile);
     void cleanupRenPySession();
+    void cleanupRgssSession();
+    void cleanupUe4ssSession();
+    void cleanupNativeTextSession();
+    void rollbackFailedNativeTranslation(const QString &sid, const QString &reason, bool showUiToast = false);
+    void attachNativeTextAndSyncUi(qint64 pid,
+                                   const QString &sid,
+                                   const QString &translationToken,
+                                   bool initiallyEnabled,
+                                   bool hasAntiCheat,
+                                   bool showUiToast = false,
+                                   std::function<void(bool ok)> onDone = {});
+    qint64 resolveEffectiveNativePid();
+    void applyResolvedUnrealPid(qint64 resolvedPid, const engine::EngineProfile &profile);
+    void startUnrealShippingPidPolling(const engine::EngineProfile &profile,
+                                       qint64 rootPid,
+                                       const QString &sessionId,
+                                       const QString &translationToken,
+                                       bool attachNativeTextIfNoUe4ss);
     void wireLiveConfigPush();
     void setSpeedHotkeys(bool enabled); // Ruling 24：会话打开期间注册 Ctrl+Alt+↑/↓/0，失败静默
 
@@ -181,6 +209,7 @@ private:
     qint64 m_activeNonUnityPid = 0;
     MemoryCheatEngine *m_memCheat = nullptr;
     WebCdpBridge *m_webCdpBridge = nullptr;
+    NwjsMountSession m_nwjsMountSession;
     QString m_webCdpPatchedGameDir;
     QString m_webCdpPatchedBackup;
     quint64 m_webCdpLaunchGen = 0;
@@ -189,6 +218,14 @@ private:
     QString m_renPyGameDir;
     QString m_renPyHandshakePath;
     QString m_renPyTranslationSessionId;
+    RgssLiveBridge *m_rgssBridge = nullptr;
+    QString m_rgssTranslationSessionId;
+    NativeTextBridge *m_nativeTextBridge = nullptr;
+    std::optional<Ue4ssMountSession> m_ue4ssSession;
+    bool m_ue4ssEnabled = false;
+    bool m_nativeTranslationDesired = false;
+    QString m_nativeTranslationSessionId;
+    quint64 m_unrealPidPollGen = 0;
     QNetworkAccessManager m_network; // 拉取模型与测试连接共用
 
     // 连通性测试：每把密钥一条请求，overlay 在整轮期间转圈（翻译与 Agent 模型行各自的「测试」）；
@@ -361,4 +398,6 @@ private:
 
     // —— 运行日志页 ——
     QPlainTextEdit *logArea = nullptr; // 只读，超出 2000 行自动丢最早的
+    QStringList m_pendingLogHtml;
+    QTimer *m_logFlushTimer = nullptr;
 };

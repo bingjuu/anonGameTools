@@ -3,6 +3,7 @@
 #include <QStringList>
 #include <QJsonObject>
 #include <QMap>
+#include <cstdint>
 
 // ==========================================
 // GlossaryStore：术语表全局持久层（纯逻辑，无网络无 UI，可单测）
@@ -26,5 +27,6 @@ int compileToXuat(SeedType seed, const QString &gameDir, QString *err, bool enab
 // 提示词术语（进程内一份，翻译线程并发只读）：导入文件 source=target 行优先于内置种子词条
 void setPromptTerms(const QString &importedFile, const QMap<QString, QString> &builtin);
 QString promptTermsFor(const QString &text); // 原文中出现的术语拼成 system 段落；无命中返回空串
+QString promptTermsForWithStats(const QString &text, uint64_t *transitionsOut = nullptr);
 
 } // namespace glossarystore

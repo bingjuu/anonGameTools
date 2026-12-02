@@ -27,6 +27,8 @@ public:
     bool lookupUtf8(const std::string &source, std::string &outTranslated) const;
     size_t size() const;
     void forEachEntry(const std::function<void(const std::string &, const std::string &)> &fn) const;
+    void debugHashStats(double *loadFactorOut, size_t *maxBucketDepthOut) const;
+    size_t bucketDepthForUtf8(const std::string &source) const;
 
 private:
     mutable std::shared_mutex m_mutex;
@@ -123,6 +125,7 @@ private:
     std::shared_ptr<MToolDictionary> m_activeDict;
     bool m_activeRecordingEnabled = false;
     std::atomic<quint64> m_recordedCount{0};
+    std::atomic<bool> m_recordedNotifyPending{false};
     std::deque<PendingRecord> m_recordQueue;
     bool m_writerStop = false;
     bool m_writerBusy = false;
