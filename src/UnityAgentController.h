@@ -6,6 +6,7 @@
 #include <QPointer>
 #include <QFutureWatcher>
 #include <QHash>
+#include <QList>
 #include <QSet>
 #include <QTimer>
 #include <atomic>
@@ -47,6 +48,8 @@ public:
     bool configure(const QString &address, const QString &key, const QString &model,
                    int contextWindow = 128000, double temperature = 0.2, int timeoutMs = 120000, bool sendTemperature = true,
                    llm::ApiFormat format = llm::ApiFormat::Chat, bool stream = false, bool vision = false);
+    void setReasoningEffort(const QString &reasoningEffort);
+    QString reasoningEffort() const { return m_reasoningEffort; }
     void bindClient(CheatBridgeClient *client, const QJsonObject &capabilities);
     void setCapabilities(const QJsonObject &capabilities);
     QString start(const QString &request, const GameSession &session);
@@ -97,7 +100,7 @@ private:
     friend class TestUiStartup;   // 读 m_settings 校验设置即时下发
     void askModel();
     void sendModelRequest();
-    QNetworkReply *postModel(const QJsonArray &messages, const QJsonArray &tools, bool stream);   // 主请求与摘要请求共用：同 system/tools/温度/tool_choice
+    QNetworkReply *postModel(const QJsonArray &messages, const QJsonArray &tools, bool stream, const QString &reasoningEffort = {});   // 主请求与摘要请求共用：同 system/tools/温度/tool_choice
     void compactThen(bool overflow, std::function<void()> next);   // spec §4 整理一遍后调用 next
     void compactionFailed();
     void nextTool();
@@ -160,6 +163,8 @@ private:
         bool vision = false;
     };
     ModelSettings m_settings, m_turnSettings;
+    QString m_reasoningEffort = QStringLiteral("default");
+    QString m_turnReasoningEffort = QStringLiteral("default");
     GameSession m_session;
     QJsonArray m_history; // 跨请求保留的完整消息历史
     // 上下文整理（spec §4）：最近一次主回复的 usage 与当时的 heur（锚点，-1 = 无）；连续失败数；失败 3 次停自动整理；本请求是否已因溢出/视觉不兼容重发
@@ -206,6 +211,7 @@ private:
     QPointer<MemoryCheatEngine> m_memoryEngine;
     QFutureWatcher<QJsonObject> *m_memAnalyzeWatcher = nullptr;
     std::shared_ptr<std::atomic<bool>> m_memAnalyzeCancel;
+    QList<QPointer<QFutureWatcher<QJsonObject>>> m_screenshotWatchers;
     QString m_playerPrefsRootOverride;
     std::shared_ptr<const gamedata::GameDatabase> m_gameDatabase;
     ScreenCapturer m_screenCapturer;

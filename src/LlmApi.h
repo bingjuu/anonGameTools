@@ -24,12 +24,14 @@ struct Result {
 };
 ApiFormat formatFromKey(const QString &key);   // chat/responses/anthropic/gemini；其他或空 = Chat
 QString formatKey(ApiFormat f);
+QString normalizeReasoningEffort(const QString &raw); // default/none/minimal/low/medium/high/xhigh/max; "off" -> "none", unknown/empty -> "default"
 QString defaultVersion(ApiFormat f);           // Gemini 为 /v1beta，其余 /v1
 QUrl endpointUrl(ApiFormat f, const QString &base, const QString &model, bool stream);
 QUrl listUrl(ApiFormat f, const QString &base);
 void applyAuth(ApiFormat f, QNetworkRequest &request, const QString &key);  // also sets Content-Type JSON
 QJsonObject buildBody(ApiFormat f, const QString &model, const QString &system, const QJsonArray &messages,
-                      const QJsonArray &tools, std::optional<double> temperature, bool stream);
+                      const QJsonArray &tools, std::optional<double> temperature, bool stream,
+                      const QString &reasoningEffort = {});
 Result parse(ApiFormat f, const QByteArray &body);
 bool isContextOverflow(int status, const QByteArray &body);   // HTTP 400/413 whose body says the prompt exceeds the context window
 bool isVisionUnsupported(int status, const QByteArray &body); // HTTP 400/422 whose body says image/vision input is unsupported

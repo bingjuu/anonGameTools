@@ -598,12 +598,26 @@ QString demosaicStatusText(const DemosaicScan &scan, bool deployed, int lang)
 QStringList demosaicLogLines(const QString &gameDir)
 {
     // 条目头 "[级别:来源] …"；头里提到 demosaic / mozaic（Eikanya、UUD、加载行、桥的降级行）的条目连同续行（F8/F11 的多行输出）都留下
+    // O(1) 有界尾部读取：仅读取最后 512 KB，避免 50MB+ 日志在 UI 主线程全量 readAll 导致卡顿
     static const QRegularExpression header(R"(^\[(Fatal|Error|Warning|Message|Info|Debug)\s*:)");
+    constexpr qint64 kMaxTailBytes = 512 * 1024;
     QFile f(gameDir + "/BepInEx/LogOutput.log");
     QStringList lines;
     if (!f.open(QIODevice::ReadOnly)) return lines;
+    const qint64 size = f.size();
+    bool truncated = false;
+    if (size > kMaxTailBytes) {
+        f.seek(size - kMaxTailBytes);
+        truncated = true;
+    }
+    QByteArray raw = f.readAll();
+    if (truncated) {
+        const qsizetype firstNewline = raw.indexOf('\n');
+        if (firstNewline < 0) return lines;
+        raw.remove(0, firstNewline + 1);
+    }
     bool keep = false;
-    for (QString line : QString::fromUtf8(f.readAll()).split('\n')) {
+    for (QString line : QString::fromUtf8(raw).split('\n')) {
         if (line.endsWith('\r')) line.chop(1);
         if (header.match(line).hasMatch()) keep = line.contains("demosaic", Qt::CaseInsensitive) || line.contains("mozaic", Qt::CaseInsensitive);
         if (keep && !line.isEmpty()) lines << line;

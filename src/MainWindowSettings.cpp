@@ -53,6 +53,14 @@ constexpr ComboEntry kProxyModes[] = {{"none", "不使用代理", "No proxy"}, {
 constexpr ComboEntry kProxyTypes[] = {{"http", "HTTP", "HTTP"}, {"socks5", "SOCKS5", "SOCKS5"}};
 constexpr ComboEntry kTranslationSources[] = {{"api", "外部接口", "External API"},
                                               {"local", "本地模型", "Local model"}};
+constexpr ComboEntry kReasoningEfforts[] = {{"default", "默认（不指定）", "Default (omit)"},
+                                            {"none", "关闭 (none)", "Off (none)"},
+                                            {"minimal", "极简 (minimal)", "Minimal"},
+                                            {"low", "低 (low)", "Low"},
+                                            {"medium", "中 (medium)", "Medium"},
+                                            {"high", "高 (high)", "High"},
+                                            {"xhigh", "极高 (xhigh)", "Extra High (xhigh)"},
+                                            {"max", "最大 (max)", "Max"}};
 // 右列按钮的文案（等宽计算要看两种语言）
 constexpr Bilingual kCheckUpdate{"检测更新", "Check for updates"};
 constexpr Bilingual kInstallFont{"管理员安装", "Install as admin"};
@@ -475,6 +483,10 @@ void MainWindow::buildAgentSection(QVBoxLayout *contentLayout)
     m_agentSendTemperature = new SwitchCheckBox(tr("发送温度参数"), agentCard);
     m_agentVision = new SwitchCheckBox(tr("视觉截屏"), agentCard);
     m_agentVision->setObjectName("agentVision");
+    m_lblAgentReasoning = new QLabel(agentCard);
+    m_agentReasoningCombo = new QComboBox(agentCard);
+    m_agentReasoningCombo->setObjectName("agentReasoningEffortCombo");
+    fillCombo(m_agentReasoningCombo, kReasoningEfforts);
     // 接口格式：条目与宽度同翻译卡片的格式下拉
     m_agentFormatCombo = new QComboBox(agentCard);
     m_agentFormatCombo->setObjectName("agentApiFormat");
@@ -509,7 +521,8 @@ void MainWindow::buildAgentSection(QVBoxLayout *contentLayout)
                                             makeRow(m_agentLabels[1], m_agentKey), makeRow(m_agentLabels[2], modelRow)}, agentCard);
     cards::addGroup(groups, m_grpAgentParams, {makeRow(m_agentLabels[3], windowRow),
                                                pairRow(m_agentLabels[4], m_agentTemperature, nullptr, m_agentSendTemperature),
-                                               pairRow(m_agentLabels[5], m_agentTimeout, nullptr, m_agentVision)}, agentCard);
+                                               pairRow(m_agentLabels[5], m_agentTimeout, nullptr, m_agentVision),
+                                               makeRow(m_lblAgentReasoning, m_agentReasoningCombo)}, agentCard);
     contentLayout->addWidget(m_agentSettings);
 }
 
@@ -776,7 +789,9 @@ void MainWindow::applyLanguage()
         {m_agentLabels[0], "接口地址", "Endpoint URL"}, {m_agentLabels[1], "密钥", "API key"}, {m_agentLabels[2], "模型", "Model"},
         {m_agentLabels[3], "上下文窗口", "Context window"}, {m_agentLabels[4], "温度", "Temperature"},
         {m_agentLabels[5], "超时（毫秒）", "Timeout (ms)"}, {m_agentLabels[6], "接口格式", "API format"},
-        {m_agentSendTemperature, "发送温度参数", "Send temperature"}, {m_agentVision, "视觉截屏", "Vision capture"}, {findChild<QPushButton *>("agentTest"), "测试", "Test"}, {findChild<QPushButton *>("agentFetch"), "拉取列表", "List models"},
+        {m_agentSendTemperature, "发送温度参数", "Send temperature"}, {m_agentVision, "视觉截屏", "Vision capture"},
+        {m_lblAgentReasoning, "推理强度", "Reasoning effort"},
+        {findChild<QPushButton *>("agentTest"), "测试", "Test"}, {findChild<QPushButton *>("agentFetch"), "拉取列表", "List models"},
         {m_lblTheme, "主题", "Theme"}, {m_lblLanguage, "语言", "Language"},
         {m_lblProxy, "网络代理", "Network proxy"}, {m_lblProxyType, "代理类型", "Proxy type"}, {m_lblProxyAddress, "代理地址", "Proxy address"},
         {m_checkUpdateButton, kCheckUpdate.zh, kCheckUpdate.en},
@@ -843,7 +858,9 @@ void MainWindow::applyLanguage()
                      "System proxy = the Windows proxy settings (where Clash and similar tools put theirs); local addresses always connect directly."},
         {m_lblProxyAddress, "主机:端口，如 127.0.0.1:7890", "host:port, e.g. 127.0.0.1:7890"},
         {m_agentVision, "开启后，游戏运行时 Agent 可截取游戏窗口画面辅助排查界面与马赛克（需要支持视觉的模型；若模型拒收图片会自动退回纯文本重试）。",
-                        "When on, the Agent can capture the running game window to inspect UI and mosaics (requires a vision-capable model; automatically falls back to text-only if rejected)."}};
+                        "When on, the Agent can capture the running game window to inspect UI and mosaics (requires a vision-capable model; automatically falls back to text-only if rejected)."},
+        {m_lblAgentReasoning, "控制 Agent 模型的思考深度；「默认（不指定）」不发送推理参数，保持非推理与本地模型兼容。",
+                              "Controls how deeply the Agent model reasons; \"Default (omit)\" sends no reasoning parameters to stay compatible with non-reasoning and local models."}};
     for (const Caption &c : tips) c.widget->setToolTip(t(c.zh, c.en));
     // 标签与对应输入框共用一条说明
     for (auto [label, field] : {std::pair<QWidget *, QWidget *>{m_lblTranslationSource, m_translationSourceCombo},
@@ -851,7 +868,8 @@ void MainWindow::applyLanguage()
                                 {lblPort, portEdit}, {lblTemp, tempSpin}, {lblCtx, contextSpin},
                                 {lblConcurrency, concSpin}, {lblBatchLines, batchSpin}, {chkGlossary, lblGlossary},
                                 {chkGlossary, glossaryCombo}, {chkDictionary, lblDictionary}, {chkDictionary, dictionaryCombo},
-                                {m_lblProxy, m_proxyMode}, {m_lblProxyAddress, m_proxyAddress}})
+                                {m_lblProxy, m_proxyMode}, {m_lblProxyAddress, m_proxyAddress},
+                                {m_lblAgentReasoning, m_agentReasoningCombo}})
         field->setToolTip(label->toolTip());
 
     // 下拉：显示文字随语言，存的值不变。右列下拉取同一宽度：按两种语言里最宽的条目量，切语言时不跳
@@ -863,6 +881,7 @@ void MainWindow::applyLanguage()
     relabelCombo(m_srcLangCombo, kSourceLanguages, m_currentLang);
     relabelCombo(m_dstLangCombo, kTargetLanguages, m_currentLang);
     relabelCombo(m_translationSourceCombo, kTranslationSources, m_currentLang);
+    relabelCombo(m_agentReasoningCombo, kReasoningEfforts, m_currentLang);
     relabelCombo(glossaryPromptCombo, kSeedLists, m_currentLang);
     relabelCombo(glossarySeedCombo, kSeedLists, m_currentLang);
     relabelCombo(fontNameCombo, kFonts, m_currentLang);

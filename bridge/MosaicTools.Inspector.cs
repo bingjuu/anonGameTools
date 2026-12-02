@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using SimpleJSON;
 
 namespace UnityTools
@@ -15,6 +16,23 @@ namespace UnityTools
         {
             public int Score;
             public JSONObject Row;
+        }
+
+        private sealed class ShaderApiMethods
+        {
+            public MethodInfo GetCount;
+            public MethodInfo GetName;
+            public MethodInfo GetPropType;
+        }
+
+        private sealed class InspectCache
+        {
+            public readonly Dictionary<int, List<JSONNode>> ShaderPropCache = new Dictionary<int, List<JSONNode>>();
+            public readonly Dictionary<int, List<string>> MaterialKwCache = new Dictionary<int, List<string>>();
+            public readonly Dictionary<Type, List<MemberInfo>> SwitchTypeCache = new Dictionary<Type, List<MemberInfo>>();
+            public readonly Dictionary<Type, MethodInfo> InstanceIdCache = new Dictionary<Type, MethodInfo>();
+            public readonly Dictionary<Type, ShaderApiMethods> ShaderApiCache = new Dictionary<Type, ShaderApiMethods>();
+            public readonly Dictionary<string, int> ShaderCounts = new Dictionary<string, int>(StringComparer.Ordinal);
         }
 
         public static IEnumerable<JSONNode> InspectFrames(JSONNode args, MosaicHost host)
@@ -29,6 +47,7 @@ namespace UnityTools
             var cameraRows = new List<ScoredRow>();
             var switchRows = new List<ScoredRow>();
             var unsupported = new JSONArray();
+            var cache = new InspectCache();
 
             int rendererCount = 0;
             int graphicCount = 0;
@@ -51,7 +70,7 @@ namespace UnityTools
                         ++rendererCount;
                         var typeName = comp.GetType().FullName ?? "";
                         if (!hasCubism && typeName.IndexOf("Cubism", StringComparison.OrdinalIgnoreCase) >= 0) hasCubism = true;
-                        InspectRenderable(comp, true, query, host, rendererRows, weakRendererRows);
+                        InspectRenderable(comp, true, query, host, cache, rendererRows, weakRendererRows);
                     }
                     catch (Exception error)
                     {
@@ -71,7 +90,7 @@ namespace UnityTools
                         var comp = host.Project(raw);
                         if (!host.IsAlive(comp)) continue;
                         ++graphicCount;
-                        InspectRenderable(comp, false, query, host, rendererRows, weakRendererRows);
+                        InspectRenderable(comp, false, query, host, cache, rendererRows, weakRendererRows);
                     }
                     catch (Exception error)
                     {
@@ -120,7 +139,7 @@ namespace UnityTools
                         var fullName = type.FullName ?? "";
                         if (!hasCubism && fullName.IndexOf("Cubism", StringComparison.OrdinalIgnoreCase) >= 0) hasCubism = true;
                         if (!MosaicReflect.IsGameBehaviourType(type)) continue;
-                        InspectSwitchBehaviour(mb, type, query, host, switchRows);
+                        InspectSwitchBehaviour(mb, type, query, host, cache, switchRows);
                     }
                     catch (Exception error)
                     {
@@ -129,9 +148,20 @@ namespace UnityTools
                 }
             }
 
-            // If no strong/medium renderer hits, surface weak heuristic hits automatically
-            if (includeAll || rendererRows.Count == 0)
+            int strongCount = rendererRows.Count + cameraRows.Count + switchRows.Count;
+            int weakIgnoredCount = includeAll ? 0 : weakRendererRows.Count;
+            if (includeAll)
                 rendererRows.AddRange(weakRendererRows);
+
+            var topShaderPairs = new List<KeyValuePair<string, int>>(cache.ShaderCounts);
+            topShaderPairs.Sort((a, b) =>
+            {
+                int cmp = b.Value.CompareTo(a.Value);
+                return cmp != 0 ? cmp : StringComparer.Ordinal.Compare(a.Key, b.Key);
+            });
+            var topShaders = new JSONArray();
+            for (int i = 0; i < topShaderPairs.Count && i < 5; ++i)
+                topShaders.Add(topShaderPairs[i].Key);
 
             var result = new JSONObject();
             var overview = host.SceneSummary != null ? host.SceneSummary() : new JSONObject();
@@ -149,6 +179,11 @@ namespace UnityTools
             result["totalRenderers"] = rendererRows.Count;
             result["cameraEffects"] = SortAndCap(cameraRows, limit);
             result["switches"] = SortAndCap(switchRows, limit);
+            result["strongCount"] = strongCount;
+            result["weakIgnoredCount"] = weakIgnoredCount;
+            result["uniqueShadersScanned"] = cache.ShaderCounts.Count;
+            result["topShaders"] = topShaders;
+            result["assessment"] = strongCount == 0 ? "no-runtime-mosaic-detected" : "candidates-found";
             result["unsupported"] = unsupported;
 
             // Optional live config readback in the same round-trip when controller passes configGuids
@@ -208,7 +243,7 @@ namespace UnityTools
         }
 
         private static void InspectRenderable(object comp, bool isRenderer, string query, MosaicHost host,
-            List<ScoredRow> hits, List<ScoredRow> weakHits)
+            InspectCache cache, List<ScoredRow> hits, List<ScoredRow> weakHits)
         {
             var go = MosaicReflect.GetGameObject(comp);
             var goName = MosaicReflect.GetString(go, "name");
@@ -247,12 +282,19 @@ namespace UnityTools
                 var shader = MosaicReflect.GetMember(mat, "shader");
                 var shaderAlive = shader != null && host.IsAlive(shader);
                 var shaderName = shaderAlive ? MosaicReflect.GetString(shader, "name") : "";
+                if (!String.IsNullOrEmpty(shaderName))
+                {
+                    int prevCount;
+                    cache.ShaderCounts.TryGetValue(shaderName, out prevCount);
+                    cache.ShaderCounts[shaderName] = prevCount + 1;
+                }
 
                 int matScore = ScoreWithQuery(matName, query);
                 int shaderScore = ScoreWithQuery(shaderName, query);
 
-                var matchedProps = FindMatchedShaderProperties(mat, shaderAlive ? shader : null);
-                var matchedKws = FindMatchedKeywords(mat);
+                var skipShaderProps = shaderAlive && MosaicNames.IsExcludedEngineName(shaderName);
+                var matchedProps = skipShaderProps ? new JSONArray() : FindMatchedShaderProperties(mat, shaderAlive ? shader : null, cache);
+                var matchedKws = FindMatchedKeywords(mat, cache);
 
                 bool slotHit = matScore > 0 || shaderScore > 0 || matchedProps.Count > 0 || matchedKws.Count > 0;
                 if (!slotHit) continue;
@@ -319,7 +361,28 @@ namespace UnityTools
             else weakHits.Add(entry);
         }
 
-        private static JSONArray FindMatchedShaderProperties(object mat, object shader)
+        private static int GetObjectIdKey(object obj, InspectCache cache)
+        {
+            var type = obj.GetType();
+            MethodInfo getId;
+            if (!cache.InstanceIdCache.TryGetValue(type, out getId))
+            {
+                getId = type.GetMethod("GetInstanceID", MosaicReflect.InstanceFlags, null, Type.EmptyTypes, null);
+                cache.InstanceIdCache[type] = getId;
+            }
+            if (getId != null)
+            {
+                try
+                {
+                    int id = Convert.ToInt32(getId.Invoke(obj, null), CultureInfo.InvariantCulture);
+                    if (id != 0) return id;
+                }
+                catch { }
+            }
+            return RuntimeHelpers.GetHashCode(obj);
+        }
+
+        private static JSONArray FindMatchedShaderProperties(object mat, object shader, InspectCache cache)
         {
             var props = new JSONArray();
             var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -327,28 +390,59 @@ namespace UnityTools
 
             if (shader != null)
             {
-                var getCount = shader.GetType().GetMethod("GetPropertyCount", MosaicReflect.InstanceFlags, null, Type.EmptyTypes, null);
-                var getName = shader.GetType().GetMethod("GetPropertyName", MosaicReflect.InstanceFlags, null, new[] { typeof(int) }, null);
-                var getType = shader.GetType().GetMethod("GetPropertyType", MosaicReflect.InstanceFlags, null, new[] { typeof(int) }, null);
-                if (getCount != null && getName != null)
+                int shaderKey = GetObjectIdKey(shader, cache);
+                List<JSONNode> cachedProps;
+                if (!cache.ShaderPropCache.TryGetValue(shaderKey, out cachedProps))
                 {
-                    try
+                    var shaderType = shader.GetType();
+                    ShaderApiMethods api;
+                    if (!cache.ShaderApiCache.TryGetValue(shaderType, out api))
                     {
-                        int count = Convert.ToInt32(getCount.Invoke(shader, null), CultureInfo.InvariantCulture);
-                        usedShaderApi = count > 0;
-                        for (int i = 0; i < count; ++i)
+                        api = new ShaderApiMethods
                         {
-                            var propName = getName.Invoke(shader, new object[] { i }) as string;
-                            if (!MosaicNames.MatchesShaderProperty(propName) || !seen.Add(propName)) continue;
-                            var propType = getType == null ? "Float" : Convert.ToString(getType.Invoke(shader, new object[] { i }), CultureInfo.InvariantCulture);
-                            if (propType != null && (propType.IndexOf("Texture", StringComparison.OrdinalIgnoreCase) >= 0
-                                || propType.IndexOf("Color", StringComparison.OrdinalIgnoreCase) >= 0
-                                || propType.IndexOf("Vector", StringComparison.OrdinalIgnoreCase) >= 0))
-                                continue;
-                            TryAddFloatProp(mat, propName, propType ?? "Float", props);
-                        }
+                            GetCount = shaderType.GetMethod("GetPropertyCount", MosaicReflect.InstanceFlags, null, Type.EmptyTypes, null),
+                            GetName = shaderType.GetMethod("GetPropertyName", MosaicReflect.InstanceFlags, null, new[] { typeof(int) }, null),
+                            GetPropType = shaderType.GetMethod("GetPropertyType", MosaicReflect.InstanceFlags, null, new[] { typeof(int) }, null)
+                        };
+                        cache.ShaderApiCache[shaderType] = api;
                     }
-                    catch { usedShaderApi = false; }
+                    if (api.GetCount != null && api.GetName != null)
+                    {
+                        try
+                        {
+                            int count = Convert.ToInt32(api.GetCount.Invoke(shader, null), CultureInfo.InvariantCulture);
+                            if (count > 0)
+                            {
+                                cachedProps = new List<JSONNode>();
+                                var shaderSeen = new HashSet<string>(StringComparer.Ordinal);
+                                for (int i = 0; i < count; ++i)
+                                {
+                                    var propName = api.GetName.Invoke(shader, new object[] { i }) as string;
+                                    if (!MosaicNames.MatchesShaderProperty(propName) || !shaderSeen.Add(propName)) continue;
+                                    var propType = api.GetPropType == null ? "Float" : Convert.ToString(api.GetPropType.Invoke(shader, new object[] { i }), CultureInfo.InvariantCulture);
+                                    if (propType != null && (propType.IndexOf("Texture", StringComparison.OrdinalIgnoreCase) >= 0
+                                        || propType.IndexOf("Color", StringComparison.OrdinalIgnoreCase) >= 0
+                                        || propType.IndexOf("Vector", StringComparison.OrdinalIgnoreCase) >= 0))
+                                        continue;
+                                    cachedProps.Add(new JSONObject { ["name"] = propName, ["type"] = propType ?? "Float" });
+                                }
+                            }
+                        }
+                        catch { cachedProps = null; }
+                    }
+                    cache.ShaderPropCache[shaderKey] = cachedProps;
+                }
+
+                if (cachedProps != null)
+                {
+                    usedShaderApi = true;
+                    for (int i = 0; i < cachedProps.Count; ++i)
+                    {
+                        var entry = cachedProps[i];
+                        var propName = entry["name"].Value;
+                        if (seen.Add(propName))
+                            TryAddFloatProp(mat, propName, entry["type"].Value, props);
+                    }
                 }
             }
 
@@ -385,14 +479,23 @@ namespace UnityTools
             catch { }
         }
 
-        private static JSONArray FindMatchedKeywords(object mat)
+        private static JSONArray FindMatchedKeywords(object mat, InspectCache cache)
         {
             var matched = new JSONArray();
             try
             {
-                var kws = MosaicReflect.GetKeywords(mat);
-                for (int i = 0; i < kws.Count; ++i)
-                    if (MosaicNames.MatchesShaderKeyword(kws[i])) matched.Add(kws[i]);
+                int matKey = GetObjectIdKey(mat, cache);
+                List<string> cachedKws;
+                if (!cache.MaterialKwCache.TryGetValue(matKey, out cachedKws))
+                {
+                    cachedKws = new List<string>();
+                    var kws = MosaicReflect.GetKeywords(mat);
+                    for (int i = 0; i < kws.Count; ++i)
+                        if (MosaicNames.MatchesShaderKeyword(kws[i])) cachedKws.Add(kws[i]);
+                    cache.MaterialKwCache[matKey] = cachedKws;
+                }
+                for (int i = 0; i < cachedKws.Count; ++i)
+                    matched.Add(cachedKws[i]);
             }
             catch { }
             return matched;
@@ -424,27 +527,43 @@ namespace UnityTools
             cameraRows.Add(new ScoredRow { Score = score, Row = row });
         }
 
-        private static void InspectSwitchBehaviour(object mb, Type type, string query, MosaicHost host, List<ScoredRow> switchRows)
+        private static void InspectSwitchBehaviour(object mb, Type type, string query, MosaicHost host, InspectCache cache, List<ScoredRow> switchRows)
         {
             int typeScore = ScoreWithQuery(type.Name, query);
-            var members = TypeSearch.CollectHierarchyMembers(type, false);
+            List<MemberInfo> members;
+            if (!cache.SwitchTypeCache.TryGetValue(type, out members))
+            {
+                var rawMembers = TypeSearch.CollectHierarchyMembers(type, false);
+                members = new List<MemberInfo>();
+                for (int i = 0; i < rawMembers.Count; ++i)
+                {
+                    var member = rawMembers[i];
+                    if (host.IsField != null && !host.IsField(member)) continue;
+                    var field = member as FieldInfo;
+                    var prop = member as PropertyInfo;
+                    if (field == null && prop == null) continue;
+                    if (field != null && field.IsStatic) continue;
+                    if (prop != null && (prop.GetGetMethod(true) == null || prop.GetGetMethod(true).IsStatic)) continue;
+
+                    var memberType = field != null ? field.FieldType : prop.PropertyType;
+                    if (!IsSwitchValueType(memberType)) continue;
+                    var mName = member.Name ?? "";
+                    if (mName == "enabled" || (member.DeclaringType != null && !MosaicReflect.IsGameBehaviourType(member.DeclaringType))) continue;
+                    members.Add(member);
+                }
+                cache.SwitchTypeCache[type] = members;
+            }
+
+            if (members.Count == 0) return;
             var go = MosaicReflect.GetGameObject(mb);
 
             for (int i = 0; i < members.Count; ++i)
             {
                 var member = members[i];
-                if (host.IsField != null && !host.IsField(member)) continue;
                 var field = member as FieldInfo;
                 var prop = member as PropertyInfo;
-                if (field == null && prop == null) continue;
-                if (field != null && field.IsStatic) continue;
-                if (prop != null && (prop.GetGetMethod(true) == null || prop.GetGetMethod(true).IsStatic)) continue;
-
                 var memberType = field != null ? field.FieldType : prop.PropertyType;
-                if (!IsSwitchValueType(memberType)) continue;
-
                 var name = member.Name ?? "";
-                if (name == "enabled" || (member.DeclaringType != null && !MosaicReflect.IsGameBehaviourType(member.DeclaringType))) continue;
                 bool memberMatch = MosaicNames.MatchesSwitchMember(name)
                     || (!String.IsNullOrEmpty(query) && name.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0);
                 if (!memberMatch && !(typeScore >= 2 && memberType == typeof(bool))) continue;

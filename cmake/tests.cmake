@@ -64,7 +64,10 @@ add_executable(unityToolsApiUrlTests tests/test_api_url.cpp)
 target_link_libraries(unityToolsApiUrlTests PRIVATE unityTools_core Qt6::Test)
 add_test(NAME api_url COMMAND unityToolsApiUrlTests)
 
-add_executable(unityToolsLlmApiTests tests/test_llm_api.cpp)
+add_executable(unityToolsLlmApiTests
+    tests/test_llm_api.cpp
+    tests/test_llm_api_reasoning.cpp
+)
 target_link_libraries(unityToolsLlmApiTests PRIVATE unityTools_core Qt6::Test)
 add_test(NAME llm_api COMMAND unityToolsLlmApiTests)
 

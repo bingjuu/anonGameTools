@@ -45,6 +45,19 @@ QJsonObject openAiImageUrlPart(const ImageAttachment &att)
         {"image_url", QJsonObject{{"url", QStringLiteral("data:%1;base64,%2").arg(att.mime, att.base64)}, {"detail", QStringLiteral("high")}}}
     };
 }
+
+bool isLegacyAnthropicThinkingModel(const QString &model)
+{
+    static const char *const kLegacyTokens[] = {
+        "claude-3", "sonnet-4-0", "opus-4-0", "sonnet-4.0", "opus-4.0",
+        "sonnet-4-20", "opus-4-20", "sonnet-4@", "opus-4@", "opus-4-1",
+        "sonnet-4-5", "haiku-4-5", "opus-4-5",
+        "sonnet-4.5", "haiku-4.5", "opus-4.5"
+    };
+    for (const char *token : kLegacyTokens)
+        if (model.contains(QLatin1String(token), Qt::CaseInsensitive)) return true;
+    return false;
+}
 }
 
 namespace llm {
@@ -58,6 +71,16 @@ ApiFormat formatFromKey(const QString &key)
 }
 
 QString formatKey(ApiFormat f) { return FORMAT_KEYS[int(f)]; }
+
+QString normalizeReasoningEffort(const QString &raw)
+{
+    const QString norm = raw.trimmed().toLower();
+    if (norm == QLatin1String("off")) return QStringLiteral("none");
+    static const char *const kCanonical[] = {"none", "minimal", "low", "medium", "high", "xhigh", "max"};
+    for (const char *key : kCanonical)
+        if (norm == QLatin1String(key)) return norm;
+    return QStringLiteral("default");
+}
 
 QString defaultVersion(ApiFormat f) { return f == ApiFormat::Gemini ? "/v1beta" : "/v1"; }
 
@@ -95,8 +118,10 @@ void applyAuth(ApiFormat f, QNetworkRequest &request, const QString &key)
 }
 
 QJsonObject buildBody(ApiFormat f, const QString &model, const QString &system, const QJsonArray &messages,
-                      const QJsonArray &tools, std::optional<double> temperature, bool stream)
+                      const QJsonArray &tools, std::optional<double> temperature, bool stream,
+                      const QString &reasoningEffort)
 {
+    const QString effort = normalizeReasoningEffort(reasoningEffort);
     if (f == ApiFormat::Chat) {
         QJsonArray all;
         if (!system.isEmpty()) all.append(QJsonObject{{"role", "system"}, {"content", system}});
@@ -143,6 +168,7 @@ QJsonObject buildBody(ApiFormat f, const QString &model, const QString &system, 
         if (!tools.isEmpty()) body["tools"] = tools;
         if (temperature) body["temperature"] = *temperature;
         if (stream) body["stream"] = true;
+        if (effort != QLatin1String("default")) body["reasoning_effort"] = effort;
         return body;
     }
     // 工具：Chat 形状 {type,function:{name,description,parameters}} → 各格式声明
@@ -254,22 +280,94 @@ QJsonObject buildBody(ApiFormat f, const QString &model, const QString &system, 
         }
     }
     QJsonObject body;
+    bool omitTemperature = false;
     if (f == ApiFormat::Responses) {
         body = {{"model", model}, {"input", turns}};
         if (!system.isEmpty()) body["instructions"] = system;
         if (!declarations.isEmpty()) body["tools"] = declarations;
+        if (effort != QLatin1String("default")) body["reasoning"] = QJsonObject{{"effort", effort}};
     } else if (f == ApiFormat::Anthropic) {
-        body = {{"model", model}, {"max_tokens", 8192}, {"messages", turns}};   // max_tokens 必填（Ruling 14）
+        int maxTokens = 8192;
+        QJsonObject thinking;
+        std::optional<QString> outputEffort;
+        if (effort == QLatin1String("none")) {
+            thinking = QJsonObject{{"type", "disabled"}};
+        } else if (effort != QLatin1String("default")) {
+            omitTemperature = true;
+            const QString mappedEffort = effort == QLatin1String("minimal") ? QStringLiteral("low") : effort;
+            if (effort == QLatin1String("xhigh") || effort == QLatin1String("max")) maxTokens = 49152;
+            else if (effort == QLatin1String("high")) maxTokens = 32768;
+            else maxTokens = 16384;
+            if (isLegacyAnthropicThinkingModel(model)) {
+                int budget = 1024;
+                if (effort == QLatin1String("low")) budget = 2048;
+                else if (effort == QLatin1String("medium")) budget = 8192;
+                else if (effort == QLatin1String("high")) budget = 24576;
+                else if (effort == QLatin1String("xhigh") || effort == QLatin1String("max")) budget = 32768;
+                thinking = QJsonObject{{"type", "enabled"}, {"budget_tokens", budget}};
+                if (model.contains(QLatin1String("opus-4-5"), Qt::CaseInsensitive)
+                    || model.contains(QLatin1String("opus-4.5"), Qt::CaseInsensitive)) {
+                    outputEffort = (mappedEffort == QLatin1String("xhigh") || mappedEffort == QLatin1String("max"))
+                                       ? QStringLiteral("high")
+                                       : mappedEffort;
+                }
+            } else {
+                thinking = QJsonObject{{"type", "adaptive"}, {"display", "summarized"}};
+                const bool isClaude46 = model.contains(QLatin1String("-4-6"), Qt::CaseInsensitive)
+                                        || model.contains(QLatin1String("-4.6"), Qt::CaseInsensitive);
+                outputEffort = (isClaude46 && mappedEffort == QLatin1String("xhigh"))
+                                   ? QStringLiteral("high")
+                                   : mappedEffort;
+            }
+        }
+        body = {{"model", model}, {"max_tokens", maxTokens}, {"messages", turns}};   // max_tokens 必填（Ruling 14）
         if (!system.isEmpty()) body["system"] = system;
         if (!declarations.isEmpty()) body["tools"] = declarations;
+        if (!thinking.isEmpty()) body["thinking"] = thinking;
+        if (outputEffort) body["output_config"] = QJsonObject{{"effort", *outputEffort}};
     } else {
         body = {{"contents", turns}};   // 模型在 URL 里
         if (!system.isEmpty()) body["systemInstruction"] = QJsonObject{{"parts", QJsonArray{QJsonObject{{"text", system}}}}};
         if (!declarations.isEmpty()) body["tools"] = QJsonArray{QJsonObject{{"functionDeclarations", declarations}}};
-        if (temperature) body["generationConfig"] = QJsonObject{{"temperature", *temperature}};
+        QJsonObject genConfig;
+        if (temperature) genConfig["temperature"] = *temperature;
+        if (effort != QLatin1String("default")) {
+            QJsonObject thinking;
+            if (model.contains(QLatin1String("gemini-2.5"), Qt::CaseInsensitive)) {
+                int budget = model.contains(QLatin1String("pro"), Qt::CaseInsensitive) ? 128 : 0;
+                if (effort == QLatin1String("minimal")) budget = 1024;
+                else if (effort == QLatin1String("low")) budget = 2048;
+                else if (effort == QLatin1String("medium")) budget = 8192;
+                else if (effort != QLatin1String("none")) budget = 24576;
+                thinking["thinkingBudget"] = budget;
+            } else {
+                const bool isGemini3Flash = model.contains(QLatin1String("gemini-3-flash"), Qt::CaseInsensitive)
+                                            || model.contains(QLatin1String("gemini-3.0-flash"), Qt::CaseInsensitive)
+                                            || model.contains(QLatin1String("gemini-3.1-flash"), Qt::CaseInsensitive);
+                const bool isGemini3ProOnly = (model.contains(QLatin1String("gemini-3-pro"), Qt::CaseInsensitive)
+                                               || model.contains(QLatin1String("gemini-3.0-pro"), Qt::CaseInsensitive))
+                                              && !model.contains(QLatin1String("3.1-pro"), Qt::CaseInsensitive);
+                QString level = QStringLiteral("HIGH");
+                if (effort == QLatin1String("none") || effort == QLatin1String("minimal")) {
+                    level = isGemini3Flash ? QStringLiteral("MINIMAL") : QStringLiteral("LOW");
+                } else if (effort == QLatin1String("low")) {
+                    level = QStringLiteral("LOW");
+                } else if (effort == QLatin1String("medium")) {
+                    level = isGemini3ProOnly ? QStringLiteral("HIGH") : QStringLiteral("MEDIUM");
+                } else if ((effort == QLatin1String("xhigh") || effort == QLatin1String("max"))
+                           && (model.contains(QLatin1String("neon"), Qt::CaseInsensitive)
+                               || model.contains(QLatin1String("hydrogen"), Qt::CaseInsensitive))) {
+                    level = QStringLiteral("XHIGH");
+                }
+                thinking["thinkingLevel"] = level;
+            }
+            if (effort != QLatin1String("none")) thinking["includeThoughts"] = true;
+            genConfig["thinkingConfig"] = thinking;
+        }
+        if (!genConfig.isEmpty()) body["generationConfig"] = genConfig;
         return body;   // 流式由 URL 决定（streamGenerateContent?alt=sse）
     }
-    if (temperature) body["temperature"] = *temperature;
+    if (temperature && !omitTemperature) body["temperature"] = *temperature;
     if (stream) body["stream"] = true;
     return body;
 }

@@ -395,7 +395,8 @@ void MainWindow::buildWindow()
         if (key == "Settings/language") value = value.toVariant().toInt() == 1 ? QStringLiteral("中文") : QStringLiteral("English"); // AppConfig::language：1 = 中文
         if (key == "UI/is_dark") value = value.toVariant().toBool() ? t("深色", "Dark") : t("浅色", "Light");
         for (auto [name, combo] : {std::pair{"Settings/translation_source", m_translationSourceCombo},
-                                   std::pair{"Network/proxy_mode", m_proxyMode}, std::pair{"Network/proxy_type", m_proxyType}}) // 存值 → 下拉上的写法
+                                   std::pair{"Network/proxy_mode", m_proxyMode}, std::pair{"Network/proxy_type", m_proxyType},
+                                   std::pair{"Agent/reasoning_effort", m_agentReasoningCombo}}) // 存值 → 下拉上的写法
             if (const int row = combo->findData(value.toString()); key == name && row >= 0) value = combo->itemText(row);
         const QHash<QString, QWidget *> rows{
             {"Settings/translation_source", m_lblTranslationSource},
@@ -413,7 +414,8 @@ void MainWindow::buildWindow()
             {"Network/proxy_type", m_lblProxyType}, {"Network/proxy_address", m_lblProxyAddress},
             {"Agent/api_address", m_agentLabels[0]}, {"Agent/api_key", m_agentLabels[1]}, {"Agent/model", m_agentLabels[2]},
             {"Agent/context_window", m_agentLabels[3]}, {"Agent/temperature", m_agentLabels[4]}, {"Agent/timeout_ms", m_agentLabels[5]},
-            {"Agent/api_format", m_agentLabels[6]}, {"Agent/send_temperature", m_agentSendTemperature}, {"Agent/vision", m_agentVision}};
+            {"Agent/api_format", m_agentLabels[6]}, {"Agent/send_temperature", m_agentSendTemperature}, {"Agent/vision", m_agentVision},
+            {"Agent/reasoning_effort", m_lblAgentReasoning}};
         const QWidget *row = rows.value(key);
         const QString label = row ? row->property("text").toString() : QString();
         return label.isEmpty() || !key.startsWith("Agent/") ? label : QStringLiteral("AnonAgent · ") + label;
@@ -534,6 +536,7 @@ void MainWindow::wireLiveConfigPush()
     connect(m_agentTimeout, &QSpinBox::valueChanged, m_livePush, qOverload<>(&QTimer::start));
     connect(m_agentSendTemperature, &QCheckBox::toggled, m_livePush, qOverload<>(&QTimer::start));
     connect(m_agentVision, &QCheckBox::toggled, m_livePush, qOverload<>(&QTimer::start));
+    connect(m_agentReasoningCombo, &QComboBox::currentIndexChanged, m_livePush, qOverload<>(&QTimer::start));
 }
 
 void MainWindow::setSpeedHotkeys(bool enabled)

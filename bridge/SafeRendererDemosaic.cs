@@ -13,6 +13,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Runtime.CompilerServices;
@@ -68,6 +69,10 @@ namespace UnityTools
         private static ConditionalWeakTable<object, object> _cleanManagedRenderers = new ConditionalWeakTable<object, object>();
         private static int _cleanManagedCount;
         private static readonly Dictionary<TypePair, MethodInfo> _castMethodCache = new Dictionary<TypePair, MethodInfo>();
+        private const long FrameBudgetMs = 4;
+        private static List<object> _pendingScanRenderers;
+        private static int _scanCursor;
+        public static long FrameBudgetMsOverride = -1;
 
         public static float ScanIntervalSeconds = DefaultScanIntervalSeconds;
         public static ConfigFile Config { get { return _config; } }
@@ -75,12 +80,15 @@ namespace UnityTools
         public static int DisabledCount { get { return _disabledCount; } }
         public static int CleanRendererCacheCount { get { return _cleanRendererPtrs.Count + _cleanManagedCount; } }
         public static string[] ActiveKeywords { get { return _keywords; } }
+        public static bool HasPendingSlicedScan { get { return _pendingScanRenderers != null && _scanCursor < _pendingScanRenderers.Count; } }
 
         private static void ClearCleanRenderers()
         {
             _cleanRendererPtrs.Clear();
             _cleanManagedRenderers = new ConditionalWeakTable<object, object>();
             _cleanManagedCount = 0;
+            _pendingScanRenderers = null;
+            _scanCursor = 0;
         }
 
         private static bool IsCleanRenderer(object renderer, long nativePtr)
@@ -128,6 +136,7 @@ namespace UnityTools
             ClearCleanRenderers();
             _castMethodCache.Clear();
             ScanIntervalSeconds = DefaultScanIntervalSeconds;
+            FrameBudgetMsOverride = -1;
         }
 
         public static void Install(Action<string> log, string configPathOverride = null, RuntimeEnv envOverride = null)
@@ -200,25 +209,66 @@ namespace UnityTools
                 _nextScanTime = realtimeSinceStartup;
             _lastTickTime = realtimeSinceStartup;
 
+            if (HasPendingSlicedScan)
+            {
+                ScanNow(true);
+                return;
+            }
+
             if (!_sceneDirty && realtimeSinceStartup < _nextScanTime) return;
             _sceneDirty = false;
             var interval = ScanIntervalSeconds > 0.05f ? ScanIntervalSeconds : DefaultScanIntervalSeconds;
             _nextScanTime = realtimeSinceStartup + interval;
-            ScanNow();
+            ScanNow(true);
         }
 
         public static int ScanNow()
         {
-            if (!_enabled || _keywords == null || _keywords.Length == 0 || _activeEnv == null) return 0;
+            return ScanNow(false);
+        }
+
+        public static int ScanNow(bool budgetSliced)
+        {
+            if (!_enabled || _keywords == null || _keywords.Length == 0 || _activeEnv == null)
+            {
+                _pendingScanRenderers = null;
+                _scanCursor = 0;
+                return 0;
+            }
 
             int disabled = 0;
             try
             {
-                var renderers = EnumerateRenderers(_activeEnv);
-                if (renderers == null) return 0;
-
-                foreach (var renderer in renderers)
+                if (!budgetSliced || !HasPendingSlicedScan)
                 {
+                    var renderers = EnumerateRenderers(_activeEnv);
+                    if (renderers == null)
+                    {
+                        _pendingScanRenderers = null;
+                        _scanCursor = 0;
+                        return 0;
+                    }
+                    var list = renderers as List<object>;
+                    if (list == null)
+                    {
+                        list = new List<object>();
+                        foreach (var item in renderers) list.Add(item);
+                    }
+                    _pendingScanRenderers = list;
+                    _scanCursor = 0;
+                }
+
+                var clock = budgetSliced ? Stopwatch.StartNew() : null;
+                long budgetMs = FrameBudgetMsOverride >= 0 ? FrameBudgetMsOverride : FrameBudgetMs;
+                int processedInSlice = 0;
+
+                while (_scanCursor < _pendingScanRenderers.Count)
+                {
+                    if (budgetSliced && processedInSlice > 0 && clock.ElapsedMilliseconds >= budgetMs)
+                        return disabled;
+
+                    var renderer = _pendingScanRenderers[_scanCursor++];
+                    ++processedInSlice;
                     try
                     {
                         if (FontFallback.IsUnityNull(renderer)) continue;
@@ -251,9 +301,14 @@ namespace UnityTools
                         // Isolate single stripped/broken renderer from aborting the rest of the scan.
                     }
                 }
+
+                _pendingScanRenderers = null;
+                _scanCursor = 0;
             }
             catch (Exception error)
             {
+                _pendingScanRenderers = null;
+                _scanCursor = 0;
                 SafeLog(_activeLog, "[SafeRendererDemosaic] Scan failed: " + Unwrap(error).Message);
             }
             return disabled;

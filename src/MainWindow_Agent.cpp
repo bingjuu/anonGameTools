@@ -25,7 +25,8 @@ void MainWindow::applyAgentConfig(const AppConfig &config)
 {
     m_agentPage->setAgentConfiguration(config.agent_api_address, config.agent_api_key, config.agent_model,
         config.agent_context_window, config.agent_temperature, config.agent_timeout_ms, config.agent_send_temperature,
-        llm::formatFromKey(config.agent_api_format), config.stream_enabled, config.agent_vision);
+        llm::formatFromKey(config.agent_api_format), config.stream_enabled, config.agent_vision,
+        config.agent_reasoning_effort);
 }
 
 // —— Agent 应用工具的宿主：状态与执行都走界面上已有的同一条路径 ——

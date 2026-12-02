@@ -105,32 +105,67 @@ void UnityAgentController::nextTool()
     if (name == "capture_game_screenshot") {
         const int rawMaxWidth = m_arguments.value(QStringLiteral("maxWidth")).toInt(1024);
         const int maxWidth = rawMaxWidth > 0 ? rawMaxWidth : 1024;
-        const CapturedFrame frame = m_screenCapturer
-            ? m_screenCapturer(m_session.pid, maxWidth, 75)
-            : captureGameWindowByPid(m_session.pid, maxWidth, 75);
-        if (!frame.ok) {
-            QJsonObject extra;
-            if (!frame.hint.isEmpty()) extra[QStringLiteral("hint")] = frame.hint;
-            if (!frame.windowTitle.isEmpty()) extra[QStringLiteral("windowTitle")] = frame.windowTitle;
-            toolError(frame.error.isEmpty() ? QStringLiteral("screenshot-failed") : frame.error, QStringLiteral("not-executed"), extra);
-            return;
-        }
-        if (!m_evidence.contains(QStringLiteral("target"))) m_evidence[QStringLiteral("state")] = QStringLiteral("read");
-        const QJsonObject meta{
-            {"ok", true},
-            {"width", frame.width},
-            {"height", frame.height},
-            {"origWidth", frame.origWidth},
-            {"origHeight", frame.origHeight},
-            {"windowTitle", frame.windowTitle},
-            {"method", frame.method},
-            {"bytes", int(frame.jpegBytes.size())}
-        };
-        const QJsonObject image{
-            {"mime", QStringLiteral("image/jpeg")},
-            {"base64", QString::fromLatin1(frame.jpegBytes.toBase64())}
-        };
-        completeTool(meta, false, image);
+        const qint64 pid = m_session.pid;
+        const ScreenCapturer capturer = m_screenCapturer;
+        const quint64 generation = m_generation;
+        m_stage = QStringLiteral("screenshot");
+        setState(QStringLiteral("reading"));
+
+        auto *watcher = new QFutureWatcher<QJsonObject>(this);
+        m_screenshotWatchers.append(watcher);
+        QPointer<UnityAgentController> self(this);
+        connect(watcher, &QFutureWatcher<QJsonObject>::finished, this, [self, watcher, generation]() {
+            if (!self) return;
+            self->m_screenshotWatchers.removeAll(QPointer<QFutureWatcher<QJsonObject>>(watcher));
+            const QJsonObject payload = watcher->result();
+            watcher->deleteLater();
+            if (generation != self->m_generation || !self->active()) return;
+            if (!payload.value(QStringLiteral("ok")).toBool()) {
+                QJsonObject extra;
+                const QString hint = payload.value(QStringLiteral("hint")).toString();
+                const QString title = payload.value(QStringLiteral("windowTitle")).toString();
+                if (!hint.isEmpty()) extra[QStringLiteral("hint")] = hint;
+                if (!title.isEmpty()) extra[QStringLiteral("windowTitle")] = title;
+                const QString err = payload.value(QStringLiteral("error")).toString();
+                self->toolError(err.isEmpty() ? QStringLiteral("screenshot-failed") : err, QStringLiteral("not-executed"), extra);
+                return;
+            }
+            if (!self->m_evidence.contains(QStringLiteral("target"))) self->m_evidence[QStringLiteral("state")] = QStringLiteral("read");
+            self->completeTool(payload.value(QStringLiteral("meta")).toObject(), false, payload.value(QStringLiteral("image")).toObject());
+        });
+
+        watcher->setFuture(QtConcurrent::run([capturer, pid, maxWidth]() -> QJsonObject {
+            const CapturedFrame frame = capturer
+                ? capturer(pid, maxWidth, 75)
+                : captureGameWindowByPid(pid, maxWidth, 75);
+            if (!frame.ok) {
+                return QJsonObject{
+                    {QStringLiteral("ok"), false},
+                    {QStringLiteral("error"), frame.error},
+                    {QStringLiteral("hint"), frame.hint},
+                    {QStringLiteral("windowTitle"), frame.windowTitle}
+                };
+            }
+            const QJsonObject meta{
+                {QStringLiteral("ok"), true},
+                {QStringLiteral("width"), frame.width},
+                {QStringLiteral("height"), frame.height},
+                {QStringLiteral("origWidth"), frame.origWidth},
+                {QStringLiteral("origHeight"), frame.origHeight},
+                {QStringLiteral("windowTitle"), frame.windowTitle},
+                {QStringLiteral("method"), frame.method},
+                {QStringLiteral("bytes"), int(frame.jpegBytes.size())}
+            };
+            const QJsonObject image{
+                {QStringLiteral("mime"), QStringLiteral("image/jpeg")},
+                {QStringLiteral("base64"), QString::fromLatin1(frame.jpegBytes.toBase64())}
+            };
+            return QJsonObject{
+                {QStringLiteral("ok"), true},
+                {QStringLiteral("meta"), meta},
+                {QStringLiteral("image"), image}
+            };
+        }));
         return;
     }
     if (name == "read_run_log") {

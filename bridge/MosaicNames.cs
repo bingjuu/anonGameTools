@@ -50,6 +50,24 @@ namespace UnityTools
             "pixelsnap", "screenparams", "texelsize"
         };
 
+        // 标准引擎后处理 / 内置 URP / 常规模糊着色器排除表，避免将抗锯齿或 UI 模糊误报为马赛克
+        private static readonly string[] EnginePostProcessExclusions =
+        {
+            "SubpixelMorphologicalAntialiasing",
+            "SeparableBlur",
+            "GaussianBlur",
+            "Hidden/Universal Render Pipeline/",
+            "Universal Render Pipeline/"
+        };
+
+        public static bool IsExcludedEngineName(string name)
+        {
+            if (String.IsNullOrEmpty(name)) return false;
+            for (int i = 0; i < EnginePostProcessExclusions.Length; ++i)
+                if (name.IndexOf(EnginePostProcessExclusions[i], StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            return false;
+        }
+
         public static bool Matches(string name)
         {
             return MatchScore(name) >= 3;
@@ -60,6 +78,7 @@ namespace UnityTools
             if (String.IsNullOrEmpty(name)) return 0;
             for (int i = 0; i < StrongNeedles.Length; ++i)
                 if (name.IndexOf(StrongNeedles[i], StringComparison.OrdinalIgnoreCase) >= 0) return 3;
+            if (IsExcludedEngineName(name)) return 0;
             for (int i = 0; i < MediumNeedles.Length; ++i)
                 if (name.IndexOf(MediumNeedles[i], StringComparison.OrdinalIgnoreCase) >= 0) return 2;
             for (int i = 0; i < WeakNeedles.Length; ++i)

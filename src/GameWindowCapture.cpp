@@ -99,7 +99,7 @@ bool hasNonBlackPixels(const void *bits, int width, int height)
     if (!bits || width <= 0 || height <= 0) return false;
     const auto *pixels = static_cast<const quint32 *>(bits);
     const qint64 count = qint64(width) * qint64(height);
-    for (qint64 i = 0; i < count; ++i) {
+    for (qint64 i = 0; i < count; i += 5) {
         if ((pixels[i] & 0x00FFFFFFu) != 0u) return true;
     }
     return false;
@@ -184,41 +184,51 @@ CapturedFrame captureGameWindowByPid(qint64 pid, int maxWidth, int jpegQuality)
         frame.hint = QStringLiteral("Failed to select the DIB bitmap into the memory device context.");
         return frame;
     }
-    std::memset(bits, 0, size_t(origWidth) * size_t(origHeight) * 4);
-
+    const size_t bufBytes = size_t(origWidth) * size_t(origHeight) * 4;
     bool captured = false;
     bool anySucceeded = false;
+    bool dirtyBits = false;
     QString method;
 
-    if (PrintWindow(hwnd, memDc.dc, PW_CLIENTONLY | PW_RENDERFULLCONTENT)) {
-        GdiFlush();
-        anySucceeded = true;
-        method = QStringLiteral("PrintWindow(PW_RENDERFULLCONTENT)");
-        if (hasNonBlackPixels(bits, origWidth, origHeight)) captured = true;
-    }
-    if (!captured) {
-        std::memset(bits, 0, size_t(origWidth) * size_t(origHeight) * 4);
-        if (PrintWindow(hwnd, memDc.dc, PW_CLIENTONLY)) {
+    // Probe responsiveness before PrintWindow so a stalled DirectX/Unity window never deadlocks us.
+    DWORD_PTR msgResult = 0;
+    const bool windowResponsive = SendMessageTimeoutW(
+        hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 200, &msgResult) != 0;
+
+    if (windowResponsive) {
+        if (PrintWindow(hwnd, memDc.dc, PW_CLIENTONLY | PW_RENDERFULLCONTENT)) {
             GdiFlush();
-            if (!anySucceeded) method = QStringLiteral("PrintWindow");
+            dirtyBits = true;
             anySucceeded = true;
-            if (hasNonBlackPixels(bits, origWidth, origHeight)) {
-                captured = true;
-                method = QStringLiteral("PrintWindow");
-            }
+            method = QStringLiteral("PrintWindow(PW_RENDERFULLCONTENT)");
+            if (hasNonBlackPixels(bits, origWidth, origHeight)) captured = true;
         }
-    }
-    if (!captured) {
-        ScopedReleaseDC winDc{hwnd, GetDC(hwnd)};
-        if (winDc.dc) {
-            std::memset(bits, 0, size_t(origWidth) * size_t(origHeight) * 4);
-            if (BitBlt(memDc.dc, 0, 0, origWidth, origHeight, winDc.dc, 0, 0, SRCCOPY)) {
+        if (!captured) {
+            if (dirtyBits) { std::memset(bits, 0, bufBytes); dirtyBits = false; }
+            if (PrintWindow(hwnd, memDc.dc, PW_CLIENTONLY)) {
                 GdiFlush();
-                if (!anySucceeded) method = QStringLiteral("BitBlt(window)");
+                dirtyBits = true;
+                if (!anySucceeded) method = QStringLiteral("PrintWindow");
                 anySucceeded = true;
                 if (hasNonBlackPixels(bits, origWidth, origHeight)) {
                     captured = true;
-                    method = QStringLiteral("BitBlt(window)");
+                    method = QStringLiteral("PrintWindow");
+                }
+            }
+        }
+        if (!captured) {
+            ScopedReleaseDC winDc{hwnd, GetDC(hwnd)};
+            if (winDc.dc) {
+                if (dirtyBits) { std::memset(bits, 0, bufBytes); dirtyBits = false; }
+                if (BitBlt(memDc.dc, 0, 0, origWidth, origHeight, winDc.dc, 0, 0, SRCCOPY)) {
+                    GdiFlush();
+                    dirtyBits = true;
+                    if (!anySucceeded) method = QStringLiteral("BitBlt(window)");
+                    anySucceeded = true;
+                    if (hasNonBlackPixels(bits, origWidth, origHeight)) {
+                        captured = true;
+                        method = QStringLiteral("BitBlt(window)");
+                    }
                 }
             }
         }
@@ -231,7 +241,7 @@ CapturedFrame captureGameWindowByPid(qint64 pid, int maxWidth, int jpegQuality)
             const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
             const int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
             if (pt.x < vx + vw && pt.x + origWidth > vx && pt.y < vy + vh && pt.y + origHeight > vy) {
-                std::memset(bits, 0, size_t(origWidth) * size_t(origHeight) * 4);
+                if (dirtyBits) { std::memset(bits, 0, bufBytes); dirtyBits = false; }
                 if (BitBlt(memDc.dc, 0, 0, origWidth, origHeight, screenDc.dc, pt.x, pt.y, SRCCOPY)) {
                     GdiFlush();
                     if (!anySucceeded) method = QStringLiteral("BitBlt(screen)");

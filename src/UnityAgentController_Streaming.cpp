@@ -2,14 +2,14 @@
 
 using namespace unity_agent_detail;
 
-QNetworkReply *UnityAgentController::postModel(const QJsonArray &messages, const QJsonArray &tools, bool stream)
+QNetworkReply *UnityAgentController::postModel(const QJsonArray &messages, const QJsonArray &tools, bool stream, const QString &reasoningEffort)
 {
     const auto format = m_turnSettings.format;
     QNetworkRequest request{llm::endpointUrl(format, m_turnSettings.address, m_turnSettings.model, stream)};
     request.setTransferTimeout(m_turnSettings.timeoutMs);
     llm::applyAuth(format, request, m_turnSettings.key);
     auto payload = llm::buildBody(format, m_turnSettings.model, m_system, messages, tools,
-        m_turnSettings.sendTemperature ? std::optional<double>(m_turnSettings.temperature) : std::nullopt, stream);
+        m_turnSettings.sendTemperature ? std::optional<double>(m_turnSettings.temperature) : std::nullopt, stream, reasoningEffort);
     // tool_choice 只发 Chat/Responses 的 auto；Anthropic 不发（any/tool 在 Opus/Sonnet 5.5 上 400），Gemini 无此字段
     if (!tools.isEmpty() && (format == llm::ApiFormat::Chat || format == llm::ApiFormat::Responses)) payload["tool_choice"] = "auto";
     m_modelReply = m_network.post(request, QJsonDocument(payload).toJson(QJsonDocument::Compact));
@@ -84,7 +84,7 @@ void UnityAgentController::sendModelRequest()
     setState("planning");
     const auto format = m_turnSettings.format; const bool stream = m_turnSettings.stream;
     const auto tools = toolDefinitions();
-    auto *reply = postModel(m_messages, tools, stream);
+    auto *reply = postModel(m_messages, tools, stream, m_turnReasoningEffort);
     const int toolsHeur = agentctx::heur(tools);
     m_stream = llm::SseAccumulator(format); m_streamText.clear();
     if (stream) {
@@ -259,11 +259,52 @@ void UnityAgentController::completeTool(const QJsonObject &result, bool isError,
     if (!image.isEmpty()) toolMessage[QStringLiteral("_image")] = image;
     if (isError) toolMessage["is_error"] = true;   // Anthropic tool_result.is_error / Gemini response.error；Chat/Responses 由 buildBody 去掉
     else { m_repeatError.clear(); m_repeatErrorRounds = 0; }   // 熔断只数连续错误轮：任何成功的工具调用都清零
+    const auto isDemosaicActionEmpty = [&]() -> bool {
+        if (name != "run_demosaic_action") return false;
+        const QJsonArray output = result.value("output").toArray();
+        if (output.isEmpty()) return true;
+        static const QRegularExpression kZeroResultLine(
+            QStringLiteral(R"(\b0\s+(?:candidates|switches)\b)"), QRegularExpression::CaseInsensitiveOption);
+        for (const QJsonValue &v : output) {
+            const QString line = v.toString().trimmed();
+            if (line.isEmpty()) continue;
+            if (line.contains(kZeroResultLine)
+                || line.contains(QStringLiteral("no candidates"), Qt::CaseInsensitive)
+                || line.contains(QStringLiteral("no mosaic switches"), Qt::CaseInsensitive)
+                || line.contains(QStringLiteral("nothing found"), Qt::CaseInsensitive)) {
+                continue;
+            }
+            return false;
+        }
+        return true;
+    };
+    const auto isDemosaicInspectEmpty = [&]() -> bool {
+        if (name != "inspect_demosaic_scene") return false;
+        if (result.contains(QStringLiteral("strongCount")))
+            return result.value(QStringLiteral("strongCount")).toInt(0) == 0;
+        const bool listsEmpty = result.value(QStringLiteral("renderers")).toArray().isEmpty()
+            && result.value(QStringLiteral("cameraEffects")).toArray().isEmpty()
+            && result.value(QStringLiteral("switches")).toArray().isEmpty();
+        if (!listsEmpty) return false;
+        for (const QJsonValue &v : result.value(QStringLiteral("log")).toArray()) {
+            const QString line = v.toString();
+            if (line.contains(QStringLiteral("Removing mozaic"), Qt::CaseInsensitive)
+                || line.contains(QStringLiteral("Disabling"), Qt::CaseInsensitive)
+                || line.contains(QStringLiteral("Replacing shared material"), Qt::CaseInsensitive))
+                return false;
+        }
+        return true;
+    };
+    const bool passiveObservation = (name == "capture_game_screenshot");
     // round8 Task A：错误、空搜索、本任务出现过的同一「工具+参数+结果」= 无进展；其余都是进展
     const bool empty = isError || (name == "search_types" && result.value("total").toInt(-1) == 0)
         || ((name == "find_objects" || name == "search_values" || name == "find_game_stat") && result.value("candidates").toArray().isEmpty()
             && result.value("playerPrefs").toObject().value("entries").toArray().isEmpty()
             && result.value("uiMatches").toArray().isEmpty())
+        || isDemosaicInspectEmpty()
+        || (name == "find_mosaic_candidates"
+            && (result.value("total").toInt(-1) == 0 || result.value("candidates").toArray().isEmpty()))
+        || isDemosaicActionEmpty()
         || (name == "inspect_game_progression"
             && m_turnBackend == ActiveBackend::Unity
             && result.value("playData").toArray().isEmpty()
@@ -281,7 +322,7 @@ void UnityAgentController::completeTool(const QJsonObject &result, bool isError,
             && m_arguments.value("action").toString() != "reset"
             && result.value("totalHits").toInteger(-1) == 0);
     const auto seen = m_seenResults.size();
-    if (!empty) m_seenResults.insert(qHash(confirmationKey(name, m_arguments) + toolMessage.value("content").toString()));
+    if (!empty && !passiveObservation) m_seenResults.insert(qHash(confirmationKey(name, m_arguments) + toolMessage.value("content").toString()));
     m_roundProgress |= m_seenResults.size() > seen;
     m_messages.append(toolMessage);
     if (!image.isEmpty()) agentctx::stripExcessImages(m_messages, 2);

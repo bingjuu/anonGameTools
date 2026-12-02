@@ -186,6 +186,7 @@ AppConfig MainWindow::getUiConfig() const
     config.agent_timeout_ms = m_agentTimeout->value();
     config.agent_send_temperature = m_agentSendTemperature->isChecked();
     config.agent_vision = m_agentVision->isChecked();
+    config.agent_reasoning_effort = m_agentReasoningCombo->currentData().toString();
     // 界面与网络
     config.language = m_currentLang;
     config.is_dark = m_isDarkTheme;
@@ -280,6 +281,8 @@ void MainWindow::showConfig(const AppConfig &config)
     m_agentTimeout->setValue(config.agent_timeout_ms);
     m_agentSendTemperature->setChecked(config.agent_send_temperature);
     m_agentVision->setChecked(config.agent_vision);
+    const int reasoningIdx = m_agentReasoningCombo->findData(llm::normalizeReasoningEffort(config.agent_reasoning_effort));
+    m_agentReasoningCombo->setCurrentIndex(reasoningIdx >= 0 ? reasoningIdx : 0);
     {
         const QSignalBlocker modeQuiet(m_proxyMode), typeQuiet(m_proxyType); // 三项填完只应用一次
         const int mode = m_proxyMode->findData(config.proxy_mode);

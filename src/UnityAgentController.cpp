@@ -170,6 +170,15 @@ void UnityAgentController::shutdownSync()
         }
     }
     m_memAnalyzeCancel.reset();
+    for (const auto &watcher : std::as_const(m_screenshotWatchers)) {
+        if (!watcher) continue;
+        disconnect(watcher, nullptr, this, nullptr);
+        if (watcher->isRunning()) {
+            watcher->waitForFinished();
+        }
+        watcher->deleteLater();
+    }
+    m_screenshotWatchers.clear();
 }
 
 bool UnityAgentController::configure(const QString &address, const QString &key, const QString &model,
@@ -180,6 +189,11 @@ bool UnityAgentController::configure(const QString &address, const QString &key,
     m_settings = {address.trimmed(), key, model.trimmed(), contextWindow, temperature, qMax(0, timeoutMs), sendTemperature, format, stream, vision};
     if (switched) { m_compactionFailures = 0; m_autoCompaction = true; }   // 换了服务商 / 模型：整理熔断重新开始（历史在下次 start 时丢弃）
     return switched;
+}
+
+void UnityAgentController::setReasoningEffort(const QString &reasoningEffort)
+{
+    m_reasoningEffort = llm::normalizeReasoningEffort(reasoningEffort);
 }
 
 void UnityAgentController::bindClient(CheatBridgeClient *client, const QJsonObject &capabilities)
