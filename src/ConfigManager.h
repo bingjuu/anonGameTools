@@ -19,6 +19,7 @@ struct AppConfig
 
     // [LocalModel] 内置本地翻译模型
     QString local_model_path;         // 空 = 默认内置 4B 模型
+    QString local_vlm_model_path;     // 空 = 默认内置 VLM 预设 (PaddleOCR-VL-1.5.gguf)
     int local_model_port = 8080;      // 本地 llama-server 监听端口
     bool local_model_gpu = true;      // 是否启用 Vulkan GPU 加速
     bool local_model_auto_start = true; // 启动游戏且启用翻译时自动拉起

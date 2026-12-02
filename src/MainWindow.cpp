@@ -124,6 +124,8 @@ MainWindow::MainWindow(QWidget *owner)
     m_localModel = new LocalModelServer(this);
     if (server && m_localModel)
         server->setLocalModelApiKeyProvider(m_localModel->apiKeyProvider());
+    m_localVlmModel = new LocalModelServer(this);
+    m_localVlmModel->setPortOverride(LocalModelServer::defaultVlmPort(AppConfig{}));
     m_memCheat = new MemoryCheatEngine(this);
     m_webCdpBridge = new WebCdpBridge(this);
     connect(m_webCdpBridge, &WebCdpBridge::logMessage, this, [](const QString &msg) {
@@ -235,6 +237,29 @@ MainWindow::MainWindow(QWidget *owner)
         m_localDownloadTotal = total;
         refreshLocalModelUi();
     });
+    connect(m_localVlmModel, &LocalModelServer::logLine, this, [](const QString &line) {
+        LogManager::instance().addLog(line.toHtmlEscaped());
+    });
+    connect(m_localVlmModel, &LocalModelServer::stateChanged, this, [this](LocalModelServer::State state, const QString &detailZh, const QString &detailEn) {
+        m_vlmStatusDetailZh = detailZh;
+        m_vlmStatusDetailEn = detailEn;
+        if (state != LocalModelServer::State::Downloading) {
+            m_vlmDownloadStage.clear();
+            m_vlmDownloadReceived = 0;
+            m_vlmDownloadTotal = -1;
+        }
+        if (state == LocalModelServer::State::Starting || state == LocalModelServer::State::Running
+            || state == LocalModelServer::State::Error) {
+            refreshVlmModelList();
+        }
+        refreshVlmModelUi();
+    });
+    connect(m_localVlmModel, &LocalModelServer::downloadProgress, this, [this](const QString &stage, qint64 received, qint64 total) {
+        m_vlmDownloadStage = stage;
+        m_vlmDownloadReceived = received;
+        m_vlmDownloadTotal = total;
+        refreshVlmModelUi();
+    });
 
     buildWindow();
     wireAddressMemory();
@@ -293,6 +318,7 @@ MainWindow::~MainWindow()
     }
     if (m_mtoolStore) m_mtoolStore->flushRecordingSync();
     if (m_localModel) m_localModel->stopSync(3000);
+    if (m_localVlmModel) m_localVlmModel->stopSync(3000);
 }
 
 QString MainWindow::t(const char *chinese, const char *english) const
@@ -373,7 +399,8 @@ void MainWindow::buildWindow()
             if (const int row = combo->findData(value.toString()); key == name && row >= 0) value = combo->itemText(row);
         const QHash<QString, QWidget *> rows{
             {"Settings/translation_source", m_lblTranslationSource},
-            {"LocalModel/model_path", m_lblLocalModelFile}, {"LocalModel/port", m_lblLocalPort},
+            {"LocalModel/model_path", m_lblLocalModelFile}, {"LocalModel/vlm_model_path", m_lblVlmModelFile},
+            {"LocalModel/port", m_lblLocalPort},
             {"LocalModel/gpu_enabled", m_localGpuSwitch}, {"LocalModel/auto_start_on_launch", m_localAutoStartSwitch},
             {"Settings/api_address", lblApiAddr}, {"Settings/api_key", lblApiKey}, {"Settings/model_name", lblModel}, {"Settings/api_format", lblApiFormat},
             {"Settings/port", lblPort}, {"Settings/temperature", lblTemp}, {"Settings/context_num", lblCtx}, {"Settings/max_retries", lblRetry},
@@ -480,6 +507,11 @@ void MainWindow::wireLiveConfigPush()
     });
     connect(m_translationSourceCombo, &QComboBox::currentIndexChanged, m_livePush, qOverload<>(&QTimer::start));
     connect(m_localPortSpin, &QSpinBox::valueChanged, m_livePush, qOverload<>(&QTimer::start));
+    connect(m_localPortSpin, &QSpinBox::valueChanged, this, [this](int) {
+        if (m_localVlmModel && !m_localVlmModel->isRunning()) {
+            m_localVlmModel->setPortOverride(LocalModelServer::defaultVlmPort(getUiConfig()));
+        }
+    });
     connect(m_localGpuSwitch, &QCheckBox::toggled, m_livePush, qOverload<>(&QTimer::start));
     connect(m_localAutoStartSwitch, &QCheckBox::toggled, m_livePush, qOverload<>(&QTimer::start));
     connect(apiAddressCombo, &QComboBox::currentTextChanged, m_livePush, qOverload<>(&QTimer::start));
@@ -549,6 +581,7 @@ void MainWindow::closeEvent(QCloseEvent *close)
     if (m_agentPage) m_agentPage->controller().shutdownSync();
     if (m_memCheat) m_memCheat->detach();
     if (m_localModel) m_localModel->stopSync(3000);
+    if (m_localVlmModel) m_localVlmModel->stopSync(3000);
     // 桥每帧重套倍率：退出前必须把游戏恢复 1× 并撤销方法钩子。同步等这两条回包（共用上限 1500ms），发后不管的请求会随事件循环结束被丢弃
     if (m_cheatCenter && m_cheatCenter->isSessionConnected()) {
         auto *client = m_cheatCenter->client();

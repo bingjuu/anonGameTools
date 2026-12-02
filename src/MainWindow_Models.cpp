@@ -1,5 +1,8 @@
 #include "MainWindow.h"
 #include "MainWindowInternal.h"
+#include "CardGroup.h"
+#include "CollapsibleSection.h"
+#include "GameLauncherWidget.h"
 #include "SwitchCheckBox.h"
 #include "Theme.h"
 #include "ThemeOverlays.h"
@@ -7,12 +10,14 @@
 #include <optional>
 #include <QDesktopServices>
 #include <QDir>
+#include <QHBoxLayout>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QSignalBlocker>
 #include <QUrl>
+#include <QVBoxLayout>
 
 using namespace mainwindow_detail;
 
@@ -256,6 +261,300 @@ void MainWindow::onLocalModelOpenDirClicked()
 {
     if (!m_localModel) return;
     const QString dir = m_localModel->modelsDir();
+    QDir().mkpath(dir);
+    QDesktopServices::openUrl(QUrl::fromLocalFile(dir));
+}
+
+void MainWindow::buildVlmSettingsCard(QVBoxLayout *groups)
+{
+    if (!groups || !m_translationSettings) return;
+    QWidget *parentWidget = m_translationSettings->content();
+
+    auto makePlainBtn = [this](QPushButton *&btn, const char *objName) {
+        btn = new QPushButton(this);
+        btn->setObjectName(QString::fromLatin1(objName));
+        btn->setProperty("variant", "plain");
+        return btn;
+    };
+
+    m_lblVlmStatus = new QLabel(this);
+    m_lblVlmModelFile = new QLabel(this);
+    m_lblVlmWorkshop = new QLabel(this);
+    m_lblVlmWorkshop->setWordWrap(true);
+
+    m_vlmStatusLabel = new QLabel(this);
+    m_vlmStatusLabel->setObjectName(QStringLiteral("localVlmStatusLabel"));
+    m_vlmStatusLabel->setWordWrap(true);
+    m_vlmStatusLabel->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    m_vlmStatusLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    makePlainBtn(m_vlmActionBtn, "localVlmActionBtn");
+    m_vlmActionBtn->setProperty("flushRight", true);
+    connect(m_vlmActionBtn, &QPushButton::clicked, this, &MainWindow::onVlmModelActionClicked);
+    auto *vlmStatusRow = new QWidget(this);
+    vlmStatusRow->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    auto *vlmStatusLayout = new QHBoxLayout(vlmStatusRow);
+    vlmStatusLayout->setContentsMargins(QMargins());
+    vlmStatusLayout->setSpacing(5);
+    vlmStatusLayout->addWidget(m_vlmStatusLabel, 1);
+    vlmStatusLayout->addWidget(m_vlmActionBtn, 0);
+
+    m_vlmModelCombo = new QComboBox(this);
+    m_vlmModelCombo->setObjectName(QStringLiteral("localVlmModelCombo"));
+    m_vlmModelCombo->setEditable(false);
+    m_vlmModelCombo->setMinimumHeight(28);
+    m_vlmModelCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_vlmModelCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    m_vlmModelCombo->setMinimumWidth(100);
+    connect(m_vlmModelCombo, &QComboBox::currentIndexChanged, this, &MainWindow::onVlmModelSelected);
+    makePlainBtn(m_vlmRefreshBtn, "localVlmRefreshBtn");
+    connect(m_vlmRefreshBtn, &QPushButton::clicked, this, &MainWindow::onVlmModelRefreshClicked);
+    makePlainBtn(m_vlmOpenDirBtn, "localVlmOpenDirBtn");
+    m_vlmOpenDirBtn->setProperty("flushRight", true);
+    connect(m_vlmOpenDirBtn, &QPushButton::clicked, this, &MainWindow::onVlmModelOpenDirClicked);
+    auto *vlmFileRow = new QWidget(this);
+    vlmFileRow->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    auto *vlmFileLayout = new QHBoxLayout(vlmFileRow);
+    vlmFileLayout->setContentsMargins(QMargins());
+    vlmFileLayout->setSpacing(5);
+    vlmFileLayout->addWidget(m_vlmModelCombo, 1);
+    vlmFileLayout->addWidget(m_vlmRefreshBtn, 0);
+    vlmFileLayout->addWidget(m_vlmOpenDirBtn, 0);
+
+    makePlainBtn(m_openWorkshopFromSettingsBtn, "settingsOpenWorkshopBtn");
+    m_openWorkshopFromSettingsBtn->setProperty("flushRight", true);
+    connect(m_openWorkshopFromSettingsBtn, &QPushButton::clicked, this, [this] {
+        const engine::EngineProfile prof =
+            (m_launcher && m_launcher->engineProfile().isValid() && !m_launcher->engineProfile().gameDir.isEmpty())
+                ? m_launcher->engineProfile()
+                : engine::EngineProfile{};
+        handleOpenOfflineWorkshop(prof);
+    });
+
+    cards::addGroup(groups, m_grpVlm,
+                    {cards::makeRow(m_lblVlmStatus, vlmStatusRow),
+                     cards::makeRow(m_lblVlmModelFile, vlmFileRow),
+                     cards::makeRow(m_lblVlmWorkshop, m_openWorkshopFromSettingsBtn)},
+                    parentWidget);
+}
+
+void MainWindow::applyVlmLanguage()
+{
+    if (!m_grpVlm) return;
+    m_grpVlm->setText(t("图片翻译与视觉模型", "Image translation & vision model"));
+    if (m_lblVlmStatus) m_lblVlmStatus->setText(t("视觉模型状态", "Vision model status"));
+    if (m_lblVlmModelFile) {
+        m_lblVlmModelFile->setText(t("视觉小模型", "Vision model"));
+        m_lblVlmModelFile->setToolTip(t("选择内置视觉小模型，或将配对的视觉 .gguf 与 mmproj .gguf 放入 models 目录后点「刷新」。",
+                                        "Pick a built-in VLM preset or place paired vision + mmproj .gguf files into models/ and click Refresh."));
+    }
+    if (m_vlmRefreshBtn) {
+        m_vlmRefreshBtn->setText(t("刷新", "Refresh"));
+        m_vlmRefreshBtn->setToolTip(t("重新扫描 models 目录中的视觉模型文件", "Rescan the models folder for vision model files"));
+    }
+    if (m_vlmOpenDirBtn) {
+        m_vlmOpenDirBtn->setText(t("打开目录", "Open folder"));
+        m_vlmOpenDirBtn->setToolTip(t("打开程序目录下的 models 文件夹（可放入自定义视觉模型与 mmproj）",
+                                      "Open the models folder next to the app (place custom VLM + mmproj models here)"));
+    }
+    if (m_lblVlmWorkshop) {
+        m_lblVlmWorkshop->setText(t("离线与图片翻译工坊", "Offline & image workshop"));
+        m_lblVlmWorkshop->setToolTip(t("打开离线文本提取与图片翻译工坊；未加载游戏时可直接选择自定义图片目录。",
+                                       "Open the offline text & image translation workshop; pick any folder directly when no game is loaded."));
+    }
+    if (m_openWorkshopFromSettingsBtn) {
+        m_openWorkshopFromSettingsBtn->setText(t("打开离线 / 图片翻译工坊…", "Open Offline & Image Workshop..."));
+        if (m_lblVlmWorkshop) m_openWorkshopFromSettingsBtn->setToolTip(m_lblVlmWorkshop->toolTip());
+    }
+    refreshVlmModelList();
+    refreshVlmModelUi();
+}
+
+void MainWindow::refreshVlmModelList(const QString &preferredFileName)
+{
+    if (!m_localVlmModel || !m_vlmModelCombo) return;
+
+    const QString wantedRaw = !preferredFileName.isEmpty()
+                                  ? preferredFileName
+                                  : m_vlmModelCombo->currentData().toString();
+    const QString wanted = LocalModelServer::normalizeVlmModelFileName(wantedRaw);
+    const QList<LocalModelServer::ModelEntry> entries = m_localVlmModel->listVlmModels();
+
+    {
+        const QSignalBlocker quiet(m_vlmModelCombo);
+        m_vlmModelCombo->clear();
+        int targetIndex = 0;
+        for (int i = 0; i < entries.size(); ++i) {
+            const auto &entry = entries[i];
+            const QString label = (entry.isBuiltIn && !entry.installed)
+                                      ? entry.displayName + t("（未下载）", " (not downloaded)")
+                                      : entry.displayName;
+            m_vlmModelCombo->addItem(label, entry.fileName);
+            m_vlmModelCombo->setItemData(i, m_currentLang == 1 ? entry.descZh : entry.descEn, Qt::ToolTipRole);
+            if (entry.fileName.compare(wanted, Qt::CaseInsensitive) == 0)
+                targetIndex = i;
+        }
+        if (m_vlmModelCombo->count() > 0)
+            m_vlmModelCombo->setCurrentIndex(targetIndex);
+    }
+    m_vlmModelCombo->setToolTip(m_vlmModelCombo->currentData(Qt::ToolTipRole).toString());
+}
+
+void MainWindow::refreshVlmModelUi()
+{
+    if (!m_localVlmModel || !m_vlmStatusLabel || !m_vlmActionBtn || !m_vlmModelCombo)
+        return;
+
+    AppConfig vlmCfg;
+    vlmCfg.local_model_path = LocalModelServer::normalizeVlmModelFileName(m_vlmModelCombo->currentData().toString());
+    vlmCfg.local_model_port = m_localPortSpin ? m_localPortSpin->value() : 8080;
+    vlmCfg.local_model_gpu = m_localGpuSwitch ? m_localGpuSwitch->isChecked() : true;
+
+    const bool isBuiltIn = LocalModelServer::findBuiltInVlmModel(vlmCfg.local_model_path) != nullptr;
+    const bool runtimeReady = m_localVlmModel->isRuntimeReady();
+    const bool modelReady = m_localVlmModel->isModelReady(vlmCfg);
+    const bool readyToStart = runtimeReady && modelReady;
+
+    const LocalModelServer::State state = m_localVlmModel->state();
+    QString statusText;
+    const char *tone = "secondary";
+    QString btnText;
+    bool btnEnabled = true;
+
+    switch (state) {
+    case LocalModelServer::State::Downloading: {
+        const QString stageText = (m_vlmDownloadStage == QStringLiteral("runtime"))
+                                      ? t("下载推理引擎中", "Downloading runtime")
+                                      : (m_vlmDownloadStage == QStringLiteral("mmproj")
+                                             ? t("下载视觉投影器中", "Downloading vision projector")
+                                             : t("下载视觉模型中", "Downloading vision model"));
+        if (m_vlmDownloadTotal > 0) {
+            const int pct = qBound(0, int((m_vlmDownloadReceived * 100) / m_vlmDownloadTotal), 100);
+            statusText = QStringLiteral("%1 %2% (%3 / %4)")
+                             .arg(stageText)
+                             .arg(pct)
+                             .arg(formatByteSize(m_vlmDownloadReceived), formatByteSize(m_vlmDownloadTotal));
+        } else if (m_vlmDownloadReceived > 0) {
+            statusText = QStringLiteral("%1 (%2)").arg(stageText, formatByteSize(m_vlmDownloadReceived));
+        } else {
+            statusText = m_currentLang == 1
+                             ? (m_vlmStatusDetailZh.isEmpty() ? stageText + QStringLiteral("…") : m_vlmStatusDetailZh)
+                             : (m_vlmStatusDetailEn.isEmpty() ? stageText + QStringLiteral("…") : m_vlmStatusDetailEn);
+        }
+        tone = "secondary";
+        btnText = t("取消下载", "Cancel download");
+        break;
+    }
+    case LocalModelServer::State::Starting:
+        statusText = m_currentLang == 1
+                         ? (m_vlmStatusDetailZh.isEmpty() ? QStringLiteral("正在加载视觉模型…") : m_vlmStatusDetailZh)
+                         : (m_vlmStatusDetailEn.isEmpty() ? QStringLiteral("Loading vision model…") : m_vlmStatusDetailEn);
+        tone = "secondary";
+        btnText = t("取消", "Cancel");
+        break;
+    case LocalModelServer::State::Running: {
+        QString backendTag = QStringLiteral("CPU");
+        if (m_localVlmModel->activeBackend() == LocalModelServer::Backend::Gpu) {
+            backendTag = QStringLiteral("GPU");
+        } else if (m_localVlmModel->activeBackend() == LocalModelServer::Backend::CpuFallback) {
+            backendTag = t("CPU 回退", "CPU fallback");
+        }
+        statusText = t("运行中 · 127.0.0.1:%1 (%2)", "Running · 127.0.0.1:%1 (%2)")
+                         .arg(m_localVlmModel->activePort())
+                         .arg(backendTag);
+        tone = "success";
+        btnText = t("停止", "Stop");
+        break;
+    }
+    case LocalModelServer::State::Stopping:
+        statusText = t("正在停止视觉模型…", "Stopping vision model…");
+        tone = "secondary";
+        btnText = t("停止中…", "Stopping…");
+        btnEnabled = false;
+        break;
+    case LocalModelServer::State::Error: {
+        const QString detail = m_currentLang == 1 ? m_localVlmModel->lastErrorZh() : m_localVlmModel->lastErrorEn();
+        statusText = detail.isEmpty() ? t("本地视觉模型出错", "Local vision model error") : detail;
+        tone = "danger";
+        btnText = (readyToStart || (!isBuiltIn && !modelReady)) ? t("启动", "Start")
+                                                                : t("下载并启动", "Download & start");
+        break;
+    }
+    case LocalModelServer::State::Stopped:
+        if (!isBuiltIn && !modelReady) {
+            statusText = t("未在 models 目录找到配对视觉模型", "Paired vision model not found in models/");
+            tone = "danger";
+            btnText = t("启动", "Start");
+        } else if (readyToStart) {
+            statusText = t("已就绪（未启动）", "Ready (stopped)");
+            tone = "secondary";
+            btnText = t("启动", "Start");
+        } else {
+            statusText = t("未下载（首次启动将自动下载）", "Not downloaded (will download on first start)");
+            tone = "secondary";
+            btnText = t("下载并启动", "Download & start");
+        }
+        break;
+    }
+
+    m_vlmStatusLabel->setText(statusText);
+    if (m_vlmStatusLabel->property("tone").toString() != QLatin1String(tone))
+        Theme::setTone(m_vlmStatusLabel, tone);
+    m_vlmActionBtn->setText(btnText);
+    m_vlmActionBtn->setEnabled(btnEnabled);
+}
+
+void MainWindow::onVlmModelActionClicked()
+{
+    if (!m_localVlmModel) return;
+    switch (m_localVlmModel->state()) {
+    case LocalModelServer::State::Downloading:
+        m_localVlmModel->cancelDownload();
+        return;
+    case LocalModelServer::State::Starting:
+    case LocalModelServer::State::Running:
+        m_localVlmModel->stop();
+        return;
+    case LocalModelServer::State::Stopping:
+        return;
+    case LocalModelServer::State::Stopped:
+    case LocalModelServer::State::Error: {
+        AppConfig cfg = getUiConfig();
+        ConfigManager::saveConfig(cfg);
+        cfg.local_model_path = LocalModelServer::normalizeVlmModelFileName(cfg.local_vlm_model_path);
+        m_localVlmModel->startOrDownload(cfg);
+        return;
+    }
+    }
+}
+
+void MainWindow::onVlmModelSelected(int /*index*/)
+{
+    if (!m_vlmModelCombo) return;
+    m_vlmModelCombo->setToolTip(m_vlmModelCombo->currentData(Qt::ToolTipRole).toString());
+    if (m_localVlmModel) m_localVlmModel->clearErrorIfStopped();
+    const AppConfig cfg = getUiConfig();
+    ConfigManager::saveConfig(cfg);
+    refreshVlmModelUi();
+    if (m_localVlmModel && m_localVlmModel->isRunning()) {
+        const QString selected = LocalModelServer::normalizeVlmModelFileName(m_vlmModelCombo->currentData().toString());
+        const QString active = m_localVlmModel->activeModelFileName();
+        if (!active.isEmpty() && selected.compare(active, Qt::CaseInsensitive) != 0) {
+            showToast(this, t("已切换视觉模型，重启视觉模型后生效", "Vision model changed; restart the vision model to apply"));
+        }
+    }
+}
+
+void MainWindow::onVlmModelRefreshClicked()
+{
+    refreshVlmModelList();
+    if (m_localVlmModel) m_localVlmModel->clearErrorIfStopped();
+    refreshVlmModelUi();
+}
+
+void MainWindow::onVlmModelOpenDirClicked()
+{
+    if (!m_localVlmModel) return;
+    const QString dir = m_localVlmModel->modelsDir();
     QDir().mkpath(dir);
     QDesktopServices::openUrl(QUrl::fromLocalFile(dir));
 }

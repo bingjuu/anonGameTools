@@ -99,6 +99,7 @@ void forEachPersisted(Config &c, Visit &&visit)
     visit("Network/proxy_type", c.proxy_type);
     visit("Network/proxy_address", c.proxy_address);
     visit("LocalModel/model_path", c.local_model_path);
+    visit("LocalModel/vlm_model_path", c.local_vlm_model_path);
     visit("LocalModel/port", c.local_model_port);
     visit("LocalModel/gpu_enabled", c.local_model_gpu);
     visit("LocalModel/auto_start_on_launch", c.local_model_auto_start);

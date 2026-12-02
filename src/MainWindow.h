@@ -64,6 +64,7 @@ public:
 
     [[nodiscard]] TranslationServer *getServer() const { return server; }
     [[nodiscard]] LocalModelServer *localModelServer() const { return m_localModel; }
+    [[nodiscard]] LocalModelServer *localVlmServer() const { return m_localVlmModel; }
     [[nodiscard]] WebCdpBridge *webCdpBridge() const { return m_webCdpBridge; }
     [[nodiscard]] RenPyBridge *renPyBridge() const { return m_renPyBridge; }
     [[nodiscard]] RgssLiveBridge *rgssLiveBridge() const { return m_rgssBridge; }
@@ -196,6 +197,7 @@ private:
     QTimer *m_livePush = nullptr; // 运行中设置改动防抖推送到服务
     TranslationServer *server = nullptr;
     LocalModelServer *m_localModel = nullptr;
+    LocalModelServer *m_localVlmModel = nullptr;
     GameSessionCoordinator *m_sessions = nullptr;
     MToolTranslationStore *m_mtoolStore = nullptr;
     NativeSpeedhack *m_nativeSpeedhack = nullptr;
@@ -308,6 +310,31 @@ private:
     void onLocalModelRefreshClicked();
     void onLocalModelOpenDirClicked();
     QJsonObject localModelStateJson(const AppConfig &config) const;
+
+    // —— 翻译分组：图片翻译与视觉模型 (VLM) ——
+    QLabel *m_grpVlm = nullptr;
+    QLabel *m_lblVlmStatus = nullptr;
+    QLabel *m_vlmStatusLabel = nullptr;
+    QPushButton *m_vlmActionBtn = nullptr;
+    QLabel *m_lblVlmModelFile = nullptr;
+    QComboBox *m_vlmModelCombo = nullptr;
+    QPushButton *m_vlmRefreshBtn = nullptr;
+    QPushButton *m_vlmOpenDirBtn = nullptr;
+    QLabel *m_lblVlmWorkshop = nullptr;
+    QPushButton *m_openWorkshopFromSettingsBtn = nullptr;
+    QString m_vlmStatusDetailZh;
+    QString m_vlmStatusDetailEn;
+    QString m_vlmDownloadStage;
+    qint64 m_vlmDownloadReceived = 0;
+    qint64 m_vlmDownloadTotal = -1;
+    void buildVlmSettingsCard(QVBoxLayout *groups);
+    void applyVlmLanguage();
+    void refreshVlmModelList(const QString &preferredFileName = QString());
+    void refreshVlmModelUi();
+    void onVlmModelActionClicked();
+    void onVlmModelSelected(int index);
+    void onVlmModelRefreshClicked();
+    void onVlmModelOpenDirClicked();
 
     // —— 翻译分组：请求参数 ——
     QLabel *lblPort = nullptr;

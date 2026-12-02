@@ -37,7 +37,8 @@ OfflineWorkshopDialog::OfflineWorkshopDialog(const engine::EngineProfile &profil
                                              std::shared_ptr<const MToolDictionary> preDict,
                                              bool gameRunning,
                                              int language,
-                                             QWidget *parent)
+                                             QWidget *parent,
+                                             LocalModelServer *externalVlmServer)
     : QDialog(parent)
     , m_profile(profile)
     , m_cfg(cfg)
@@ -55,7 +56,7 @@ OfflineWorkshopDialog::OfflineWorkshopDialog(const engine::EngineProfile &profil
     m_extractWatcher = new QFutureWatcher<bool>(this);
     m_applyWatcher = new QFutureWatcher<bool>(this);
 
-    buildUi();
+    buildUi(externalVlmServer);
     applyLanguageText();
     updateActionStates();
     if (!m_codec && m_tabs && m_tabs->count() > 1) {
@@ -224,7 +225,7 @@ void OfflineWorkshopDialog::triggerExtract()
     onExtractClicked();
 }
 
-void OfflineWorkshopDialog::buildUi()
+void OfflineWorkshopDialog::buildUi(LocalModelServer *externalVlmServer)
 {
     auto *outer = new QVBoxLayout(this);
     outer->setContentsMargins(0, 12, 0, 0);
@@ -384,7 +385,7 @@ void OfflineWorkshopDialog::buildUi()
 
     m_tabs->addTab(scroll, QString());
 
-    m_imageTab = new imgtr::ImageTranslateTab(m_profile, m_cfg, m_preDict, m_gameRunning, m_lang, m_tabs);
+    m_imageTab = new imgtr::ImageTranslateTab(m_profile, m_cfg, m_preDict, m_gameRunning, m_lang, m_tabs, externalVlmServer);
     m_tabs->addTab(m_imageTab, QString());
 
     connect(m_imageTab, &imgtr::ImageTranslateTab::gameFilesModified, this, [this](const QString &gameDir) {
@@ -422,6 +423,10 @@ void OfflineWorkshopDialog::applyLanguageText()
         m_codecBadge->setText(t("引擎适配器：%1 · %2", "Codec: %1 · %2")
                                   .arg(m_codec->displayName(m_lang), QFileInfo(m_profile.gameDir).fileName()));
         Theme::setTone(m_codecBadge, nullptr);
+    } else if (m_profile.gameDir.isEmpty()) {
+        m_codecBadge->setText(t("未加载游戏；请在「图片翻译」页签点击「自定义目录…」选择任意图片文件夹",
+                                "No game loaded; use the 'Image Translation' tab and click 'Custom Folder…' to pick any image folder"));
+        Theme::setTone(m_codecBadge, "secondary");
     } else {
         m_codecBadge->setText(t("当前引擎无静态文本工坊，请使用「图片翻译」页签或实时翻译",
                                 "No static text codec for this engine; use the 'Image Translation' tab or live translation"));
@@ -433,8 +438,11 @@ void OfflineWorkshopDialog::applyLanguageText()
         m_extractStats->setText(m_codec
             ? t("点击「扫描提取」只读扫描游戏文本，不改动游戏目录。",
                 "Click 'Scan & Extract' to read game texts without modifying any game files.")
-            : t("当前游戏不支持静态文本提取；可切换到「图片翻译」页签处理游戏图片与贴图。",
-                "Static text extraction is unavailable for this engine; switch to 'Image Translation' for images/textures."));
+            : (m_profile.gameDir.isEmpty()
+                ? t("在启动页选择游戏后可使用静态文本提取；现在可直接在「图片翻译」页签处理任意文件夹中的图片。",
+                    "Pick a game on the Launch tab for static text extraction, or translate images from any folder in 'Image Translation'.")
+                : t("当前游戏不支持静态文本提取；可切换到「图片翻译」页签处理游戏图片与贴图。",
+                    "Static text extraction is unavailable for this engine; switch to 'Image Translation' for images/textures.")));
     }
 
     const auto ep = TranslationServer::effectiveEndpoint(m_cfg);

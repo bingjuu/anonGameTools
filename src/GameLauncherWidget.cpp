@@ -27,6 +27,7 @@
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QPushButton>
+#include <QStyle>
 #include <QUrl>
 #include <QVBoxLayout>
 
@@ -356,9 +357,21 @@ void GameLauncherWidget::reportFailure(const QString &chinese, const QString &en
 
 void GameLauncherWidget::refreshDropLabel()
 {
-    m_dropLabel->setText(m_exePath.isEmpty() ? t("将游戏文件 (.exe / .html) 拖入此处\n或点击此处选择游戏",
-                                                 "Drop the game (.exe / .html) here\nor click to pick it")
-                                             : breakablePath(m_exePath));
+    const bool empty = m_exePath.isEmpty();
+    m_dropLabel->setText(empty
+        ? t("拖放游戏 .exe 到此处，或点击选择游戏文件\n\n支持 Unity · Unreal · RPG Maker · Ren'Py · Godot 等全引擎\n导入后自动识别引擎，显示对应部署、翻译、去码与作弊项",
+            "Drop a game .exe here, or click to select\n\nSupports Unity · Unreal · RPG Maker · Ren'Py · Godot · Native PC\nEngine & deployment options appear once a game is loaded")
+        : breakablePath(m_exePath));
+    if (m_dropLabel->property("emptyState").toBool() != empty) {
+        m_dropLabel->setProperty("emptyState", empty);
+        m_dropLabel->style()->unpolish(m_dropLabel);
+        m_dropLabel->style()->polish(m_dropLabel);
+    }
+    m_dropLabel->setMinimumHeight(empty ? 280 : 0);
+    if (auto *v = qobject_cast<QVBoxLayout *>(layout())) {
+        v->setStretchFactor(m_dropLabel, empty ? 1 : 0);
+        if (v->count() > 0) v->setStretch(v->count() - 1, empty ? 0 : 1);
+    }
 }
 
 void GameLauncherWidget::setMToolStatus(int fileCount, quint64 entryCount)

@@ -27,19 +27,54 @@ using namespace gamelauncher_detail;
 
 void GameLauncherWidget::updateFamilyOptionsUi()
 {
-    const engine::RuntimeFamily uiFamily =
-        (m_exePath.isEmpty() || !m_engineProfile.isValid()) ? engine::RuntimeFamily::Unity : m_engineProfile.family;
+    static const char *const kUnityNames[4][2] = {
+        {"BepInEx 框架（插件运行环境，必装）", "BepInEx framework (plugin runtime, required)"},
+        {"XUAT 实时翻译插件（连接设置页的翻译接口）", "XUAT live translation (uses the endpoint in Settings)"},
+        {"去马赛克插件", "Demosaic plugin"},
+        {"作弊支持（AnonAgent 桥接）", "Cheat support (AnonAgent bridge)"}};
+
+    if (m_exePath.isEmpty()) {
+        for (int i = 0; i < 4; ++i) {
+            m_deployName[i]->setText(t(kUnityNames[i][0], kUnityNames[i][1]));
+        }
+        m_optTitle->setVisible(false);
+        m_optGroup->setVisible(false);
+        m_startBtn->setVisible(false);
+        m_note->setVisible(false);
+        if (m_mtoolRow) m_mtoolRow->setVisible(false);
+        m_engineLabel->setVisible(false);
+        m_warningLabel->setVisible(false);
+        m_saveTitle->setVisible(false);
+        m_saveGroup->setVisible(false);
+        m_status->setVisible(false);
+        return;
+    }
+    if (!m_engineProfile.isValid()) {
+        m_optTitle->setVisible(false);
+        m_optGroup->setVisible(false);
+        m_startBtn->setVisible(false);
+        m_note->setVisible(false);
+        if (m_mtoolRow) m_mtoolRow->setVisible(false);
+        m_saveTitle->setVisible(false);
+        m_saveGroup->setVisible(false);
+        return;
+    }
+
+    m_startBtn->setVisible(true);
+    m_note->setVisible(true);
+    m_saveTitle->setVisible(true);
+    m_saveGroup->setVisible(true);
+    if (!m_statusText[m_lang].isEmpty()) {
+        m_status->setVisible(true);
+    }
+
+    const engine::RuntimeFamily uiFamily = m_engineProfile.family;
     const QString gameDir = effectiveGameDir();
     const bool hasBackup = !gameDir.isEmpty() && QFile::exists(deployment::backupDir(gameDir) + "/manifest.json");
 
     if (uiFamily == engine::RuntimeFamily::Unity) {
-        static const char *const names[4][2] = {
-            {"BepInEx 框架（插件运行环境，必装）", "BepInEx framework (plugin runtime, required)"},
-            {"XUAT 实时翻译插件（连接设置页的翻译接口）", "XUAT live translation (uses the endpoint in Settings)"},
-            {"去马赛克插件", "Demosaic plugin"},
-            {"作弊支持（AnonAgent 桥接）", "Cheat support (AnonAgent bridge)"}};
         for (int i = 0; i < 4; ++i) {
-            m_deployName[i]->setText(t(names[i][0], names[i][1]));
+            m_deployName[i]->setText(t(kUnityNames[i][0], kUnityNames[i][1]));
             m_deployRow[i]->setVisible(true);
         }
         for (QFrame *sep : m_deploySep) sep->setVisible(true);

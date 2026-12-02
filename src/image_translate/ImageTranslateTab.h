@@ -45,7 +45,8 @@ public:
                                std::shared_ptr<const MToolDictionary> preDict,
                                bool gameRunning,
                                int language = 1,
-                               QWidget *parent = nullptr);
+                               QWidget *parent = nullptr,
+                               LocalModelServer *externalVlmServer = nullptr);
     ~ImageTranslateTab() override;
 
     void setGameRunning(bool running);
@@ -129,6 +130,7 @@ private:
 
     ImageBatchTranslator *m_translator = nullptr;
     LocalModelServer *m_vlmServer = nullptr;
+    bool m_ownsVlmServer = true;
     QFutureWatcher<BackendProbeInfo> *m_probeWatcher = nullptr;
     QFutureWatcher<ImageSingleResult> *m_singleWatcher = nullptr;
     QFutureWatcher<QPair<QImage, QImage>> *m_previewLoadWatcher = nullptr;

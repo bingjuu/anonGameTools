@@ -578,13 +578,20 @@ void MainWindow::handleMToolRecordingToggled(const QString &gameDir, bool enable
 
 void MainWindow::handleOpenOfflineWorkshop(const engine::EngineProfile &profile)
 {
-    if (!profile.isValid() || profile.gameDir.isEmpty()) return;
-    const QString targetGameDir = profile.gameDir;
-    const bool running = m_launcher ? m_launcher->isGameDirRunning(targetGameDir) : false;
-    workshop::OfflineWorkshopDialog dlg(profile, getUiConfig(), m_activeMToolDict, running, m_currentLang, this);
+    const bool hasGame = profile.isValid() && !profile.gameDir.isEmpty();
+    const QString targetGameDir = hasGame ? profile.gameDir : QString();
+    const bool running = (hasGame && m_launcher) ? m_launcher->isGameDirRunning(targetGameDir) : false;
+    workshop::OfflineWorkshopDialog dlg(
+        hasGame ? profile : engine::EngineProfile{},
+        getUiConfig(),
+        hasGame ? m_activeMToolDict : nullptr,
+        running,
+        m_currentLang,
+        this,
+        m_localVlmModel);
     if (m_localModel)
         dlg.setLocalModelApiKeyProvider(m_localModel->apiKeyProvider());
-    if (m_launcher) {
+    if (hasGame && m_launcher) {
         auto syncRunning = [this, &dlg, targetGameDir]() {
             dlg.setGameRunning(m_launcher->isGameDirRunning(targetGameDir));
         };
@@ -596,21 +603,23 @@ void MainWindow::handleOpenOfflineWorkshop(const engine::EngineProfile &profile)
         connect(m_launcher, &GameLauncherWidget::gameFinished, &dlg,
                 [syncRunning](int) { syncRunning(); });
     }
-    dlg.setImportToLiveCallback([this, gd = targetGameDir](const QString &jsonPath, QString *errOut) -> bool {
-        if (!m_mtoolStore) {
-            if (errOut) *errOut = QStringLiteral("MToolTranslationStore unavailable");
-            return false;
-        }
-        QStringList merged = m_mtoolStore->gameImportFiles(gd);
-        if (!merged.contains(jsonPath, Qt::CaseInsensitive)) merged.append(jsonPath);
-        if (!m_mtoolStore->setGameImportFiles(gd, merged, errOut)) return false;
-        m_mtoolGameDir = gd;
-        syncMToolStatusUi();
-        m_mtoolStore->loadForGameAsync(gd);
-        return true;
-    });
-    connect(&dlg, &workshop::OfflineWorkshopDialog::gameFilesModified, this, [this](const QString &) {
-        if (m_launcher) m_launcher->updateDeployStatus();
+    if (hasGame) {
+        dlg.setImportToLiveCallback([this, gd = targetGameDir](const QString &jsonPath, QString *errOut) -> bool {
+            if (!m_mtoolStore) {
+                if (errOut) *errOut = QStringLiteral("MToolTranslationStore unavailable");
+                return false;
+            }
+            QStringList merged = m_mtoolStore->gameImportFiles(gd);
+            if (!merged.contains(jsonPath, Qt::CaseInsensitive)) merged.append(jsonPath);
+            if (!m_mtoolStore->setGameImportFiles(gd, merged, errOut)) return false;
+            m_mtoolGameDir = gd;
+            syncMToolStatusUi();
+            m_mtoolStore->loadForGameAsync(gd);
+            return true;
+        });
+    }
+    connect(&dlg, &workshop::OfflineWorkshopDialog::gameFilesModified, this, [this, hasGame](const QString &) {
+        if (hasGame && m_launcher) m_launcher->updateDeployStatus();
     });
     dlg.exec();
 }

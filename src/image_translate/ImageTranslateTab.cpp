@@ -29,7 +29,8 @@ ImageTranslateTab::ImageTranslateTab(const engine::EngineProfile &profile,
                                      std::shared_ptr<const MToolDictionary> preDict,
                                      bool gameRunning,
                                      int language,
-                                     QWidget *parent)
+                                     QWidget *parent,
+                                     LocalModelServer *externalVlmServer)
     : QWidget(parent)
     , m_profile(profile)
     , m_cfg(cfg)
@@ -42,8 +43,14 @@ ImageTranslateTab::ImageTranslateTab(const engine::EngineProfile &profile,
     m_translator = new ImageBatchTranslator(this);
     m_translator->setPreDictionary(m_preDict);
 
-    m_vlmServer = new LocalModelServer(this);
-    m_vlmServer->setPortOverride(LocalModelServer::defaultVlmPort(m_cfg));
+    if (externalVlmServer) {
+        m_vlmServer = externalVlmServer;
+        m_ownsVlmServer = false;
+    } else {
+        m_vlmServer = new LocalModelServer(this);
+        m_ownsVlmServer = true;
+        m_vlmServer->setPortOverride(LocalModelServer::defaultVlmPort(m_cfg));
+    }
 
     m_probeWatcher = new QFutureWatcher<BackendProbeInfo>(this);
     m_singleWatcher = new QFutureWatcher<ImageSingleResult>(this);
@@ -258,7 +265,7 @@ void ImageTranslateTab::stopAndWait()
     if (m_previewLoadWatcher && m_previewLoadWatcher->isRunning()) m_previewLoadWatcher->waitForFinished();
     if (m_applyWatcher && m_applyWatcher->isRunning()) m_applyWatcher->waitForFinished();
     if (m_translator) m_translator->cancel();
-    if (m_vlmServer) {
+    if (m_vlmServer && m_ownsVlmServer) {
         m_vlmServer->cancelDownload();
         m_vlmServer->stopSync(2000);
     }
@@ -305,7 +312,7 @@ void ImageTranslateTab::setCustomDirOverride(const QString &dir)
 void ImageTranslateTab::setConfig(const AppConfig &cfg)
 {
     m_cfg = cfg;
-    if (m_vlmServer) {
+    if (m_vlmServer && m_ownsVlmServer) {
         m_vlmServer->setPortOverride(LocalModelServer::defaultVlmPort(m_cfg));
     }
 }

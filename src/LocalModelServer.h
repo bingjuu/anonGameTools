@@ -78,6 +78,7 @@ public:
     static const BuiltInModel *findBuiltInVlmModel(const QString &fileName);
     static const BuiltInModel *findAnyBuiltInModel(const QString &fileName);
     static QString normalizeModelFileName(const QString &raw);
+    static QString normalizeVlmModelFileName(const QString &raw);
     static int defaultVlmPort(const AppConfig &cfg);
 
     explicit LocalModelServer(QObject *parent = nullptr);

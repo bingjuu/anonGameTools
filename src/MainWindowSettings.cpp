@@ -415,6 +415,7 @@ void MainWindow::buildTranslationSection(QVBoxLayout *contentLayout)
                              makeRow(lblDictionary, chkDictionary), makeRow(nullptr, dictionaryLine),
                              makeRow(lblGlossarySeed, glossarySeedCombo)});
     addGroup(m_grpFont, {makeRow(lblFontName, fontNameCombo), fontAdminRow});
+    buildVlmSettingsCard(groups);
 
     contentLayout->addWidget(m_translationSettings);
 }
@@ -878,4 +879,5 @@ void MainWindow::applyLanguage()
     }
     refreshLocalModelList();
     refreshLocalModelUi();
+    applyVlmLanguage();
 }

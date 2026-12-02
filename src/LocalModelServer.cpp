@@ -208,6 +208,26 @@ QString LocalModelServer::normalizeModelFileName(const QString &raw)
     return base;
 }
 
+QString LocalModelServer::normalizeVlmModelFileName(const QString &raw)
+{
+    const QString fallback = QString::fromLatin1(builtInVlmModels().first().fileName);
+    const QString trimmed = raw.trimmed();
+    if (trimmed.isEmpty())
+        return fallback;
+
+    QString normalized = trimmed;
+    normalized.replace(QLatin1Char('\\'), QLatin1Char('/'));
+    const QString base = QFileInfo(normalized).fileName().trimmed();
+    if (base.isEmpty() || base == QLatin1String(".") || base == QLatin1String("..")
+        || base.contains(QLatin1Char('/')) || base.contains(QLatin1Char('\\'))
+        || base.contains(QLatin1Char(':'))) {
+        return fallback;
+    }
+    if (const BuiltInModel *preset = findBuiltInVlmModel(base))
+        return QString::fromLatin1(preset->fileName);
+    return base;
+}
+
 LocalModelServer::LocalModelServer(QObject *parent)
     : QObject(parent)
     , m_apiKeyHolder(std::make_shared<ApiKeyHolder>())

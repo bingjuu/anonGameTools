@@ -144,6 +144,8 @@ AppConfig MainWindow::getUiConfig() const
     config.model_name = modelCombo->currentText();
     config.local_model_path = LocalModelServer::normalizeModelFileName(
         m_localModelCombo ? m_localModelCombo->currentData().toString() : QString());
+    config.local_vlm_model_path = LocalModelServer::normalizeVlmModelFileName(
+        m_vlmModelCombo ? m_vlmModelCombo->currentData().toString() : QString());
     config.local_model_port = m_localPortSpin->value();
     config.local_model_gpu = m_localGpuSwitch->isChecked();
     config.local_model_auto_start = m_localAutoStartSwitch->isChecked();
@@ -240,6 +242,11 @@ void MainWindow::showConfig(const AppConfig &config)
     }
     refreshLocalModelList(LocalModelServer::normalizeModelFileName(config.local_model_path));
     updateTranslationSourceUi();
+    refreshVlmModelList(LocalModelServer::normalizeVlmModelFileName(config.local_vlm_model_path));
+    if (m_localVlmModel && !m_localVlmModel->isRunning()) {
+        m_localVlmModel->setPortOverride(LocalModelServer::defaultVlmPort(config));
+    }
+    refreshVlmModelUi();
     apiAddressCombo->setCurrentText(config.api_address);
     m_apiFormatCombo->setCurrentIndex(int(llm::formatFromKey(config.api_format))); // 条目顺序同 llm::ApiFormat
     apiKeyEdit->setText(config.api_key);

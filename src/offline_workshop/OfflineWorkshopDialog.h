@@ -13,6 +13,7 @@
 #include <functional>
 #include <memory>
 
+class LocalModelServer;
 class QLabel;
 class QLineEdit;
 class QProgressBar;
@@ -35,7 +36,8 @@ public:
                                    std::shared_ptr<const MToolDictionary> preDict,
                                    bool gameRunning,
                                    int language = 1,
-                                   QWidget *parent = nullptr);
+                                   QWidget *parent = nullptr,
+                                   LocalModelServer *externalVlmServer = nullptr);
     ~OfflineWorkshopDialog() override;
 
     void setGameRunning(bool running);
@@ -57,7 +59,7 @@ protected:
 
 private:
     QString t(const char *zh, const char *en) const;
-    void buildUi();
+    void buildUi(LocalModelServer *externalVlmServer);
     void applyLanguageText();
     void updateActionStates();
     void refreshSampleTable();

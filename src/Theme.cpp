@@ -2,13 +2,17 @@
 
 #include <QAbstractItemView>
 #include <QAbstractItemModel>
+#include <QAbstractScrollArea>
+#include <QAbstractSpinBox>
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QIcon>
+#include <QSlider>
 #include <QStyleOptionButton>
 #include <QStylePainter>
 #include <QVariantAnimation>
+#include <QWheelEvent>
 #include "SwitchCheckBox.h"
 #include <QDir>
 #include <QFont>
@@ -77,9 +81,53 @@ public:
     using QObject::QObject;
     bool eventFilter(QObject *watched, QEvent *event) override
     {
-        if (event->type() == QEvent::Paint) {
+        if (event->type() == QEvent::Wheel) {
+            if (qobject_cast<QAbstractSpinBox *>(watched)
+                || qobject_cast<QComboBox *>(watched)
+                || qobject_cast<QSlider *>(watched)) {
+                auto *widget = static_cast<QWidget *>(watched);
+                auto *wheel = static_cast<QWheelEvent *>(event);
+                QWidget *target = widget->isWindow() ? nullptr : widget->parentWidget();
+                while (target) {
+                    if (auto *scroll = qobject_cast<QAbstractScrollArea *>(target)) {
+                        QWidget *vp = scroll->viewport() ? scroll->viewport() : static_cast<QWidget *>(scroll);
+                        QWheelEvent forwarded(
+                            widget->mapTo(vp, wheel->position()),
+                            wheel->globalPosition(),
+                            wheel->pixelDelta(),
+                            wheel->angleDelta(),
+                            wheel->buttons(),
+                            wheel->modifiers(),
+                            wheel->phase(),
+                            wheel->inverted(),
+                            wheel->source(),
+                            wheel->pointingDevice());
+                        forwarded.setAccepted(false);
+                        QApplication::sendEvent(vp, &forwarded);
+                        if (forwarded.isAccepted()) {
+                            wheel->accept();
+                            return true;
+                        }
+                    }
+                    if (target->isWindow()) {
+                        break;
+                    }
+                    target = target->parentWidget();
+                }
+                wheel->ignore();
+                return true;
+            }
+        } else if (event->type() == QEvent::Paint) {
             if (auto *box = qobject_cast<QCheckBox *>(watched)) return paintCheckBox(box);
         } else if (event->type() == QEvent::Polish) {
+            if (qobject_cast<QAbstractSpinBox *>(watched)
+                || qobject_cast<QComboBox *>(watched)
+                || qobject_cast<QSlider *>(watched)) {
+                auto *widget = static_cast<QWidget *>(watched);
+                if (widget->focusPolicy() == Qt::WheelFocus) {
+                    widget->setFocusPolicy(Qt::StrongFocus);
+                }
+            }
             if (auto *box = qobject_cast<QCheckBox *>(watched)) watchCheckBox(box);
             if (auto *combo = qobject_cast<QComboBox *>(watched)) {
                 QWidget *popup = combo->view()->window();
@@ -235,6 +283,7 @@ QTabBar::tab:focus { color: palette(text); }
 
 /* ---- 标签 / 提示 ---- */
 QLabel#dropZone { border: 1px dashed palette(placeholder-text); border-radius: 12px; background: transparent; color: palette(placeholder-text); padding: 40px 8px; font-size: 14px; }
+QLabel#dropZone[emptyState="true"] { padding: 64px 24px; font-size: 15px; }
 QLabel[tone="secondary"] { color: palette(placeholder-text); }
 QLabel[tone="success"] { color: #34C759; }
 QLabel[tone="warning"] { color: #FF9500; }

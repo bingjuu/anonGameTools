@@ -34,6 +34,10 @@ void ImageTranslateTab::applyLanguageText()
                 t("自定义目录：%1（点击「扫描图片」开始扫描）",
                   "Custom folder: %1 (click 'Scan Images')")
                     .arg(QDir::toNativeSeparators(m_customDirOverride)));
+        } else if (m_profile.gameDir.isEmpty()) {
+            m_assetSummary->setText(
+                t("未选择游戏（可点击「自定义目录…」选择任意图片文件夹）",
+                  "No game selected (click 'Custom Folder…' to pick any image folder)"));
         } else {
             m_assetSummary->setText(
                 t("引擎：%1 · %2（只读扫描，不修改原图）",
@@ -45,7 +49,7 @@ void ImageTranslateTab::applyLanguageText()
 
     m_browseDirBtn->setText(m_customDirOverride.trimmed().isEmpty()
         ? t("自定义目录…", "Custom Folder…")
-        : t("恢复游戏目录", "Reset to Game Dir"));
+        : (m_profile.gameDir.isEmpty() ? t("更换目录…", "Change Folder…") : t("恢复游戏目录", "Reset to Game Dir")));
     m_scanBtn->setText(t("扫描图片", "Scan Images"));
 
     m_backendLabel->setText(t("OCR 识别后端", "OCR Backend"));
@@ -244,7 +248,9 @@ void ImageTranslateTab::startLocalVlmPreset(const QString &fileName)
     m_selectedVlmFileName = fileName;
     AppConfig vlmCfg = m_cfg;
     vlmCfg.local_model_path = fileName;
-    m_vlmServer->setPortOverride(LocalModelServer::defaultVlmPort(m_cfg));
+    if (m_ownsVlmServer) {
+        m_vlmServer->setPortOverride(LocalModelServer::defaultVlmPort(m_cfg));
+    }
     m_vlmServer->startOrDownload(vlmCfg);
     updateActionStates();
 }
@@ -389,7 +395,8 @@ void ImageTranslateTab::clearPreview(const QString &afterMessage)
 
 void ImageTranslateTab::onScanClicked()
 {
-    if (!m_translator || m_translator->isScanning() || m_translator->isRunning() || m_applyBusy) return;
+    if (!m_translator || m_translator->isScanning() || m_translator->isRunning() || m_applyBusy
+        || effectiveRootDir().isEmpty()) return;
     m_assetSummary->setText(t("正在后台只读扫描图片资源…", "Scanning image assets in background…"));
     Theme::setTone(m_assetSummary, "secondary");
     m_selectedRelPath.clear();
@@ -400,7 +407,7 @@ void ImageTranslateTab::onScanClicked()
 
 void ImageTranslateTab::onBrowseCustomDirClicked()
 {
-    if (!m_customDirOverride.trimmed().isEmpty()) {
+    if (!m_customDirOverride.trimmed().isEmpty() && !m_profile.gameDir.isEmpty()) {
         m_customDirOverride.clear();
         m_scanned = false;
         m_scanResult = ImageScanResult{};
@@ -553,7 +560,7 @@ void ImageTranslateTab::updateActionStates()
     const bool paused = m_translator && m_translator->isPaused();
     const bool busy = scanning || running || m_applyBusy || m_singleBusy;
 
-    m_scanBtn->setEnabled(!busy);
+    m_scanBtn->setEnabled(!busy && !effectiveRootDir().isEmpty());
     m_browseDirBtn->setEnabled(!busy);
 
     if (m_vlmServer) {
