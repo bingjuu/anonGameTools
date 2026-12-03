@@ -65,7 +65,7 @@ namespace UnityTools
                     if (clock.ElapsedMilliseconds >= 4) { yield return null; clock = Stopwatch.StartNew(); }
                     try
                     {
-                        var comp = host.Project(raw);
+                        var comp = ProjectIfNeeded(host, raw);
                         if (!host.IsAlive(comp)) continue;
                         ++rendererCount;
                         var typeName = comp.GetType().FullName ?? "";
@@ -87,7 +87,7 @@ namespace UnityTools
                     if (clock.ElapsedMilliseconds >= 4) { yield return null; clock = Stopwatch.StartNew(); }
                     try
                     {
-                        var comp = host.Project(raw);
+                        var comp = ProjectIfNeeded(host, raw);
                         if (!host.IsAlive(comp)) continue;
                         ++graphicCount;
                         InspectRenderable(comp, false, query, host, cache, rendererRows, weakRendererRows);
@@ -107,12 +107,12 @@ namespace UnityTools
                     if (clock.ElapsedMilliseconds >= 4) { yield return null; clock = Stopwatch.StartNew(); }
                     try
                     {
-                        var cam = host.Project(rawCam);
+                        var cam = ProjectIfNeeded(host, rawCam);
                         if (!host.IsAlive(cam)) continue;
                         ++cameraCount;
                         foreach (var rawEff in EnumerateCameraEffects(cam, host))
                         {
-                            var eff = host.Project(rawEff);
+                            var eff = ProjectIfNeeded(host, rawEff);
                             if (!host.IsAlive(eff) || host.SameObject(eff, cam)) continue;
                             InspectCameraEffect(eff, query, host, cameraRows);
                         }
@@ -132,7 +132,7 @@ namespace UnityTools
                     if (clock.ElapsedMilliseconds >= 4) { yield return null; clock = Stopwatch.StartNew(); }
                     try
                     {
-                        var mb = host.Project(rawMb);
+                        var mb = ProjectIfNeeded(host, rawMb);
                         if (!host.IsAlive(mb)) continue;
                         ++behaviourCount;
                         var type = mb.GetType();
@@ -198,6 +198,12 @@ namespace UnityTools
             }
 
             yield return result;
+        }
+
+        private static object ProjectIfNeeded(MosaicHost host, object raw)
+        {
+            if (raw == null || host.PreProjected || host.Project == null) return raw;
+            return host.Project(raw);
         }
 
         private static JSONObject BuildEikanyaStatus()

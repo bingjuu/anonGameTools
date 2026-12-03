@@ -11,6 +11,7 @@
 #include <cstring>
 #include <deque>
 #include <list>
+#include <new>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -28,8 +29,12 @@ struct Utf8LruEntry {
 std::unordered_map<std::string, Utf8LruEntry, TransparentStringHash, TransparentStringEqual> g_cache;
 std::list<std::string_view>                                                                 g_lruOrder;
 
-std::deque<std::string>                                                        g_pendingQueue;
-std::unordered_set<std::string, TransparentStringHash, TransparentStringEqual> g_inFlightSet;
+std::deque<std::string>                                                                   g_pendingQueue;
+std::unordered_set<std::string, TransparentStringHash, TransparentStringEqual>            g_inFlightSet;
+std::unordered_map<std::string, ULONGLONG, TransparentStringHash, TransparentStringEqual> g_retryAfterMs;
+
+inline constexpr ULONGLONG kFailureRetryCooldownMs = 5000ULL;
+inline constexpr DWORD     kWinHttpReceiveTimeoutMs = 30000;
 
 bool isAsciiIgnorableOnly(const char *s, size_t len)
 {
@@ -337,9 +342,9 @@ struct PersistentWinHttpClient {
                                       WINHTTP_ACCESS_TYPE_NO_PROXY,
                                       WINHTTP_NO_PROXY_NAME,
                                       WINHTTP_NO_PROXY_BYPASS,
-                                      0));
+                                      WINHTTP_FLAG_ASYNC));
             if (!session.h) return false;
-            WinHttpSetTimeouts(session.h, 500, 500, 1500, 2000);
+            WinHttpSetTimeouts(session.h, 500, 1000, 5000, kWinHttpReceiveTimeoutMs);
         }
         if (connect.h && connectedPort == port) {
             return true;
@@ -352,7 +357,143 @@ struct PersistentWinHttpClient {
     }
 };
 
-// Synchronous persistent Keep-Alive WinHTTP request strictly owned and closed on httpBatchWorkerThread.
+struct AsyncWinHttpCtx {
+    std::atomic<long> refCount{1};
+    HANDLE            stepEvent   = nullptr;
+    HANDLE            closedEvent = nullptr;
+    std::atomic<bool> done{false};
+    std::atomic<bool> failed{false};
+    std::atomic<bool> callbackInstalled{false};
+    DWORD             asyncError  = 0;
+    DWORD             availBytes  = 0;
+    DWORD             readBytes   = 0;
+    std::string       reqBody;
+    std::vector<char> readChunk;
+
+    AsyncWinHttpCtx() noexcept
+        : stepEvent(CreateEventW(nullptr, FALSE, FALSE, nullptr))
+        , closedEvent(CreateEventW(nullptr, TRUE, FALSE, nullptr))
+    {}
+
+    ~AsyncWinHttpCtx()
+    {
+        if (stepEvent) CloseHandle(stepEvent);
+        if (closedEvent) CloseHandle(closedEvent);
+    }
+
+    void addRef() noexcept { refCount.fetch_add(1, std::memory_order_relaxed); }
+
+    void release() noexcept
+    {
+        if (refCount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            delete this;
+        }
+    }
+
+    AsyncWinHttpCtx(const AsyncWinHttpCtx &) = delete;
+    AsyncWinHttpCtx &operator=(const AsyncWinHttpCtx &) = delete;
+};
+
+struct ScopedAsyncWinHttpRequest {
+    AsyncWinHttpCtx *ctx = nullptr;
+    HINTERNET        h   = nullptr;
+
+    ScopedAsyncWinHttpRequest(AsyncWinHttpCtx *c, HINTERNET handle) noexcept : ctx(c), h(handle) {}
+
+    void close() noexcept
+    {
+        if (h) {
+            HINTERNET toClose = h;
+            h = nullptr;
+            WinHttpCloseHandle(toClose);
+            if (ctx && ctx->callbackInstalled.load(std::memory_order_acquire) && ctx->closedEvent) {
+                WaitForSingleObject(ctx->closedEvent, 5000);
+            }
+        }
+    }
+
+    ~ScopedAsyncWinHttpRequest()
+    {
+        close();
+        if (ctx) {
+            ctx->release();
+            ctx = nullptr;
+        }
+    }
+
+    ScopedAsyncWinHttpRequest(const ScopedAsyncWinHttpRequest &) = delete;
+    ScopedAsyncWinHttpRequest &operator=(const ScopedAsyncWinHttpRequest &) = delete;
+};
+
+void CALLBACK winHttpBatchCallback(HINTERNET,
+                                   DWORD_PTR dwContext,
+                                   DWORD dwInternetStatus,
+                                   LPVOID lpvStatusInformation,
+                                   DWORD dwStatusInformationLength)
+{
+    auto *ctx = reinterpret_cast<AsyncWinHttpCtx *>(dwContext);
+    if (!ctx) return;
+
+    switch (dwInternetStatus) {
+    case WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE:
+    case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE:
+        ctx->done.store(true, std::memory_order_release);
+        if (ctx->stepEvent) SetEvent(ctx->stepEvent);
+        break;
+    case WINHTTP_CALLBACK_STATUS_DATA_AVAILABLE:
+        if (lpvStatusInformation && dwStatusInformationLength >= sizeof(DWORD)) {
+            ctx->availBytes = *reinterpret_cast<const DWORD *>(lpvStatusInformation);
+        } else {
+            ctx->availBytes = 0;
+        }
+        ctx->done.store(true, std::memory_order_release);
+        if (ctx->stepEvent) SetEvent(ctx->stepEvent);
+        break;
+    case WINHTTP_CALLBACK_STATUS_READ_COMPLETE:
+        ctx->readBytes = dwStatusInformationLength;
+        ctx->done.store(true, std::memory_order_release);
+        if (ctx->stepEvent) SetEvent(ctx->stepEvent);
+        break;
+    case WINHTTP_CALLBACK_STATUS_REQUEST_ERROR:
+        if (lpvStatusInformation && dwStatusInformationLength >= sizeof(WINHTTP_ASYNC_RESULT)) {
+            ctx->asyncError = reinterpret_cast<const WINHTTP_ASYNC_RESULT *>(lpvStatusInformation)->dwError;
+        } else {
+            ctx->asyncError = ERROR_WINHTTP_OPERATION_CANCELLED;
+        }
+        ctx->failed.store(true, std::memory_order_release);
+        ctx->done.store(true, std::memory_order_release);
+        if (ctx->stepEvent) SetEvent(ctx->stepEvent);
+        break;
+    case WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING:
+        if (ctx->closedEvent) SetEvent(ctx->closedEvent);
+        ctx->release();
+        break;
+    default:
+        break;
+    }
+}
+
+bool waitAsyncWinHttpStep(AsyncWinHttpCtx &ctx, DWORD maxWaitMs) noexcept
+{
+    const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(maxWaitMs);
+    for (;;) {
+        if (g_unloading.load(std::memory_order_acquire) != 0) return false;
+        if (ctx.done.load(std::memory_order_acquire)) {
+            return !ctx.failed.load(std::memory_order_acquire);
+        }
+        const ULONGLONG now = GetTickCount64();
+        if (now >= deadline) {
+            ctx.asyncError = ERROR_WINHTTP_TIMEOUT;
+            return false;
+        }
+        const ULONGLONG remain = deadline - now;
+        const DWORD slice = static_cast<DWORD>(remain < 50ULL ? remain : 50ULL);
+        WaitForSingleObject(ctx.stepEvent, slice);
+    }
+}
+
+// Persistent Keep-Alive async WinHTTP request strictly owned and closed on httpBatchWorkerThread,
+// allowing prompt abort on DLL unload without shrinking the 30s receive timeout.
 bool postBatchViaWinHttp(PersistentWinHttpClient &httpClient,
                          uint32_t port,
                          const std::string &sessionId,
@@ -376,70 +517,145 @@ bool postBatchViaWinHttp(PersistentWinHttpClient &httpClient,
         if (g_unloading.load(std::memory_order_acquire) != 0) return false;
         if (!httpClient.ensureConnected(port)) return false;
 
-        WinHttpHandle hRequest(WinHttpOpenRequest(httpClient.connect.h,
-                                                  L"POST",
-                                                  L"/batch",
-                                                  nullptr,
-                                                  WINHTTP_NO_REFERER,
-                                                  WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                                  0));
-        if (!hRequest.h) {
+        auto *ctx = new (std::nothrow) AsyncWinHttpCtx();
+        if (!ctx || !ctx->stepEvent || !ctx->closedEvent) {
+            if (ctx) ctx->release();
+            return false;
+        }
+        ctx->reqBody = reqBody;
+
+        ScopedAsyncWinHttpRequest req(
+            ctx,
+            WinHttpOpenRequest(httpClient.connect.h,
+                               L"POST",
+                               L"/batch",
+                               nullptr,
+                               WINHTTP_NO_REFERER,
+                               WINHTTP_DEFAULT_ACCEPT_TYPES,
+                               0));
+        if (!req.h) {
+            req.close();
             httpClient.resetConnection();
             continue;
         }
 
-        if (g_unloading.load(std::memory_order_acquire) != 0) return false;
+        DWORD_PTR ctxPtr = reinterpret_cast<DWORD_PTR>(ctx);
+        WinHttpSetOption(req.h, WINHTTP_OPTION_CONTEXT_VALUE, &ctxPtr, sizeof(ctxPtr));
+        ctx->addRef(); // callback reference; released only in WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING
+        if (WinHttpSetStatusCallback(req.h,
+                                     &winHttpBatchCallback,
+                                     WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES,
+                                     0)
+            == WINHTTP_INVALID_STATUS_CALLBACK) {
+            ctx->release();
+            req.close();
+            httpClient.resetConnection();
+            return false;
+        }
+        ctx->callbackInstalled.store(true, std::memory_order_release);
 
-        if (!WinHttpSendRequest(hRequest.h,
+        if (g_unloading.load(std::memory_order_acquire) != 0) {
+            req.close();
+            httpClient.resetConnection();
+            return false;
+        }
+
+        ctx->done.store(false, std::memory_order_release);
+        ctx->failed.store(false, std::memory_order_release);
+        ctx->asyncError = 0;
+        ResetEvent(ctx->stepEvent);
+        if (!WinHttpSendRequest(req.h,
                                 headers.c_str(),
                                 static_cast<DWORD>(headers.size()),
-                                const_cast<char *>(reqBody.data()),
-                                static_cast<DWORD>(reqBody.size()),
-                                static_cast<DWORD>(reqBody.size()),
-                                0)
-            || !WinHttpReceiveResponse(hRequest.h, nullptr)) {
+                                const_cast<char *>(ctx->reqBody.data()),
+                                static_cast<DWORD>(ctx->reqBody.size()),
+                                static_cast<DWORD>(ctx->reqBody.size()),
+                                ctxPtr)
+            || !waitAsyncWinHttpStep(*ctx, 10000)) {
+            const DWORD errCode = ctx->asyncError;
+            req.close();
             httpClient.resetConnection();
+            if (g_unloading.load(std::memory_order_acquire) != 0 || errCode == ERROR_WINHTTP_TIMEOUT) {
+                return false;
+            }
             continue;
         }
 
-        if (g_unloading.load(std::memory_order_acquire) != 0) return false;
+        ctx->done.store(false, std::memory_order_release);
+        ctx->failed.store(false, std::memory_order_release);
+        ctx->asyncError = 0;
+        ResetEvent(ctx->stepEvent);
+        if (!WinHttpReceiveResponse(req.h, nullptr)
+            || !waitAsyncWinHttpStep(*ctx, kWinHttpReceiveTimeoutMs + 2000)) {
+            const DWORD errCode = ctx->asyncError;
+            req.close();
+            httpClient.resetConnection();
+            if (g_unloading.load(std::memory_order_acquire) != 0 || errCode == ERROR_WINHTTP_TIMEOUT) {
+                return false;
+            }
+            continue;
+        }
+
+        if (g_unloading.load(std::memory_order_acquire) != 0) {
+            req.close();
+            httpClient.resetConnection();
+            return false;
+        }
 
         DWORD statusCode = 0;
         DWORD statusSize = sizeof(statusCode);
-        if (!WinHttpQueryHeaders(hRequest.h,
+        if (!WinHttpQueryHeaders(req.h,
                                  WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                                  WINHTTP_HEADER_NAME_BY_INDEX,
                                  &statusCode,
                                  &statusSize,
                                  WINHTTP_NO_HEADER_INDEX)
             || statusCode != 200) {
+            req.close();
             return false;
         }
 
         std::string respBody;
         while (g_unloading.load(std::memory_order_acquire) == 0) {
-            DWORD avail = 0;
-            if (!WinHttpQueryDataAvailable(hRequest.h, &avail)) {
+            ctx->done.store(false, std::memory_order_release);
+            ctx->failed.store(false, std::memory_order_release);
+            ctx->availBytes = 0;
+            ResetEvent(ctx->stepEvent);
+            if (!WinHttpQueryDataAvailable(req.h, nullptr)
+                || !waitAsyncWinHttpStep(*ctx, kWinHttpReceiveTimeoutMs + 2000)) {
+                req.close();
                 httpClient.resetConnection();
                 return false;
             }
+            const DWORD avail = ctx->availBytes;
             if (avail == 0) break;
             if (respBody.size() + avail > kMaxResponseBytes) {
+                req.close();
                 httpClient.resetConnection();
                 return false;
             }
-            const size_t oldSz = respBody.size();
-            respBody.resize(oldSz + avail);
-            DWORD readNow = 0;
-            if (!WinHttpReadData(hRequest.h, &respBody[oldSz], avail, &readNow)) {
+            ctx->readChunk.resize(avail);
+            ctx->done.store(false, std::memory_order_release);
+            ctx->failed.store(false, std::memory_order_release);
+            ctx->readBytes = 0;
+            ResetEvent(ctx->stepEvent);
+            if (!WinHttpReadData(req.h, ctx->readChunk.data(), avail, nullptr)
+                || !waitAsyncWinHttpStep(*ctx, kWinHttpReceiveTimeoutMs + 2000)) {
+                req.close();
                 httpClient.resetConnection();
                 return false;
             }
-            respBody.resize(oldSz + readNow);
+            const DWORD readNow = ctx->readBytes;
             if (readNow == 0) break;
+            respBody.append(ctx->readChunk.data(), readNow);
         }
 
-        if (g_unloading.load(std::memory_order_acquire) != 0) return false;
+        if (g_unloading.load(std::memory_order_acquire) != 0) {
+            req.close();
+            httpClient.resetConnection();
+            return false;
+        }
+        req.close();
         return !respBody.empty()
             && parseTranslationsJson(respBody, translationsOut)
             && translationsOut.size() == batch.size();
@@ -519,9 +735,11 @@ DWORD WINAPI httpBatchWorkerThread(LPVOID)
                 token.assign(s->translationToken, strnlen(s->translationToken, sizeof(s->translationToken)));
             }
 
+            bool batchSucceeded = false;
             if (enabled && port > 0) {
                 std::vector<std::string> translated;
                 if (postBatchViaWinHttp(httpClient, port, sessionId, token, batch, translated)) {
+                    batchSucceeded = true;
                     LONG added = 0;
                     AcquireSRWLockExclusive(&g_cacheLock);
                     for (size_t i = 0; i < batch.size(); ++i) {
@@ -542,8 +760,19 @@ DWORD WINAPI httpBatchWorkerThread(LPVOID)
             }
 
             EnterCriticalSection(&g_queueLock);
+            const ULONGLONG retryUntil = (!batchSucceeded && enabled && port > 0)
+                ? (GetTickCount64() + kFailureRetryCooldownMs)
+                : 0ULL;
+            if (retryUntil != 0ULL && g_retryAfterMs.size() >= kMaxPendingQueue) {
+                g_retryAfterMs.clear();
+            }
             for (const auto &item : batch) {
                 g_inFlightSet.erase(item);
+                if (retryUntil != 0ULL) {
+                    g_retryAfterMs[item] = retryUntil;
+                } else if (batchSucceeded) {
+                    g_retryAfterMs.erase(item);
+                }
             }
             LeaveCriticalSection(&g_queueLock);
         }
@@ -568,10 +797,10 @@ int lookupAndQueueTranslation(const char *srcBytes, int srcLen, char *dstBuf, in
         keyView = convertedUtf8;
     }
 
-    // 1. O(1) bounded LRU cache lookup (<0.01ms, zero network I/O)
+    // 1. O(1) concurrent read cache lookup (<0.01ms, shared SRWLOCK, zero network I/O)
     int hitLen = 0;
     bool hit = false;
-    AcquireSRWLockExclusive(&g_cacheLock);
+    AcquireSRWLockShared(&g_cacheLock);
     const auto it = g_cache.find(keyView);
     if (it != g_cache.end()) {
         const std::string &val = it->second.value;
@@ -581,12 +810,9 @@ int lookupAndQueueTranslation(const char *srcBytes, int srcLen, char *dstBuf, in
         std::memcpy(dstBuf, val.data(), copyLen);
         dstBuf[copyLen] = '\0';
         hitLen = static_cast<int>(copyLen);
-        if (it->second.lruIt != g_lruOrder.begin()) {
-            g_lruOrder.splice(g_lruOrder.begin(), g_lruOrder, it->second.lruIt);
-        }
         hit = true;
     }
-    ReleaseSRWLockExclusive(&g_cacheLock);
+    ReleaseSRWLockShared(&g_cacheLock);
 
     if (hit) {
         if (RgssBridgeSharedState *s = g_shared.load(std::memory_order_acquire)) {
@@ -599,10 +825,21 @@ int lookupAndQueueTranslation(const char *srcBytes, int srcLen, char *dstBuf, in
     if (g_queueLockInit && g_queueEvent) {
         EnterCriticalSection(&g_queueLock);
         if (g_pendingQueue.size() < kMaxPendingQueue && g_inFlightSet.find(keyView) == g_inFlightSet.end()) {
-            std::string keyOwned = convertedUtf8.empty() ? std::string(keyView) : std::move(convertedUtf8);
-            g_inFlightSet.insert(keyOwned);
-            g_pendingQueue.push_back(std::move(keyOwned));
-            SetEvent(g_queueEvent);
+            bool inCooldown = false;
+            auto retryIt = g_retryAfterMs.find(keyView);
+            if (retryIt != g_retryAfterMs.end()) {
+                if (GetTickCount64() < retryIt->second) {
+                    inCooldown = true;
+                } else {
+                    g_retryAfterMs.erase(retryIt);
+                }
+            }
+            if (!inCooldown) {
+                std::string keyOwned = convertedUtf8.empty() ? std::string(keyView) : std::move(convertedUtf8);
+                g_inFlightSet.insert(keyOwned);
+                g_pendingQueue.push_back(std::move(keyOwned));
+                SetEvent(g_queueEvent);
+            }
         }
         LeaveCriticalSection(&g_queueLock);
     }

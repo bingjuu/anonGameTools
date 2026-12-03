@@ -163,6 +163,7 @@ namespace UnityTools
         {
             if (path == "/objects/find") return access.FindFrames(args);
             if (path == "/objects/inspect") return access.InspectFrames(args);
+            if (path == "/types/search") return TypeSearch.SearchFrames(args);
             if (path == "/mosaic/candidates") return access.MosaicFrames();
             if (path == "/mosaic/inspect") return MosaicInspector.InspectFrames(args, mosaicHost);
             if (path == "/values/search") return access.SearchValues(args);
@@ -183,16 +184,16 @@ namespace UnityTools
                 IsAlive = Il2CppObjectAccess.Alive,
                 SameObject = Il2CppObjectAccess.Same,
                 IsField = Il2CppObjectAccess.FieldBacked,
-                FindRenderers = () => FindLoadedIl2Cpp(typeof(Renderer)),
-                FindGraphics = () => FindLoadedIl2Cpp(Type.GetType("UnityEngine.UI.Graphic, UnityEngine.UI")),
-                FindCameras = () => FindLoadedIl2Cpp(typeof(Camera)),
-                FindMonoBehaviours = () => FindLoadedIl2Cpp(typeof(MonoBehaviour)),
+                FindRenderers = () => FindLoadedIl2Cpp(typeof(Renderer), project: false),
+                FindGraphics = () => FindLoadedIl2Cpp(Type.GetType("UnityEngine.UI.Graphic, UnityEngine.UI"), project: false),
+                FindCameras = () => FindLoadedIl2Cpp(typeof(Camera), project: false),
+                FindMonoBehaviours = () => FindLoadedIl2Cpp(typeof(MonoBehaviour), gameOnly: true, project: false),
                 GetCameraEffects = cam => {
                     var list = new List<object>();
                     var component = cam as Component;
                     if (component != null && component.gameObject != null)
                         foreach (var mb in component.gameObject.GetComponents<MonoBehaviour>())
-                            if (Il2CppObjectAccess.Alive(mb)) list.Add(access.ProjectForBridge(mb));
+                            if (Il2CppObjectAccess.Alive(mb)) list.Add(mb);
                     return list;
                 },
                 SceneSummary = BuildSceneSummary,
@@ -476,7 +477,7 @@ namespace UnityTools
             }
         }
 
-        private static IEnumerable<object> FindLoadedIl2Cpp(Type type, bool gameOnly = false)
+        private static IEnumerable<object> FindLoadedIl2Cpp(Type type, bool gameOnly = false, bool project = true)
         {
             if (type == null) yield break;
             var nativeType = Il2CppType.From(type, false);
@@ -487,7 +488,7 @@ namespace UnityTools
                 if (gameOnly && !Il2CppNativeRuntime.IsGameObject(item)) continue;
                 var comp = item.TryCast<Component>();
                 if (comp == null || comp.gameObject == null || !comp.gameObject.scene.isLoaded) continue;
-                yield return access.ProjectForBridge(comp);
+                yield return project ? access.ProjectForBridge(comp) : (object)comp;
             }
         }
 

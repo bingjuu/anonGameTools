@@ -154,6 +154,15 @@ UnityAgentController::UnityAgentController(QObject *parent) : QObject(parent)
         if (!visible.trimmed().isEmpty()) m_emittedVisibleDelta = true;
         emit assistantDelta(visible);
     });
+    m_streamDeadlineTimer.setSingleShot(true);
+    connect(&m_streamDeadlineTimer, &QTimer::timeout, this, [this] {
+        if (!active() || !m_modelReply) return;
+        m_streamTimedOut = true;
+        LogManager::instance().addLog(m_lang == 1
+            ? QStringLiteral("[Agent] 模型响应总耗时超出上限，主动中止并进入重试/收口。")
+            : QStringLiteral("[Agent] Model response exceeded total deadline; aborting request."));
+        m_modelReply->abort();
+    });
 }
 
 UnityAgentController::~UnityAgentController()
@@ -207,6 +216,7 @@ void UnityAgentController::bindClient(CheatBridgeClient *client, const QJsonObje
     if (sessionId != m_session.sessionId) {
         if (active() && !m_session.sessionId.isEmpty()) cancel();
         m_hooks = {}; m_releasedObjects.clear();   // 换游戏：上一局的会话状态作废，聊天历史保留
+        m_capabilitiesFetched = false; m_capsSessionKey.clear();
         if (!active()) m_session = {};
     }
     if (m_client) disconnect(m_client, nullptr, this, nullptr);
@@ -236,6 +246,7 @@ void UnityAgentController::setWebCdpBridge(WebCdpBridge *bridge)
     connect(bridge, &WebCdpBridge::connected, this, [this](const QJsonObject &caps) {
         if (!m_client || !m_client->isConnected()) {
             m_capabilities = normalizeNonUnityCapabilities(ActiveBackend::WebCdp, caps);
+            m_capabilitiesFetched = false; m_capsSessionKey.clear();
         }
     });
     connect(bridge, &WebCdpBridge::disconnected, this, [this]() {
@@ -244,6 +255,7 @@ void UnityAgentController::setWebCdpBridge(WebCdpBridge *bridge)
         }
         if (!m_client || !m_client->isConnected()) {
             m_capabilities = {};
+            m_capabilitiesFetched = false; m_capsSessionKey.clear();
         }
     });
     if (bridge->isConnected() && (!m_client || !m_client->isConnected())) {
@@ -261,6 +273,7 @@ void UnityAgentController::setRenPyBridge(RenPyBridge *bridge)
     connect(bridge, &RenPyBridge::connected, this, [this](const QJsonObject &caps) {
         if ((!m_client || !m_client->isConnected()) && (!m_webCdpBridge || !m_webCdpBridge->isConnected())) {
             m_capabilities = normalizeNonUnityCapabilities(ActiveBackend::RenPy, caps);
+            m_capabilitiesFetched = false; m_capsSessionKey.clear();
         }
     });
     connect(bridge, &RenPyBridge::disconnected, this, [this]() {
@@ -269,6 +282,7 @@ void UnityAgentController::setRenPyBridge(RenPyBridge *bridge)
         }
         if ((!m_client || !m_client->isConnected()) && (!m_webCdpBridge || !m_webCdpBridge->isConnected())) {
             m_capabilities = {};
+            m_capabilitiesFetched = false; m_capsSessionKey.clear();
         }
     });
     if (bridge->isConnected() && (!m_client || !m_client->isConnected()) && (!m_webCdpBridge || !m_webCdpBridge->isConnected())) {
@@ -371,6 +385,9 @@ void UnityAgentController::cancel()
     if (reply) reply->abort();
     if (m_memAnalyzeCancel) m_memAnalyzeCancel->store(true, std::memory_order_relaxed);
     m_deltaTimer.stop();
+    m_streamDeadlineTimer.stop();
+    m_streamTimedOut = false;
+    m_networkRetries = 0;
     m_streamText.clear();
     m_emittedVisibleDelta = false;
     if (m_turnBackend == ActiveBackend::Unity && m_client && !m_bridgeId.isEmpty()) m_client->cancelRequest(m_bridgeId);
@@ -401,6 +418,9 @@ void UnityAgentController::setState(const QString &state)
 void UnityAgentController::fail(const QString &reason, const QString &state)
 {
     m_deltaTimer.stop();
+    m_streamDeadlineTimer.stop();
+    m_streamTimedOut = false;
+    m_networkRetries = 0;
     m_streamText.clear();
     m_emittedVisibleDelta = false;
     // 对账/状态查询自身失败不得把"可能已执行"的 unknown 证据改写成 failed——那会诱导模型重试 add
@@ -423,6 +443,8 @@ void UnityAgentController::retainTurn()
 void UnityAgentController::clearConversation()
 {
     cancel(); m_history = {}; m_messages = {}; m_session = {}; m_hooks = {}; m_releasedObjects.clear();
+    m_capabilitiesFetched = false; m_capsSessionKey.clear();
+    m_readOnlyExploreRounds = m_repeatedProgressRounds = 0; m_exploreReminderSent = false; m_lastProgressText.clear();
     m_anchorUsage = -1; m_compactionFailures = 0; m_autoCompaction = true;
 }
 

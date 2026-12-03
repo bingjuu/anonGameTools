@@ -11,6 +11,7 @@
 #include <QFileInfo>
 #include <QHostAddress>
 #include <QJsonDocument>
+#include <QNetworkProxy>
 #include <QNetworkRequest>
 #include <QRegularExpression>
 #include <QScopeGuard>
@@ -18,6 +19,7 @@
 #include <QUrl>
 
 #include <chrono>
+#include <vector>
 
 using json = nlohmann::json;
 
@@ -55,6 +57,131 @@ WorkerHttpSlot *currentWorkerHttpSlot()
 }
 
 } // namespace ts_detail
+
+namespace {
+
+QString stripCodeFences(const QString &raw)
+{
+    const QString s = raw.trimmed();
+    if (!s.startsWith(QLatin1String("```")))
+        return s;
+    const qsizetype firstNewline = s.indexOf(QLatin1Char('\n'));
+    if (firstNewline < 0) {
+        if (s.size() >= 6 && s.endsWith(QLatin1String("```")))
+            return s.mid(3, s.size() - 6).trimmed();
+        return s;
+    }
+    const QString trimmedInner = s.mid(firstNewline + 1).trimmed();
+    if (trimmedInner.endsWith(QLatin1String("```"))) {
+        const qsizetype lastNl = trimmedInner.lastIndexOf(QLatin1Char('\n'));
+        if (lastNl < 0 || trimmedInner.mid(lastNl + 1).trimmed() == QLatin1String("```")) {
+            QString out = trimmedInner;
+            out.chop(3);
+            return out.trimmed();
+        }
+    }
+    return s;
+}
+
+bool tryParseJsonStringArray(const std::string &utf8, int batchCount, QStringList *out, bool *sawValidJsonArray)
+{
+    const auto values = json::parse(utf8, nullptr, false);
+    if (!values.is_array())
+        return false;
+    if (sawValidJsonArray)
+        *sawValidJsonArray = true;
+    if (values.size() != size_t(batchCount))
+        return false;
+    QStringList parsed;
+    parsed.reserve(batchCount);
+    for (const auto &value : values) {
+        if (!value.is_string())
+            return false;
+        parsed.append(QString::fromStdString(value.get_ref<const std::string &>()));
+    }
+    *out = std::move(parsed);
+    return true;
+}
+
+std::vector<std::string> extractOutermostArraySpans(const std::string &s)
+{
+    std::vector<std::string> spans;
+    int depth = 0;
+    size_t start = 0;
+    bool inString = false;
+    bool escaped = false;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const char ch = s[i];
+        if (depth == 0) {
+            if (ch == '[') {
+                depth = 1;
+                start = i;
+                inString = false;
+                escaped = false;
+            }
+            continue;
+        }
+        if (inString) {
+            if (escaped) {
+                escaped = false;
+            } else if (ch == '\\') {
+                escaped = true;
+            } else if (ch == '"') {
+                inString = false;
+            }
+            continue;
+        }
+        if (ch == '"') {
+            inString = true;
+        } else if (ch == '[') {
+            ++depth;
+        } else if (ch == ']') {
+            --depth;
+            if (depth == 0)
+                spans.push_back(s.substr(start, i - start + 1));
+        }
+    }
+    return spans;
+}
+
+bool isJsonSyntaxFragment(const QString &raw)
+{
+    const QString t = raw.trimmed();
+    if (t == QLatin1String("[") || t == QLatin1String("]")
+        || t == QLatin1String("{") || t == QLatin1String("}")
+        || t == QLatin1String("],") || t == QLatin1String("},")
+        || t == QLatin1String(",")
+        || t.startsWith(QLatin1String("[\""))
+        || t.endsWith(QLatin1String("\"]"))
+        || t.endsWith(QLatin1String("\","))) {
+        return true;
+    }
+    if (t.startsWith(QLatin1Char('['))) {
+        qsizetype i = 1;
+        while (i < t.size() && t[i].isSpace()) ++i;
+        if (i < t.size() && (t[i] == QLatin1Char('"') || t[i] == QLatin1Char('{'))) {
+            return true;
+        }
+    }
+    if (t.endsWith(QLatin1Char(']'))) {
+        qsizetype i = t.size() - 2;
+        while (i >= 0 && t[i].isSpace()) --i;
+        if (i >= 0 && (t[i] == QLatin1Char('"') || t[i] == QLatin1Char('}'))) {
+            return true;
+        }
+    }
+    if (t.startsWith(QLatin1Char('{'))) {
+        qsizetype i = 1;
+        while (i < t.size() && t[i].isSpace()) ++i;
+        if (i < t.size() && (t[i] == QLatin1Char('"') || t[i] == QLatin1Char('}') || t[i] == QLatin1Char('['))) {
+            return true;
+        }
+    }
+    static const QRegularExpression kJsonKeyColon(QStringLiteral(R"(^"[^"]+"\s*:)"));
+    return kJsonKeyColon.match(t).hasMatch();
+}
+
+} // namespace
 
 void TranslationServer::updateConfig(const AppConfig &next)
 {
@@ -125,7 +252,9 @@ QJsonArray TranslationServer::buildMessages(const AppConfig &cfg, const QString 
     if (!glossaryBlock.isEmpty())
         prompt += "\n" + glossaryBlock;
     prompt += "\nBatch output: return ONLY a JSON array of strings in input order. "
-              "Each element is one item, preserve newlines inside elements. No XML wrappers.";
+              "This JSON array format overrides any earlier plain-text or line-by-line output instruction: "
+              "even for a single item, wrap every translated item as a JSON string inside [\"...\"], "
+              "preserving newlines inside elements, with no XML wrappers or extra prose.";
     *system = prompt;
 
     QJsonArray messages;
@@ -137,18 +266,71 @@ QJsonArray TranslationServer::buildMessages(const AppConfig &cfg, const QString 
     return messages;
 }
 
-bool TranslationServer::parseBatch(const llm::Result &r, int batchCount, QStringList *out)
+bool TranslationServer::parseBatch(const llm::Result &r, int batchCount, QStringList *out, bool allowLineFallback)
 {
-    // 推理模型：r.text 已去掉最后一个 </think> 及其之前的全部内容（Ruling 17）
-    const auto values = json::parse(r.text.toStdString(), nullptr, false);
-    if (!values.is_array() || values.size() != size_t(batchCount))
+    if (batchCount <= 0 || !out)
         return false;
-    out->clear();
-    for (const auto &value : values) {
-        if (!value.is_string()) return false;
-        out->append(QString::fromStdString(value.get<std::string>()));
+
+    // 推理模型：r.text 已去掉最后一个 </think> 及其之前的全部内容（Ruling 17）
+    const QString cleaned = stripCodeFences(r.text);
+    if (cleaned.isEmpty())
+        return false;
+
+    const std::string utf8 = cleaned.toStdString();
+    bool sawValidJsonArray = false;
+    if (tryParseJsonStringArray(utf8, batchCount, out, &sawValidJsonArray))
+        return true;
+    if (sawValidJsonArray)
+        return false;
+
+    // 若文本中夹杂说明文字，仅当存在唯一最外层合法 JSON 数组且元素全为 string、数量严格匹配时接受
+    const std::vector<std::string> spans = extractOutermostArraySpans(utf8);
+    std::vector<std::string> validArraySpans;
+    for (const std::string &span : spans) {
+        const auto parsed = json::parse(span, nullptr, false);
+        if (parsed.is_array())
+            validArraySpans.push_back(span);
     }
-    return true;
+    if (validArraySpans.size() == 1)
+        return tryParseJsonStringArray(validArraySpans.front(), batchCount, out, nullptr);
+    if (validArraySpans.size() > 1)
+        return false;
+
+    if (batchCount == 1) {
+        if (isJsonSyntaxFragment(cleaned))
+            return false;
+        const auto scalar = json::parse(utf8, nullptr, false);
+        if (!scalar.is_discarded() && !scalar.is_string())
+            return false;
+        out->clear();
+        if (scalar.is_string()) {
+            out->append(QString::fromStdString(scalar.get_ref<const std::string &>()));
+        } else {
+            out->append(cleaned);
+        }
+        return true;
+    }
+
+    if (allowLineFallback) {
+        QString normalized = cleaned;
+        normalized.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+        normalized.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+        QStringList lines;
+        for (const QString &rawLine : normalized.split(QLatin1Char('\n'))) {
+            const QString line = rawLine.trimmed();
+            if (line.isEmpty())
+                continue;
+            if (isJsonSyntaxFragment(line))
+                return false;
+            lines.append(line);
+        }
+        if (lines.size() == batchCount) {
+            *out = std::move(lines);
+            return true;
+        }
+    }
+
+    return false;
 }
 
 bool TranslationServer::isLoopbackUrl(const QString &url)
@@ -247,6 +429,22 @@ QString TranslationServer::askModelOnce(const QString &batch, const QString &cli
     if ((ep.format == llm::ApiFormat::Chat || ep.format == llm::ApiFormat::Responses)
         && (ep.isBuiltInLocal || ep.modelName.contains("galtransl", Qt::CaseInsensitive) || ep.modelName.contains("sakura", Qt::CaseInsensitive)))
         body["top_p"] = 0.8;
+    // 内置本地 llama-server：注入 OpenAI/llama.cpp 标准 JSON Schema 采样约束，锁定定长字符串数组
+    if (ep.isBuiltInLocal && ep.format == llm::ApiFormat::Chat && batchCount > 0) {
+        body["response_format"] = QJsonObject{
+            {QStringLiteral("type"), QStringLiteral("json_schema")},
+            {QStringLiteral("json_schema"), QJsonObject{
+                {QStringLiteral("name"), QStringLiteral("translation_batch")},
+                {QStringLiteral("strict"), true},
+                {QStringLiteral("schema"), QJsonObject{
+                    {QStringLiteral("type"), QStringLiteral("array")},
+                    {QStringLiteral("minItems"), batchCount},
+                    {QStringLiteral("maxItems"), batchCount},
+                    {QStringLiteral("items"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")}}}
+                }}
+            }}
+        };
+    }
 
     // 复用工作线程栈上的 WorkerHttpSlot（线程退出前显式析构，严禁 thread_local QNetworkAccessManager）；
     // 析构顺序仍为：reply → (fallback/slot) manager → 累加器
@@ -269,6 +467,12 @@ QString TranslationServer::askModelOnce(const QString &batch, const QString &cli
         httpPtr = fallbackHttp.get();
     }
     QNetworkAccessManager &http = *httpPtr;
+    const QNetworkProxy desiredProxy(
+        (ep.isBuiltInLocal || isLoopbackUrl(ep.apiAddress))
+            ? QNetworkProxy::NoProxy
+            : QNetworkProxy::DefaultProxy);
+    if (http.proxy() != desiredProxy)
+        http.setProxy(desiredProxy);
     const auto updateIdle = qScopeGuard([slot]() {
         if (slot && slot->nam)
             slot->idleTimer.restart();
@@ -330,14 +534,31 @@ QString TranslationServer::askModelOnce(const QString &batch, const QString &cli
 
     try {
         const llm::Result result = llm::parse(ep.format, stream.finish());
+        if (!result.ok) {
+            trace(requestId, attempt, "Failed to parse model HTTP response");
+            return QString();
+        }
         const QJsonValue content = result.message.value("content");
         if (!content.isString()) {
             trace(requestId, attempt, "Response missing string choices[0].message.content");
             return QString();
         }
         trace(requestId, attempt, "Model response: " + content.toString());
+        bool allowLineFallback = false;
+        if (batchCount > 1) {
+            const auto src = json::parse(batch.toStdString(), nullptr, false);
+            if (src.is_array() && src.size() == size_t(batchCount)) {
+                allowLineFallback = true;
+                for (const auto &item : src) {
+                    if (!item.is_string() || item.get_ref<const std::string &>().find('\n') != std::string::npos) {
+                        allowLineFallback = false;
+                        break;
+                    }
+                }
+            }
+        }
         QStringList values;
-        if (!parseBatch(result, batchCount, &values)) {
+        if (!parseBatch(result, batchCount, &values, allowLineFallback)) {
             const auto got = json::parse(result.text.toStdString(), nullptr, false); // 只在失败路径再解析一次，写明收到了什么
             trace(requestId, attempt, QString("Batch is not a JSON array of %1 strings; received %2").arg(batchCount)
                 .arg(got.is_array() ? QString("array of %1 items").arg(got.size()) : got.is_discarded() ? QString("invalid JSON") : QString(got.type_name())));

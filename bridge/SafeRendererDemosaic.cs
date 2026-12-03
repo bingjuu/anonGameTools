@@ -26,7 +26,7 @@ namespace UnityTools
         public const string PluginGuid = "UnityTools.SafeRendererDemosaic";
         public const string ConfigFileName = "UnityTools.SafeRendererDemosaic.cfg";
         public const string DefaultKeywords = "mozaic/mosaic/mozaik/mosaik/pixelate/censor/cenzor/masaco";
-        public const float DefaultScanIntervalSeconds = 5.0f;
+        public const float DefaultScanIntervalSeconds = 15.0f;
 
         private const BindingFlags StaticFlags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
         private const BindingFlags InstanceFlags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
@@ -49,6 +49,10 @@ namespace UnityTools
             public Type Il2CppTypeHelper;
             public Type DelegateSupportType;
             public Func<IEnumerable<object>> FindRenderersOverride;
+            internal bool _findResolved;
+            internal MethodInfo _findMethod;
+            internal object _findArg;
+            internal bool _findTakesArg;
         }
 
         private static bool _installed;
@@ -65,12 +69,13 @@ namespace UnityTools
         private static RuntimeEnv _activeEnv;
         private static Action<string> _activeLog;
         private static readonly object CleanMarker = new object();
+        private const int MaxCleanRendererCache = 16384;
         private static readonly HashSet<long> _cleanRendererPtrs = new HashSet<long>();
         private static ConditionalWeakTable<object, object> _cleanManagedRenderers = new ConditionalWeakTable<object, object>();
         private static int _cleanManagedCount;
         private static readonly Dictionary<TypePair, MethodInfo> _castMethodCache = new Dictionary<TypePair, MethodInfo>();
         private const long FrameBudgetMs = 4;
-        private static List<object> _pendingScanRenderers;
+        private static IList _pendingScanRenderers;
         private static int _scanCursor;
         public static long FrameBudgetMsOverride = -1;
 
@@ -102,6 +107,8 @@ namespace UnityTools
         {
             if (nativePtr != 0)
             {
+                if (_cleanRendererPtrs.Count >= MaxCleanRendererCache && !_cleanRendererPtrs.Contains(nativePtr))
+                    _cleanRendererPtrs.Clear();
                 _cleanRendererPtrs.Add(nativePtr);
                 return;
             }
@@ -109,6 +116,11 @@ namespace UnityTools
             object existing;
             if (!_cleanManagedRenderers.TryGetValue(renderer, out existing))
             {
+                if (_cleanManagedCount >= MaxCleanRendererCache)
+                {
+                    _cleanManagedRenderers = new ConditionalWeakTable<object, object>();
+                    _cleanManagedCount = 0;
+                }
                 _cleanManagedRenderers.Add(renderer, CleanMarker);
                 ++_cleanManagedCount;
             }
@@ -175,7 +187,7 @@ namespace UnityTools
                 if (_enabled)
                 {
                     SafeLog(log, "[SafeRendererDemosaic] Enabled (sharedMaterials-only, keywords=" + (_keywordsEntry.Value ?? "") + ")");
-                    ScanNow();
+                    ScanNow(true);
                 }
             }
             catch (Exception error)
@@ -192,9 +204,9 @@ namespace UnityTools
                 _config.Reload();
                 ApplyConfigValues();
                 ClearCleanRenderers();
-                _sceneDirty = true;
+                _sceneDirty = false;
                 _nextScanTime = 0f;
-                if (_enabled) ScanNow();
+                if (_enabled) ScanNow(true);
             }
             catch (Exception error)
             {
@@ -248,42 +260,46 @@ namespace UnityTools
                         _scanCursor = 0;
                         return 0;
                     }
-                    var list = renderers as List<object>;
-                    if (list == null)
-                    {
-                        list = new List<object>();
-                        foreach (var item in renderers) list.Add(item);
-                    }
-                    _pendingScanRenderers = list;
+                    _pendingScanRenderers = renderers;
                     _scanCursor = 0;
                 }
 
                 var clock = budgetSliced ? Stopwatch.StartNew() : null;
                 long budgetMs = FrameBudgetMsOverride >= 0 ? FrameBudgetMsOverride : FrameBudgetMs;
                 int processedInSlice = 0;
+                int total = _pendingScanRenderers.Count;
+                var rendererType = _activeEnv.RendererType;
 
-                while (_scanCursor < _pendingScanRenderers.Count)
+                while (_scanCursor < total)
                 {
                     if (budgetSliced && processedInSlice > 0 && clock.ElapsedMilliseconds >= budgetMs)
                         return disabled;
 
-                    var renderer = _pendingScanRenderers[_scanCursor++];
+                    var raw = _pendingScanRenderers[_scanCursor++];
                     ++processedInSlice;
                     try
                     {
+                        if (raw == null) continue;
+                        var nativePtr = FontFallback.TryGetIl2CppPointer(raw).ToInt64();
+                        if (IsCleanRenderer(raw, nativePtr)) continue;
+
+                        var renderer = rendererType != null ? CastToType(raw, rendererType) : raw;
                         if (FontFallback.IsUnityNull(renderer)) continue;
-                        var nativePtr = FontFallback.TryGetIl2CppPointer(renderer).ToInt64();
-                        if (IsCleanRenderer(renderer, nativePtr)) continue;
+                        if (rendererType != null && !rendererType.IsInstanceOfType(renderer)) continue;
                         if (!MosaicReflect.GetBool(renderer, "enabled", false)) continue;
 
                         var gameObject = MosaicReflect.GetMember(renderer, "gameObject");
                         if (FontFallback.IsUnityNull(gameObject)) continue;
-                        if (!IsSceneLoaded(gameObject)) continue;
+                        if (!IsSceneLoaded(gameObject))
+                        {
+                            MarkCleanRenderer(raw, nativePtr);
+                            continue;
+                        }
 
                         var reason = MatchRenderer(renderer, gameObject, _keywords);
                         if (reason == null)
                         {
-                            MarkCleanRenderer(renderer, nativePtr);
+                            MarkCleanRenderer(raw, nativePtr);
                             continue;
                         }
 
@@ -422,11 +438,11 @@ namespace UnityTools
             {
                 ApplyConfigValues();
                 ClearCleanRenderers();
-                _sceneDirty = true;
+                _sceneDirty = false;
                 _nextScanTime = 0f;
                 SafeLog(_activeLog, "[SafeRendererDemosaic] Config updated (enabled=" + (_enabled ? "true" : "false")
                     + ", keywords=" + (_keywordsEntry != null ? (_keywordsEntry.Value ?? "") : "") + ")");
-                if (_enabled) ScanNow();
+                if (_enabled) ScanNow(true);
             }
             catch (Exception error)
             {
@@ -466,62 +482,76 @@ namespace UnityTools
             };
         }
 
-        private static IEnumerable<object> EnumerateRenderers(RuntimeEnv env)
+        private static IList EnumerateRenderers(RuntimeEnv env)
         {
             if (env == null) return null;
-            if (env.FindRenderersOverride != null) return env.FindRenderersOverride();
+            if (env.FindRenderersOverride != null) return ToRawList(env.FindRenderersOverride());
             if (env.ResourcesType == null || env.RendererType == null) return null;
 
-            object raw = null;
-            var monoMethod = env.ResourcesType.GetMethod("FindObjectsOfTypeAll", StaticFlags, null, new[] { typeof(Type) }, null);
-            if (monoMethod != null)
+            if (!env._findResolved)
             {
-                raw = monoMethod.Invoke(null, new object[] { env.RendererType });
-            }
-            else if (env.Il2CppTypeHelper != null)
-            {
-                var fromMethod = env.Il2CppTypeHelper.GetMethod("From", StaticFlags, null, new[] { typeof(Type) }, null);
-                if (fromMethod != null)
+                env._findResolved = true;
+                var monoMethod = env.ResourcesType.GetMethod("FindObjectsOfTypeAll", StaticFlags, null, new[] { typeof(Type) }, null);
+                if (monoMethod != null)
                 {
-                    var il2cppType = fromMethod.Invoke(null, new object[] { env.RendererType });
-                    if (il2cppType != null)
+                    env._findMethod = monoMethod;
+                    env._findArg = env.RendererType;
+                    env._findTakesArg = true;
+                }
+                else if (env.Il2CppTypeHelper != null)
+                {
+                    var fromMethod = env.Il2CppTypeHelper.GetMethod("From", StaticFlags, null, new[] { typeof(Type) }, null);
+                    if (fromMethod != null)
                     {
-                        var il2cppMethod = env.ResourcesType.GetMethod("FindObjectsOfTypeAll", StaticFlags, null, new[] { il2cppType.GetType() }, null);
-                        if (il2cppMethod == null)
+                        var il2cppType = fromMethod.Invoke(null, new object[] { env.RendererType });
+                        if (il2cppType != null)
                         {
-                            foreach (var m in env.ResourcesType.GetMethods(StaticFlags))
+                            var il2cppMethod = env.ResourcesType.GetMethod("FindObjectsOfTypeAll", StaticFlags, null, new[] { il2cppType.GetType() }, null);
+                            if (il2cppMethod == null)
                             {
-                                if (m.Name != "FindObjectsOfTypeAll" || m.IsGenericMethodDefinition) continue;
-                                var mp = m.GetParameters();
-                                if (mp.Length == 1 && mp[0].ParameterType.IsInstanceOfType(il2cppType)) { il2cppMethod = m; break; }
+                                foreach (var m in env.ResourcesType.GetMethods(StaticFlags))
+                                {
+                                    if (m.Name != "FindObjectsOfTypeAll" || m.IsGenericMethodDefinition) continue;
+                                    var mp = m.GetParameters();
+                                    if (mp.Length == 1 && mp[0].ParameterType.IsInstanceOfType(il2cppType)) { il2cppMethod = m; break; }
+                                }
+                            }
+                            if (il2cppMethod != null)
+                            {
+                                env._findMethod = il2cppMethod;
+                                env._findArg = il2cppType;
+                                env._findTakesArg = true;
                             }
                         }
-                        if (il2cppMethod != null) raw = il2cppMethod.Invoke(null, new[] { il2cppType });
                     }
                 }
-            }
-
-            if (raw == null)
-            {
-                foreach (var m in env.ResourcesType.GetMethods(StaticFlags))
+                if (env._findMethod == null)
                 {
-                    if (m.Name == "FindObjectsOfTypeAll" && m.IsGenericMethodDefinition && m.GetParameters().Length == 0)
+                    foreach (var m in env.ResourcesType.GetMethods(StaticFlags))
                     {
-                        raw = m.MakeGenericMethod(env.RendererType).Invoke(null, null);
-                        break;
+                        if (m.Name == "FindObjectsOfTypeAll" && m.IsGenericMethodDefinition && m.GetParameters().Length == 0)
+                        {
+                            env._findMethod = m.MakeGenericMethod(env.RendererType);
+                            env._findArg = null;
+                            env._findTakesArg = false;
+                            break;
+                        }
                     }
                 }
             }
 
-            if (raw == null) return null;
+            if (env._findMethod == null) return null;
+            var raw = env._findMethod.Invoke(null, env._findTakesArg ? new[] { env._findArg } : null);
+            return ToRawList(raw);
+        }
 
+        private static IList ToRawList(object raw)
+        {
+            if (raw == null) return null;
+            var ilist = raw as IList;
+            if (ilist != null && (ilist.IsFixedSize || raw is Array)) return ilist;
             var list = new List<object>();
-            foreach (var item in EnumerateAny(raw))
-            {
-                var projected = CastToType(item, env.RendererType);
-                if (!FontFallback.IsUnityNull(projected) && env.RendererType.IsInstanceOfType(projected))
-                    list.Add(projected);
-            }
+            foreach (var item in EnumerateAny(raw)) list.Add(item);
             return list;
         }
 
@@ -650,9 +680,17 @@ namespace UnityTools
         {
             if (!_installed || !_enabled) return;
             ClearCleanRenderers();
-            _sceneDirty = true;
-            _nextScanTime = 0f;
-            ScanNow();
+            _sceneDirty = false;
+            if (_lastTickTime >= 0f)
+            {
+                var interval = ScanIntervalSeconds > 0.05f ? ScanIntervalSeconds : DefaultScanIntervalSeconds;
+                _nextScanTime = _lastTickTime + interval;
+            }
+            else
+            {
+                _nextScanTime = 0f;
+            }
+            ScanNow(true);
         }
 
         private static object CastToType(object obj, Type targetType)

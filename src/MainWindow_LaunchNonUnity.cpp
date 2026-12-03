@@ -70,7 +70,7 @@ bool MainWindow::launchNonUnityGame(const engine::EngineProfile &profile,
             m_nwjsMountSession = mountSession;
 
             if (m_webCdpBridge) {
-                m_webCdpBridge->setRuntimeConfig(effectiveTranslation, demosaicEnabled);
+                m_webCdpBridge->setRuntimeConfig(effectiveTranslation, demosaicEnabled, uiCfg.hijack_to_lang);
                 m_webCdpBridge->setTranslationEndpoint(
                     QStringLiteral("http://127.0.0.1:%1").arg(uiCfg.port),
                     sessionId,
@@ -93,6 +93,7 @@ bool MainWindow::launchNonUnityGame(const engine::EngineProfile &profile,
             env.insert(QStringLiteral("ANONGAMETOOLS_TRANSLATION_SESSION"), sessionId);
             env.insert(QStringLiteral("ANONGAMETOOLS_TRANSLATION_TOKEN"), translationToken);
             env.insert(QStringLiteral("ANONGAMETOOLS_TRANSLATION_ENABLED"), effectiveTranslation ? QStringLiteral("1") : QStringLiteral("0"));
+            env.insert(QStringLiteral("ANONGAMETOOLS_TARGET_LANG"), uiCfg.hijack_to_lang);
             env.insert(QStringLiteral("ANONGAMETOOLS_DEMOSAIC_ENABLED"), demosaicEnabled ? QStringLiteral("1") : QStringLiteral("0"));
             env.insert(QStringLiteral("ANONGAMETOOLS_ENGINE_HINT"), profile.kindId);
             if (muteAudio) {
@@ -143,7 +144,7 @@ bool MainWindow::launchNonUnityGame(const engine::EngineProfile &profile,
         }
 
         if (m_webCdpBridge) {
-            m_webCdpBridge->setRuntimeConfig(translationEnabled, demosaicEnabled);
+            m_webCdpBridge->setRuntimeConfig(translationEnabled, demosaicEnabled, uiCfg.hijack_to_lang);
             m_webCdpBridge->setTranslationEndpoint(
                 QStringLiteral("http://127.0.0.1:%1").arg(uiCfg.port),
                 m_launcher ? m_launcher->sessionId() : QString(),

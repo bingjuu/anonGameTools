@@ -562,7 +562,13 @@ QString UnityAgentController::start(const QString &request, const GameSession &s
     m_observedObjects.clear(); m_inspections.clear(); m_snapshots.clear(); m_uncertainRequest.clear();
     m_pendingKey.clear(); m_repliedKey.clear(); m_pendingConfirmation = {};
     m_findKey.clear(); m_findResult = {}; m_demosaic = {};
-    m_seenResults.clear(); m_rounds = m_stalledRounds = 0; m_noteSent = false;
+    m_seenResults.clear(); m_rounds = m_stalledRounds = m_readOnlyExploreRounds = m_repeatedProgressRounds = 0;
+    m_noteSent = false; m_exploreReminderSent = false; m_lastProgressText.clear();
+    const QString sessionKey = QStringLiteral("%1|%2|%3").arg(int(m_turnBackend)).arg(m_session.sessionId).arg(m_session.port);
+    if (m_capsSessionKey != sessionKey) {
+        m_capabilitiesFetched = false;
+        m_capsSessionKey = sessionKey;
+    }
     // 能力快照直接写进 system：模型首轮就知道能做什么，不必先空调 get_capabilities
     QStringList providers, consoles;
     for (const auto &item : m_requestCaps.value("playDataProviders").toArray())
@@ -599,7 +605,7 @@ QString UnityAgentController::start(const QString &request, const GameSession &s
              consoles.isEmpty() ? QStringLiteral("none") : consoles.join(QStringLiteral(", ")));
     const QString demosaic = (m_gameDir.isEmpty() || m_turnBackend == ActiveBackend::WebCdp || m_turnBackend == ActiveBackend::RenPy) ? QString() : [&] {
             const bool il2cpp = m_appState.value("game").toObject().value("runtime") == "il2cpp";
-            const auto selected = ConfigManager::loadDemosaicModulesForGame(m_gameDir, deployment::defaultDemosaicModules(il2cpp));
+            const auto selected = ConfigManager::loadDemosaicModulesForGame(m_gameDir, deployment::defaultDemosaicModules(m_gameDir, il2cpp));
             return QStringLiteral("Demosaic modules (take effect on the next launch): current %1; available for this runtime %2.\n"
                 "When the user says a mosaic is still there or something vanished, troubleshoot it yourself without asking the user to press hotkeys: "
                 "1) call inspect_demosaic_scene FIRST to inspect renderers, material slots, shader properties/keywords, camera effects, switches, demosaic configs and logs in one shot (do NOT call capture_game_screenshot in parallel in step 1; capture a screenshot only after inspection/removal if visual verification is actually needed) (fallback: find_mosaic_candidates, get_demosaic_config, run_demosaic_action); "
@@ -730,9 +736,11 @@ QString UnityAgentController::start(const QString &request, const GameSession &s
         "Each keyword in a parallel batch counts as one attempt, so one batch of 3 keywords already reaches the count. "
         "A result that only matches unrelated members or library and engine types (e.g. DOTween, Newtonsoft, UnityEngine internals) counts as irrelevant. "
         "Once the count is reached your very next call is ask_user: do not run \"one more batch\" first; offer it as the keep-searching option instead. "
+        "General stop-loss rule: when looking up hidden rules, stage thresholds, hardcoded constants, or calculation formulas, if after inspecting already-located objects, config tables, and available code (or when IL2CPP returns ilAvailable: false) 2–3 consecutive rounds still yield no new facts, STOP searching immediately; honestly report to the user the confirmed facts you already found (current values/labels) and why the exact threshold or hardcoded logic cannot be read directly (such as being compiled into native IL2CPP code), instead of rewording queries in circles. "
         "You end the task by giving your final answer; never repeat side effects just to get a success. "
         "unknown / execution unconfirmed / timeout / disconnect is not success, and does not mean nothing changed; anonGameTools queries the status and reads the actual value — never blindly replay a write, especially never replay add. Cancel only stops later steps; a game setter or method that has already started cannot be force-stopped, and you cannot promise a rollback.\n"
-        "Progress updates: during multi-step tool tasks, whenever you finish a meaningful phase or switch approaches (roughly every 1–2 tool rounds, or right before a slow scan/inspection), include one short, plain sentence in %1 explaining what you just found and what you are checking next in the same turn alongside your next tool call — so the user can follow your status without interrupting your flow. Never stop and wait for the user just to give a progress update, and skip narration on trivial single-step lookups.\n"
+        "Progress updates: during multi-step tool tasks, whenever you finish a meaningful phase or switch approaches (roughly every 1–2 tool rounds, or right before a slow scan/inspection), include one short, plain sentence in %1 explaining what you just found and what you are checking next in the same turn alongside your next tool call — so the user can follow your status without interrupting your flow. Never stop and wait for the user just to give a progress update, and skip narration on trivial single-step lookups. "
+        "Never repeat progress updates: each progress update must contain new incremental facts discovered in this round; if there are no new findings, summarize and conclude or ask the user instead of repeating a previous progress sentence.\n"
         "Before confirmation: whenever you call any confirmation-gated tool (write_member, invoke_method, send_game_command, set_game_speed, set_method_hook, apply_demosaic_live, set_demosaic_config, set_demosaic_modules, apply_game_cheats, mem_apply_value_cheat, mem_apply_code_patch, set_settings, launch_game), include a brief, plain 3-point summary in %1 in the same turn's message right alongside the tool call (it appears directly above the confirmation card): "
         "1) Why authorization is needed (what live game/app state is about to be modified); "
         "2) What this operation does (the exact target and before → after effect); "
@@ -742,7 +750,7 @@ QString UnityAgentController::start(const QString &request, const GameSession &s
             .arg(replyLanguage, zh ? QStringLiteral("金钱已从100改为9999，重新读取也是9999，确认生效。") : QStringLiteral("Money changed from 100 to 9999; re-reading also shows 9999, so it took effect."));
     m_system = instructions; m_messages = m_history;
     if (!m_turnSettings.vision) agentctx::stripExcessImages(m_messages, 0);
-    m_turnRetained = false; m_toolErrors = false; m_retryDelay = 250; m_emittedVisibleDelta = false;
+    m_turnRetained = false; m_toolErrors = false; m_retryDelay = 250; m_networkRetries = 0; m_streamTimedOut = false; m_emittedVisibleDelta = false;
     m_repeatError.clear(); m_repeatErrorRounds = 0; m_errorThisTurn = false; m_call = {};
     m_messages.append(QJsonObject{{"role", "user"}, {"content", request}});
     emit userMessage(request);

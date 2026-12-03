@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -12,6 +13,7 @@ namespace UnityTools
     public sealed class MosaicHost
     {
         public string Runtime = "mono";
+        public bool PreProjected;
         public Func<string, object> Resolve;
         public Func<object, string> Register;
         public Func<object, object> Project = value => value;
@@ -31,62 +33,85 @@ namespace UnityTools
     {
         internal const BindingFlags InstanceFlags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
 
+        private struct MemberKey : IEquatable<MemberKey>
+        {
+            public readonly Type Type;
+            public readonly string Name;
+            public MemberKey(Type type, string name) { Type = type; Name = name; }
+            public bool Equals(MemberKey other) { return Type == other.Type && String.Equals(Name, other.Name, StringComparison.Ordinal); }
+            public override bool Equals(object obj) { return obj is MemberKey && Equals((MemberKey)obj); }
+            public override int GetHashCode() { return ((Type != null ? Type.GetHashCode() : 0) * 397) ^ (Name != null ? StringComparer.Ordinal.GetHashCode(Name) : 0); }
+        }
+
+        private static readonly ConcurrentDictionary<MemberKey, MemberInfo> _readMemberCache = new ConcurrentDictionary<MemberKey, MemberInfo>();
+        private static readonly ConcurrentDictionary<MemberKey, MemberInfo> _writeMemberCache = new ConcurrentDictionary<MemberKey, MemberInfo>();
+
+        internal static int ReadMemberCacheCount { get { return _readMemberCache.Count; } }
+        internal static void ClearMemberCacheForTests() { _readMemberCache.Clear(); _writeMemberCache.Clear(); }
+
+        private static MemberInfo ResolveMember(Type type, string name, bool forWrite)
+        {
+            if (type == null || String.IsNullOrEmpty(name)) return null;
+            var cache = forWrite ? _writeMemberCache : _readMemberCache;
+            var key = new MemberKey(type, name);
+            MemberInfo cached;
+            if (cache.TryGetValue(key, out cached)) return cached;
+
+            MemberInfo found = null;
+            for (var current = type; current != null; current = current.BaseType)
+            {
+                var prop = current.GetProperty(name, InstanceFlags | BindingFlags.DeclaredOnly);
+                if (prop != null && prop.GetIndexParameters().Length == 0 && (forWrite ? prop.CanWrite : prop.CanRead))
+                {
+                    found = prop;
+                    break;
+                }
+                var field = current.GetField(name, InstanceFlags | BindingFlags.DeclaredOnly);
+                if (field != null && (!forWrite || (!field.IsInitOnly && !field.IsLiteral)))
+                {
+                    found = field;
+                    break;
+                }
+            }
+            cache.TryAdd(key, found); // 命中与未命中（null 负缓存）统一缓存，消除沿 BaseType 链重复扫描
+            return found;
+        }
+
         internal static object GetMember(object obj, string name)
         {
-            if (obj == null) return null;
-            for (var type = obj.GetType(); type != null; type = type.BaseType)
-            {
-                var prop = type.GetProperty(name, InstanceFlags | BindingFlags.DeclaredOnly);
-                if (prop != null && prop.CanRead && prop.GetIndexParameters().Length == 0)
-                    return prop.GetValue(obj, null);
-                var field = type.GetField(name, InstanceFlags | BindingFlags.DeclaredOnly);
-                if (field != null)
-                    return field.GetValue(obj);
-            }
-            return null;
+            object value;
+            return TryGetMember(obj, name, out value) ? value : null;
         }
 
         internal static bool TryGetMember(object obj, string name, out object value)
         {
             value = null;
-            if (obj == null) return false;
-            for (var type = obj.GetType(); type != null; type = type.BaseType)
+            if (obj == null || String.IsNullOrEmpty(name)) return false;
+            var member = ResolveMember(obj.GetType(), name, false);
+            if (member == null) return false;
+            var prop = member as PropertyInfo;
+            if (prop != null)
             {
-                var prop = type.GetProperty(name, InstanceFlags | BindingFlags.DeclaredOnly);
-                if (prop != null && prop.CanRead && prop.GetIndexParameters().Length == 0)
-                {
-                    value = prop.GetValue(obj, null);
-                    return true;
-                }
-                var field = type.GetField(name, InstanceFlags | BindingFlags.DeclaredOnly);
-                if (field != null)
-                {
-                    value = field.GetValue(obj);
-                    return true;
-                }
+                value = prop.GetValue(obj, null);
+                return true;
             }
-            return false;
+            value = ((FieldInfo)member).GetValue(obj);
+            return true;
         }
 
         internal static bool SetMember(object obj, string name, object value)
         {
-            if (obj == null) return false;
-            for (var type = obj.GetType(); type != null; type = type.BaseType)
+            if (obj == null || String.IsNullOrEmpty(name)) return false;
+            var member = ResolveMember(obj.GetType(), name, true);
+            if (member == null) return false;
+            var prop = member as PropertyInfo;
+            if (prop != null)
             {
-                var prop = type.GetProperty(name, InstanceFlags | BindingFlags.DeclaredOnly);
-                if (prop != null && prop.CanWrite && prop.GetIndexParameters().Length == 0)
-                {
-                    prop.SetValue(obj, value, null);
-                    return true;
-                }
-                var field = type.GetField(name, InstanceFlags | BindingFlags.DeclaredOnly);
-                if (field != null && !field.IsInitOnly && !field.IsLiteral)
-                {
-                    field.SetValue(obj, value);
-                    return true;
-                }
+                prop.SetValue(obj, value, null);
+                return true;
             }
-            return false;
+            ((FieldInfo)member).SetValue(obj, value);
+            return true;
         }
 
         internal static string GetString(object obj, string name)

@@ -460,16 +460,17 @@ std::function<QString()> LocalModelServer::apiKeyProvider() const
 QStringList LocalModelServer::buildLaunchArgs(const QString &modelPath, int port, bool gpu, const QString &alias,
                                              const QString &mmprojPath, const QString &apiKey)
 {
+    const QString mmproj = mmprojPath.trimmed();
+    const QString contextSize = mmproj.isEmpty() ? QStringLiteral("4096") : QStringLiteral("8192");
     QStringList args{
         QStringLiteral("-m"), modelPath,
-        QStringLiteral("-c"), QStringLiteral("16384"),
+        QStringLiteral("-c"), contextSize,
         QStringLiteral("-ngl"), gpu ? QStringLiteral("99") : QStringLiteral("0"),
         QStringLiteral("-fa"), QStringLiteral("on"),
         QStringLiteral("--host"), QStringLiteral("127.0.0.1"),
         QStringLiteral("--port"), QString::number(port),
         QStringLiteral("-a"), alias
     };
-    const QString mmproj = mmprojPath.trimmed();
     if (!mmproj.isEmpty()) {
         args << QStringLiteral("--mmproj") << mmproj
              << (gpu ? QStringLiteral("--mmproj-offload") : QStringLiteral("--no-mmproj-offload"))

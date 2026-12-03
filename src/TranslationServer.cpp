@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cctype>
 #include <condition_variable>
+#include <iterator>
 #include <string_view>
 #include <vector>
 
@@ -29,22 +30,158 @@ QString statusLine(int language, const char *color, const QString &english, cons
 
 namespace {
 
-// Fast-path ASCII/CJK check: returns true if the UTF-8 string definitely contains
-// at least one non-punctuation/non-symbol/non-whitespace character (so regex & UTF-16 conversion can be skipped).
-bool hasDefiniteNonPunctuationUtf8(const std::string &s)
+// Sorted strictly non-JIS & non-Big5 (fails shift_jis, cp932, euc_jp, euc_jis_2004, iso2022_jp, big5, cp950) Simplified Chinese codepoints.
+// Guarantees zero false positives on Japanese Kanji (e.g. 設定/終了/開始/日本語) and Traditional Chinese (Big5).
+constexpr char32_t kNonJisSimplifiedChinese[] = {
+    0x4e3a, 0x4e50, 0x4e70, 0x4eec, 0x50a8, 0x51fb, 0x5220, 0x52a1, 0x52a8, 0x5355,
+    0x5417, 0x5907, 0x5956, 0x5bf9, 0x5e01, 0x5e27, 0x5e94, 0x5f55, 0x620f, 0x65f6,
+    0x663e, 0x6682, 0x6807, 0x6b22, 0x6eda, 0x76d8, 0x7801, 0x7b80, 0x7ea7, 0x7ecf,
+    0x7ed9, 0x7edc, 0x7ee7, 0x7eed, 0x8282, 0x89c1, 0x89c9, 0x8ba4, 0x8ba9, 0x8bb0,
+    0x8bbe, 0x8bd1, 0x8bd5, 0x8bdd, 0x8bed, 0x8bef, 0x8bf4, 0x8bf7, 0x8bfb, 0x8c01,
+    0x8d25, 0x8d26, 0x8d28, 0x8d2d, 0x8f6e, 0x8f7d, 0x8f93, 0x8fc7, 0x8fd8, 0x8fd9,
+    0x8fdb, 0x8fde, 0x9009, 0x94bb, 0x9519, 0x952e, 0x952f, 0x9690, 0x9879, 0x9891,
+    0x9a8c, 0x9f7f
+};
+
+bool isAsciiAlnum(unsigned char c)
 {
-    const size_t n = s.size();
-    for (size_t i = 0; i < n; ++i) {
-        const unsigned char c = static_cast<unsigned char>(s[i]);
-        if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))
-            return true;
-        // CJK Unified Ideographs U+4E00..U+9FFF -> UTF-8: E4 B8..BF xx, or E5..E9 xx xx
-        if (c >= 0xE5 && c <= 0xE9 && i + 2 < n)
-            return true;
-        if (c == 0xE4 && i + 2 < n && static_cast<unsigned char>(s[i + 1]) >= 0xB8)
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
+
+bool isSimplifiedChineseTarget(const QString &toLang)
+{
+    if (toLang.contains(QStringLiteral("简体中文")))
+        return true;
+    const QString lower = toLang.trimmed().toLower();
+    return lower.contains(QStringLiteral("zh-cn"))
+        || lower.contains(QStringLiteral("zh_cn"))
+        || lower.contains(QStringLiteral("zh-hans"))
+        || lower.contains(QStringLiteral("zh_hans"))
+        || lower.contains(QStringLiteral("simplified chinese"));
+}
+
+bool isAsciiTechnicalId(std::string_view raw)
+{
+    if (raw.size() < 3)
+        return false;
+    bool hasUnderscore = false;
+    bool hasAlnumBefore = false;
+    bool hasAlnumAfter = false;
+    bool hasAnyAlnum = false;
+    for (unsigned char c : raw) {
+        if (isAsciiAlnum(c)) {
+            hasAnyAlnum = true;
+            if (hasUnderscore)
+                hasAlnumAfter = true;
+            continue;
+        }
+        if (c == '_') {
+            if (hasAnyAlnum)
+                hasAlnumBefore = true;
+            hasUnderscore = true;
+            continue;
+        }
+        if (c == '.' || c == '-')
+            continue;
+        return false;
+    }
+    return hasUnderscore && hasAlnumBefore && hasAlnumAfter;
+}
+
+bool isNoiseOrFormatOnly(QStringView raw)
+{
+    const QStringView sv = raw.trimmed();
+    if (sv.isEmpty())
+        return true;
+
+    // Version pattern: v1.3.3 / V2.0 (requires leading v/V, digits, and at least one '.')
+    if (sv.size() >= 4 && (sv[0] == u'v' || sv[0] == u'V') && sv[1] >= u'0' && sv[1] <= u'9') {
+        bool hasDot = false;
+        bool validVer = true;
+        bool prevDot = false;
+        for (qsizetype i = 1; i < sv.size(); ++i) {
+            const QChar ch = sv[i];
+            if (ch == u'.') {
+                if (prevDot || i + 1 >= sv.size()) {
+                    validVer = false;
+                    break;
+                }
+                hasDot = true;
+                prevDot = true;
+            } else if (ch >= u'0' && ch <= u'9') {
+                prevDot = false;
+            } else {
+                validVer = false;
+                break;
+            }
+        }
+        if (validVer && hasDot)
             return true;
     }
-    return false;
+
+    const qsizetype n = sv.size();
+    for (qsizetype i = 0; i < n; ++i) {
+        char32_t cp = sv[i].unicode();
+        if (QChar::isHighSurrogate(static_cast<char16_t>(cp)) && i + 1 < n
+            && QChar::isLowSurrogate(sv[i + 1].unicode())) {
+            cp = QChar::surrogateToUcs4(static_cast<char16_t>(cp), sv[i + 1].unicode());
+            ++i;
+            if (QChar::isSpace(cp) || QChar::isPunct(cp) || QChar::isSymbol(cp) || QChar::isDigit(cp))
+                continue;
+            return false;
+        }
+        if (QChar::isSpace(cp) || QChar::isPunct(cp) || QChar::isSymbol(cp) || QChar::isDigit(cp))
+            continue;
+        if (cp == U'x' || cp == U'X') {
+            qsizetype prev = i - 1;
+            while (prev >= 0 && sv[prev].isSpace())
+                --prev;
+            qsizetype next = i + 1;
+            while (next < n && sv[next].isSpace())
+                ++next;
+            if (prev >= 0 && next < n && sv[prev].isDigit() && sv[next].isDigit())
+                continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+bool isTargetSimplifiedChineseOnly(QStringView sv)
+{
+    bool hasStrictSimplified = false;
+    const qsizetype n = sv.size();
+    for (qsizetype i = 0; i < n; ++i) {
+        char32_t cp = sv[i].unicode();
+        if (QChar::isHighSurrogate(static_cast<char16_t>(cp)) && i + 1 < n
+            && QChar::isLowSurrogate(sv[i + 1].unicode())) {
+            cp = QChar::surrogateToUcs4(static_cast<char16_t>(cp), sv[i + 1].unicode());
+            ++i;
+        }
+        if ((cp >= U'A' && cp <= U'Z') || (cp >= U'a' && cp <= U'z'))
+            return false;
+        // Hiragana, Katakana, Halfwidth Katakana
+        if ((cp >= 0x3040 && cp <= 0x309F) || (cp >= 0x30A0 && cp <= 0x30FF) || (cp >= 0xFF65 && cp <= 0xFF9F))
+            return false;
+        // Korean Hangul Syllables & Jamo
+        if ((cp >= 0xAC00 && cp <= 0xD7AF) || (cp >= 0x1100 && cp <= 0x11FF) || (cp >= 0x3130 && cp <= 0x318F))
+            return false;
+        if (!hasStrictSimplified
+            && std::binary_search(std::begin(kNonJisSimplifiedChinese), std::end(kNonJisSimplifiedChinese), cp)) {
+            hasStrictSimplified = true;
+        }
+    }
+    return hasStrictSimplified;
+}
+
+bool shouldBypassTranslationUtf8(const std::string &raw, bool targetIsSimplifiedChinese)
+{
+    if (raw.empty() || isAsciiTechnicalId(raw))
+        return true;
+    const QString text = QString::fromUtf8(raw.data(), static_cast<qsizetype>(raw.size()));
+    if (isNoiseOrFormatOnly(text))
+        return true;
+    return targetIsSimplifiedChinese && isTargetSimplifiedChineseOnly(text);
 }
 
 std::string_view trimAscii(std::string_view sv)
@@ -417,15 +554,15 @@ void TranslationServer::configureServer(httplib::Server &server, int threads)
                 localDict = m_mtoolDict;
                 localRecorder = m_translationRecorder;
             }
+            const AppConfig cfg = getConfig();
+            const bool targetIsSimplifiedChinese = isSimplifiedChineseTarget(cfg.hijack_to_lang);
             json output = input["texts"], pending = json::array();
             std::vector<size_t> positions;
             size_t mtoolHits = 0;
             for (size_t i = 0; i < output.size(); ++i) {
                 if (!output[i].is_string()) { res.status = 400; res.set_content("texts must contain strings", "text/plain"); return; }
                 const std::string &raw = output[i].get_ref<const std::string &>();
-                if (raw.empty()) continue;
-                if (!hasDefiniteNonPunctuationUtf8(raw)
-                    && isPunctuationOnly(QString::fromUtf8(raw.data(), static_cast<qsizetype>(raw.size()))))
+                if (shouldBypassTranslationUtf8(raw, targetIsSimplifiedChinese))
                     continue;
                 if (localDict) {
                     std::string hit;

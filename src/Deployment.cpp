@@ -121,6 +121,20 @@ bool isIl2CppGame(const QString &gameDir)
     return engine::detect(gameDir).kind == engine::EngineKind::UnityIl2Cpp;
 }
 
+bool isUrpUnityGame(const QString &gameDir)
+{
+    if (gameDir.isEmpty()) return false;
+    static constexpr const char *kUrpDll = "Unity.RenderPipelines.Universal.Runtime.dll";
+    if (QFile::exists(gameDir + QStringLiteral("/BepInEx/interop/") + QLatin1String(kUrpDll)))
+        return true;
+    const QDir d(gameDir);
+    for (const QFileInfo &di : d.entryInfoList(QStringList() << QStringLiteral("*_Data"), QDir::Dirs)) {
+        if (QFile::exists(di.absoluteFilePath() + QStringLiteral("/Managed/") + QLatin1String(kUrpDll)))
+            return true;
+    }
+    return false;
+}
+
 bool isPureAscii(const QString &s)
 {
     for (const QChar c : s)

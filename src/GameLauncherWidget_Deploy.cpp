@@ -363,7 +363,7 @@ void GameLauncherWidget::updateDeployStatus()
                           "For Live2D (Cubism) games (README: CubismRendererDisableDemosaic); the first pick is usually enough.")},
         {"Eikanya", t("按名称智能替换，支持 IL2CPP", "Name-based smart replacement; supports IL2CPP.")},
     };
-    const QStringList selected = ConfigManager::loadDemosaicModulesForGame(gameDir, deployment::defaultDemosaicModules(il2cpp));
+    const QStringList selected = ConfigManager::loadDemosaicModulesForGame(gameDir, deployment::defaultDemosaicModules(gameDir, il2cpp));
     const QStringList modules = deployment::demosaicModules(il2cpp);
     for (int i = 0; i < modules.size(); ++i) {
         auto *box = new QCheckBox(modules[i], m_demosaicModules);

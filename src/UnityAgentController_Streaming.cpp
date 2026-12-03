@@ -2,6 +2,40 @@
 
 using namespace unity_agent_detail;
 
+namespace {
+
+QString normalizeProgressText(const QString &text)
+{
+    QString out;
+    out.reserve(text.size());
+    for (const QChar ch : text) {
+        if (ch.isLetterOrNumber()) out.append(ch.toLower());
+    }
+    return out;
+}
+
+bool isSimilarProgressText(const QString &normA, const QString &normB)
+{
+    if (normA.size() < 4 || normB.size() < 4) return false;
+    if (normA == normB) return true;
+    const int minLen = qMin(normA.size(), normB.size());
+    const int maxLen = qMax(normA.size(), normB.size());
+    if ((normA.contains(normB) || normB.contains(normA)) && minLen * 5 >= maxLen * 3) return true;
+    if (minLen < 6) return false;
+    QSet<QString> biA, biB;
+    biA.reserve(normA.size());
+    biB.reserve(normB.size());
+    for (int i = 0; i + 1 < normA.size(); ++i) biA.insert(normA.mid(i, 2));
+    for (int i = 0; i + 1 < normB.size(); ++i) biB.insert(normB.mid(i, 2));
+    int overlap = 0;
+    for (const auto &g : biA) {
+        if (biB.contains(g)) ++overlap;
+    }
+    return overlap * 40 >= (biA.size() + biB.size()) * 13;
+}
+
+} // namespace
+
 QNetworkReply *UnityAgentController::postModel(const QJsonArray &messages, const QJsonArray &tools, bool stream, const QString &reasoningEffort)
 {
     const auto format = m_turnSettings.format;
@@ -84,10 +118,14 @@ void UnityAgentController::sendModelRequest()
     setState("planning");
     const auto format = m_turnSettings.format; const bool stream = m_turnSettings.stream;
     const auto tools = toolDefinitions();
+    m_streamDeadlineTimer.stop();
+    m_streamTimedOut = false;
     auto *reply = postModel(m_messages, tools, stream, m_turnReasoningEffort);
     const int toolsHeur = agentctx::heur(tools);
     m_stream = llm::SseAccumulator(format); m_streamText.clear(); m_emittedVisibleDelta = false;
     if (stream) {
+        const qint64 deadlineMs = qMin<qint64>(qMax<qint64>(qint64(m_turnSettings.timeoutMs) * 2, qint64(180000)), qint64(2147483647));
+        m_streamDeadlineTimer.start(int(deadlineMs));
         // 回复头先于正文：按 Content-Type 决定 SSE 累加或原样保留（Ruling 11）；只流式展示正文，工具调用等 finish 后解析
         connect(reply, &QNetworkReply::metaDataChanged, this, [this, reply] {
             if (reply == m_modelReply) m_stream.setEventStream(reply->header(QNetworkRequest::ContentTypeHeader).toString().contains("text/event-stream", Qt::CaseInsensitive));
@@ -105,18 +143,35 @@ void UnityAgentController::sendModelRequest()
         const auto bytes = reply->isOpen() ? reply->readAll() : QByteArray(); const auto error = reply->error(); const auto reason = reply->errorString();
         const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         const auto retryAfter = reply->rawHeader("Retry-After").toInt();
+        const bool timedOut = m_streamTimedOut;
+        m_streamTimedOut = false;
         if (m_modelReply == reply) m_modelReply = nullptr;
         reply->deleteLater();
-        if (generation == m_generation) m_deltaTimer.stop();   // 定稿由 assistantResponse 完成
+        if (generation == m_generation) { m_deltaTimer.stop(); m_streamDeadlineTimer.stop(); }   // 定稿由 assistantResponse 完成
         if (generation != m_generation || !active() || !sameSession()) return;
         if (error != QNetworkReply::NoError) {
-            if (status == 429 || status >= 500 || status == 0) {
+            if (status == 429 || status >= 500 || status == 0 || timedOut) {
                 if (!m_streamText.isEmpty()) {
                     const auto partial = llm::visibleText(m_streamText);
                     if (!partial.trimmed().isEmpty()) emit assistantDelta(partial + QStringLiteral("…"));   // 标出被截断的部分正文
                 }
                 m_streamText.clear();
+                const bool hadPartialDelta = m_emittedVisibleDelta;
                 m_emittedVisibleDelta = false;
+                emit assistantThinking({}, false);
+                if (m_networkRetries >= kMaxNetworkRetries) {
+                    if (hadPartialDelta) emit assistantResponse(QString());
+                    emit message(m_lang == 1
+                        ? (timedOut
+                            ? QStringLiteral("模型流式响应超时（已连续重试 %1 次仍未完成），任务已停止，请稍后重试或检查模型服务。").arg(kMaxNetworkRetries)
+                            : QStringLiteral("模型连接连续失败（HTTP %1，已重试 %2 次），任务已停止，请检查网络或模型接口后重试。").arg(status).arg(kMaxNetworkRetries))
+                        : (timedOut
+                            ? QStringLiteral("Model streaming timed out after %1 retries; task stopped. Please check the model service and retry.").arg(kMaxNetworkRetries)
+                            : QStringLiteral("Model connection failed after %2 retries (HTTP %1); task stopped. Check network or model endpoint.").arg(status).arg(kMaxNetworkRetries)));
+                    fail(timedOut ? QStringLiteral("model-stream-timeout") : (reason.isEmpty() ? QStringLiteral("network-retries-exhausted") : reason));
+                    return;
+                }
+                ++m_networkRetries;
                 const int delay = retryAfter > 0 ? retryAfter * 1000 : m_retryDelay;
                 m_retryDelay = qMin(m_retryDelay * 2, 30000);
                 setState("recovering-network");
@@ -189,6 +244,7 @@ void UnityAgentController::sendModelRequest()
             surface(); return;
         }
         m_retryDelay = 250;
+        m_networkRetries = 0;
         if (stream) m_stream.feed(bytes);
         m_streamText.clear();
         const bool hadVisibleDelta = m_emittedVisibleDelta;
@@ -210,11 +266,21 @@ void UnityAgentController::sendModelRequest()
         m_messages.append(result.message);
         if (result.usageTokens >= 0) { m_anchorUsage = result.usageTokens; m_heurAtAnchor = agentctx::heur(m_system) + toolsHeur + agentctx::heur(m_messages); }
         m_calls = result.message["tool_calls"].toArray(); m_callIndex = 0; m_errorThisTurn = false; m_roundProgress = false; m_roundReset = 0;
+        m_roundHadTargetedRead = false; m_roundHadBroadExplore = false;
         if (m_calls.isEmpty()) {
             if (m_evidence.isEmpty()) m_evidence["state"] = "no-modification";
             emit evidenceChanged(m_evidence);
             setState("completed");
             return;
+        }
+        const QString normProgress = normalizeProgressText(answer);
+        if (!normProgress.isEmpty()) {
+            if (!m_lastProgressText.isEmpty() && isSimilarProgressText(m_lastProgressText, normProgress)) {
+                ++m_repeatedProgressRounds;
+            } else {
+                m_repeatedProgressRounds = 0;
+            }
+            m_lastProgressText = normProgress;
         }
         nextTool();
     });
@@ -309,7 +375,11 @@ void UnityAgentController::completeTool(const QJsonObject &result, bool isError,
         }
         return true;
     };
-    const bool passiveObservation = (name == "capture_game_screenshot");
+    const bool passiveObservation = (name == QLatin1String("capture_game_screenshot"))
+        || (name == QLatin1String("get_capabilities") && m_arguments.value(QStringLiteral("query")).toString().trimmed().isEmpty())
+        || (name == QLatin1String("inspect_game_code")
+            && result.contains(QStringLiteral("ilAvailable"))
+            && !result.value(QStringLiteral("ilAvailable")).toBool());
     // round8 Task A：错误、空搜索、本任务出现过的同一「工具+参数+结果」= 无进展；其余都是进展
     const bool empty = isError || (name == "search_types" && result.value("total").toInt(-1) == 0)
         || ((name == "find_objects" || name == "search_values" || name == "find_game_stat") && result.value("candidates").toArray().isEmpty()
@@ -338,6 +408,20 @@ void UnityAgentController::completeTool(const QJsonObject &result, bool isError,
     const auto seen = m_seenResults.size();
     if (!empty && !passiveObservation) m_seenResults.insert(qHash(confirmationKey(name, m_arguments) + toolMessage.value("content").toString()));
     m_roundProgress |= m_seenResults.size() > seen;
+    if (!isError) {
+        if (name == QLatin1String("inspect_object") || name == QLatin1String("read_member")
+            || name == QLatin1String("get_app_state") || name == QLatin1String("read_playdata")
+            || name == QLatin1String("inspect_player_and_world") || name == QLatin1String("inspect_game_progression")
+            || name == QLatin1String("inspect_demosaic_scene") || name == QLatin1String("list_hooks")
+            || name == QLatin1String("mem_read") || name == QLatin1String("mem_find_writers")) {
+            m_roundHadTargetedRead = true;
+        } else if (name == QLatin1String("get_capabilities") || name == QLatin1String("find_objects")
+            || name == QLatin1String("inspect_game_code") || name == QLatin1String("search_values")
+            || name == QLatin1String("find_game_stat") || name == QLatin1String("capture_game_screenshot")
+            || (name == QLatin1String("search_types") && m_readOnlyExploreRounds > 0)) {
+            m_roundHadBroadExplore = true;
+        }
+    }
     m_messages.append(toolMessage);
     if (!image.isEmpty()) agentctx::stripExcessImages(m_messages, 2);
     ++m_callIndex; m_stage.clear();

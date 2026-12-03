@@ -73,8 +73,8 @@ public:
     // 纯函数（不出网）：批量规范消息——格式要求在 system（经 *system 返回），user 为 JSON 输入数组
     static QJsonArray buildMessages(const AppConfig &cfg, const QString &text, const QList<QPair<QString, QString>> &history,
                                     const QString &glossaryBlock, QString *system);
-    // 纯函数：去 think 后的批量结果须为 batchCount 个 JSON 字符串
-    static bool parseBatch(const llm::Result &r, int batchCount, QStringList *out);
+    // 纯函数：去 think 后的批量结果须为 batchCount 个 JSON 字符串（allowLineFallback=true 时允许无换行多条按行兜底）
+    static bool parseBatch(const llm::Result &r, int batchCount, QStringList *out, bool allowLineFallback = false);
 
 signals:
     void logMessage(const QString &line); // HTML 片段，任何线程发出

@@ -239,14 +239,25 @@ void WebCdpBridge::setTranslationEndpoint(const QString &baseUrl, const QString 
     m_translationToken = token;
 }
 
-void WebCdpBridge::setRuntimeConfig(bool translationEnabled, bool demosaicEnabled)
+void WebCdpBridge::setRuntimeConfig(bool translationEnabled, bool demosaicEnabled, const QString &targetLang)
 {
     m_translationEnabled = translationEnabled;
     m_demosaicEnabled = demosaicEnabled;
+    if (!targetLang.isNull()) {
+        m_targetLang = targetLang;
+    }
     if (!m_capabilities.isEmpty()) {
         m_capabilities.insert(QStringLiteral("translationEnabled"), m_translationEnabled);
         m_capabilities.insert(QStringLiteral("demosaicEnabled"), m_demosaicEnabled);
     }
+    if (isConnected()) {
+        pushRuntimeConfigUpdate();
+    }
+}
+
+void WebCdpBridge::setTargetLang(const QString &targetLang)
+{
+    m_targetLang = targetLang;
     if (isConnected()) {
         pushRuntimeConfigUpdate();
     }
@@ -279,7 +290,8 @@ void WebCdpBridge::pushRuntimeConfigUpdate()
     QJsonObject cfg{
         {QStringLiteral("engineHint"), m_engineHint},
         {QStringLiteral("translationEnabled"), m_translationEnabled},
-        {QStringLiteral("demosaicEnabled"), m_demosaicEnabled}
+        {QStringLiteral("demosaicEnabled"), m_demosaicEnabled},
+        {QStringLiteral("targetLang"), m_targetLang}
     };
     if (m_transportMode == TransportMode::NwjsPluginHttp) {
         if (!m_translationBaseUrl.isEmpty()) {
@@ -303,7 +315,8 @@ QString WebCdpBridge::buildBootstrapScript() const
     const QJsonObject cfg{
         {QStringLiteral("engineHint"), m_engineHint},
         {QStringLiteral("translationEnabled"), m_translationEnabled},
-        {QStringLiteral("demosaicEnabled"), m_demosaicEnabled}
+        {QStringLiteral("demosaicEnabled"), m_demosaicEnabled},
+        {QStringLiteral("targetLang"), m_targetLang}
     };
     const QString cfgJson = jsonToJsLiteral(QJsonDocument(cfg).toJson(QJsonDocument::Compact));
     return QStringLiteral("(function(){window.__agtBootstrapConfig=%1;\n%2\n})();")

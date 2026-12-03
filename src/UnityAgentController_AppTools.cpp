@@ -24,7 +24,11 @@ void UnityAgentController::confirm()
     if (m_state != "awaiting-confirmation" && m_state != "awaiting-checkin") return;
     if (!sameSession()) { fail("session-changed"); return; }
     // check-in 卡「继续」= 用户输入：计数清零、note 重新可用，接着问模型
-    if (m_state == "awaiting-checkin") { m_rounds = m_stalledRounds = 0; m_noteSent = false; setState("planning"); askModel(); return; }
+    if (m_state == "awaiting-checkin") {
+        m_rounds = m_stalledRounds = m_readOnlyExploreRounds = m_repeatedProgressRounds = 0;
+        m_noteSent = false; m_exploreReminderSent = false; m_lastProgressText.clear(); m_networkRetries = 0;
+        setState("planning"); askModel(); return;
+    }
     const auto tool = m_pendingConfirmation.value("tool").toString();
     m_pendingConfirmation = {}; m_pendingKey.clear();
     if (tool == "write_member") sendBridge("/objects/write", m_writeArguments, "write");
@@ -96,7 +100,7 @@ void UnityAgentController::completeDemosaicConfig(const QJsonObject &live, const
     // 已装但下次启动没选的模块：全新安装会删掉它的 cfg
     const bool il2cpp = m_appState.value("game").toObject().value("runtime") == "il2cpp";
     const bool demosaicOn = m_appState.value("deploy").toObject().value("options").toObject().value("demosaic").toBool(true);
-    if (!demosaicOn || !ConfigManager::loadDemosaicModulesForGame(m_gameDir, deployment::defaultDemosaicModules(il2cpp)).contains(m_demosaic.value("module").toString()))
+    if (!demosaicOn || !ConfigManager::loadDemosaicModulesForGame(m_gameDir, deployment::defaultDemosaicModules(m_gameDir, il2cpp)).contains(m_demosaic.value("module").toString()))
         result["warning"] = QStringLiteral("This module is not selected for the next launch, so anonGameTools' fresh install will remove it and this config then. Select it with set_demosaic_modules (and keep the demosaic switch on) to keep the change.");
     completeTool(result);
 }
@@ -470,7 +474,7 @@ void UnityAgentController::handleBridge(const QString &id, const QString &path, 
         m_roundReset = qMax(m_roundReset, 1);   // 写入已执行并读回：清零计数
         completeTool(m_evidence); return;
     }
-    if (path == "/capabilities") { m_capabilities = m_requestCaps = result; if (!m_evidence.contains("target")) m_evidence["state"] = "read"; }
+    if (path == "/capabilities") { m_capabilities = m_requestCaps = result; m_capabilitiesFetched = true; if (!m_evidence.contains("target")) m_evidence["state"] = "read"; }
     if (path == "/objects/find" || path == "/values/search") {
         const auto candidates = result["candidates"].toArray();
         for (const auto &item : candidates) m_observedObjects.insert(item.toObject()["objectId"].toString());

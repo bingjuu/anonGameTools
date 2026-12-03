@@ -22,6 +22,7 @@ namespace UnityTools
 
         private const BindingFlags Flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;
         public const int PageSize = 20;   // 与 find 分页一致；inspect 的 children 也按此分页
+        internal static long FrameBudgetMsOverride = -1;
         private static readonly object AssemblyCacheGate = new object();
         private static int CachedAssemblyCount = -1;
         private static List<CachedAssembly> CachedGameAssemblies;
@@ -70,6 +71,19 @@ namespace UnityTools
 
         public static JSONNode Search(JSONNode args)
         {
+            JSONNode last = null;
+            foreach (var frame in SearchFrames(args, -1))
+                if (frame != null) last = frame;
+            return last;
+        }
+
+        public static IEnumerable<JSONNode> SearchFrames(JSONNode args)
+        {
+            return SearchFrames(args, FrameBudgetMsOverride >= 0 ? FrameBudgetMsOverride : 4);
+        }
+
+        internal static IEnumerable<JSONNode> SearchFrames(JSONNode args, long frameBudgetMs)
+        {
             if (args == null || !args.IsObject) throw new InvalidOperationException("arguments-must-be-object");
             var query = (args["query"].Value ?? "").Trim();
             if (query.Length == 0) throw new InvalidOperationException("query-required");
@@ -78,11 +92,20 @@ namespace UnityTools
             var types = new JSONArray();
             var total = 0;
             var included = 0;
+            var clock = frameBudgetMs >= 0 ? Stopwatch.StartNew() : null;
+            int checkedInSlice = 0;
             foreach (var entry in GetGameAssemblies())
             {
                 var assemblyName = entry.Name;
                 foreach (var type in entry.Types)
                 {
+                    if (frameBudgetMs >= 0 && checkedInSlice > 0 && clock.ElapsedMilliseconds >= frameBudgetMs)
+                    {
+                        yield return null;
+                        clock = Stopwatch.StartNew();
+                        checkedInSlice = 0;
+                    }
+                    ++checkedInSlice;
                     if (type == null || type.IsInterface || type.IsPointer || type.IsByRef) continue;
                     var fullName = type.FullName ?? "";
                     if (fullName.Length == 0) continue;
@@ -106,7 +129,7 @@ namespace UnityTools
             result["total"] = total;
             result["offset"] = offset;
             result["pageSize"] = PageSize;
-            return result;
+            yield return result;
         }
 
         internal static bool IsHierarchyStop(Type type)
@@ -638,7 +661,7 @@ namespace UnityTools
                 lock (gate) { record.executing = false; record.outcome = response; if (record.response == null) Finish(record, response, "not-executed"); }
                 return;
             }
-            if (FrameRoute != null && (path == "/objects/find" || path == "/objects/inspect" || path == "/mosaic/candidates" || path == "/mosaic/inspect" || path == "/values/search" || path == "/stats/find" || path == "/world/inspect" || path == "/progression/inspect"))
+            if (FrameRoute != null && (path == "/objects/find" || path == "/objects/inspect" || path == "/types/search" || path == "/mosaic/candidates" || path == "/mosaic/inspect" || path == "/values/search" || path == "/stats/find" || path == "/world/inspect" || path == "/progression/inspect"))
             {
                 Interlocked.Increment(ref _pendingFrames);
                 try { ContinueFrames(requestId, record, FrameRoute(path, args).GetEnumerator(), null); }

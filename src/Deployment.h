@@ -89,8 +89,10 @@ bool configureMonoBepInExCompat(const QString &gameDir, const UnityVersion &ver,
                                 bool enableHideManager, QString *err = nullptr);
 bool ensureXUAT(const QString &gameDir, const AppConfig &config, QString *err);
 // 去马赛克模块（按运行时可选）：Mono = SafeRendererDemosaic(DumbRenderer) + UUD 其余 5 个；IL2CPP = SafeRendererDemosaic(DumbRenderer) + Eikanya/UnityDemosaic（默认 Eikanya）
+bool isUrpUnityGame(const QString &gameDir);
 QStringList demosaicModules(bool il2cpp);
 QStringList defaultDemosaicModules(bool il2cpp);
+QStringList defaultDemosaicModules(const QString &gameDir, bool il2cpp);
 // 每次启动全新安装：只删本工具发放的确切文件（各模块 DLL 及其 cfg），再只装所选模块（DLL 被占用 → 报错）
 bool ensureDemosaic(const QString &gameDir, const QStringList &modules, QString *err);
 // —— 去马赛克插件配置（Agent get/set_demosaic_config；只碰本工具发放的模块的 cfg）——
@@ -200,6 +202,7 @@ QString pickMachineFontName(const QString &fontsDir);  // 机器级字体名选�
 bool installFontMachineWide(); // Maple 机器级安装（需管理员；--install-font 提权模式与部署时静默尝试共用）
 bool setXuatIniValue(const QString &gameDir, const QString &section, const QString &key,
                       const QString &value, QString *err); // AutoTranslatorConfig.ini 幂等键写入（文件存在也更新）
+bool ensureSmartXuatIni(const QString &gameDir, const AppConfig &config, QString *err = nullptr); // 缺失或残缺空壳时生成完整智能探测配置并保留预设语言
 bool setDoorstopIniValue(const QString &gameDir, const QString &section, const QString &key,
                          const QString &value, QString *err); // doorstop_config.ini 幂等键写入（保留注释与 CRLF，写前备份）
 

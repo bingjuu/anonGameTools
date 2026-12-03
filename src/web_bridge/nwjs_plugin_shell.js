@@ -35,6 +35,7 @@
   var translationSession = String(env.ANONGAMETOOLS_TRANSLATION_SESSION || sessionId);
   var translationToken = String(env.ANONGAMETOOLS_TRANSLATION_TOKEN || '');
   var translationEnabled = env.ANONGAMETOOLS_TRANSLATION_ENABLED === '1';
+  var targetLang = String(env.ANONGAMETOOLS_TARGET_LANG || '');
   var demosaicEnabled = env.ANONGAMETOOLS_DEMOSAIC_ENABLED === '1';
   var engineHint = String(env.ANONGAMETOOLS_ENGINE_HINT || '');
   var muteAudio = env.ANONGAMETOOLS_MUTE_AUDIO === '1';
@@ -42,10 +43,54 @@
   var MAX_BODY_BYTES = 2 * 1024 * 1024;
   var httpServer = null;
   var serverStarted = false;
+  var cachedHttpMod = null;
+  var cachedHttpsMod = null;
+  var cachedUrlMod = null;
+  var cachedTranslationUrlKey = '';
+  var cachedTranslationParsed = null;
   var batchHttpAgent = null;
   var agentExitHooked = false;
   var webAudioMuteWrapped = false;
   var mediaMuteWrapped = false;
+
+  function getNodeHttpMod(isHttps) {
+    if (!nodeRequire) return null;
+    if (isHttps) {
+      if (!cachedHttpsMod) {
+        try { cachedHttpsMod = nodeRequire('https'); } catch (_) { cachedHttpsMod = null; }
+      }
+      return cachedHttpsMod;
+    }
+    if (!cachedHttpMod) {
+      try { cachedHttpMod = nodeRequire('http'); } catch (_) { cachedHttpMod = null; }
+    }
+    return cachedHttpMod;
+  }
+
+  function getParsedTranslationEndpoint() {
+    if (!translationUrl) {
+      cachedTranslationUrlKey = '';
+      cachedTranslationParsed = null;
+      return null;
+    }
+    if (cachedTranslationParsed && cachedTranslationUrlKey === translationUrl) {
+      return cachedTranslationParsed;
+    }
+    if (!cachedUrlMod && nodeRequire) {
+      try { cachedUrlMod = nodeRequire('url'); } catch (_) { cachedUrlMod = null; }
+    }
+    if (!cachedUrlMod) return null;
+    var parsed = cachedUrlMod.parse(translationUrl);
+    var isHttps = parsed && parsed.protocol === 'https:';
+    cachedTranslationUrlKey = translationUrl;
+    cachedTranslationParsed = {
+      isHttps: isHttps,
+      hostname: (parsed && parsed.hostname) ? parsed.hostname : '127.0.0.1',
+      port: (parsed && parsed.port) ? Number(parsed.port) : (isHttps ? 443 : 80),
+      path: (parsed && parsed.path) ? parsed.path : '/batch'
+    };
+    return cachedTranslationParsed;
+  }
 
   function destroyBatchHttpAgent() {
     if (batchHttpAgent && typeof batchHttpAgent.destroy === 'function') {
@@ -72,7 +117,8 @@
   root.__agtBootstrapConfig = {
     engineHint: engineHint,
     translationEnabled: translationEnabled,
-    demosaicEnabled: demosaicEnabled
+    demosaicEnabled: demosaicEnabled,
+    targetLang: targetLang
   };
 
   function constantTimeEqual(a, b) {
@@ -174,19 +220,15 @@
       return;
     }
 
-    var httpMod = null;
-    var urlMod = null;
-    try {
-      httpMod = nodeRequire('http');
-      urlMod = nodeRequire('url');
-    } catch (e) {
+    var parsed = getParsedTranslationEndpoint();
+    var transportMod = parsed ? getNodeHttpMod(parsed.isHttps) : null;
+    if (!parsed || !transportMod) {
       finish(null, 'node-http-unavailable');
       return;
     }
 
-    var parsed = urlMod.parse(translationUrl);
     var bodyStr = JSON.stringify({ texts: texts });
-    var agent = getBatchHttpAgent(httpMod);
+    var agent = parsed.isHttps ? null : getBatchHttpAgent(transportMod);
     var headers = {
       'Content-Type': 'application/json; charset=utf-8',
       'Content-Length': Buffer.byteLength(bodyStr, 'utf8'),
@@ -207,9 +249,9 @@
     }
 
     var reqOpts = {
-      hostname: parsed.hostname || '127.0.0.1',
-      port: parsed.port ? Number(parsed.port) : 80,
-      path: parsed.path || '/batch',
+      hostname: parsed.hostname,
+      port: parsed.port,
+      path: parsed.path,
       method: 'POST',
       headers: headers
     };
@@ -219,7 +261,7 @@
 
     var req;
     try {
-      req = httpMod.request(reqOpts, function (res) {
+      req = transportMod.request(reqOpts, function (res) {
         var chunks = [];
         res.on('data', function (chunk) {
           chunks.push(chunk);
@@ -350,12 +392,14 @@
     }
     serverStarted = true;
 
-    var httpMod = null;
+    var httpMod = getNodeHttpMod(false);
     var fsMod = null;
     try {
-      httpMod = nodeRequire('http');
       fsMod = nodeRequire('fs');
     } catch (_) {
+      return;
+    }
+    if (!httpMod) {
       return;
     }
 
@@ -420,6 +464,7 @@
             if (body.engineHint !== undefined) engineHint = String(body.engineHint || '');
             if (body.translationEnabled !== undefined) translationEnabled = !!body.translationEnabled;
             if (body.demosaicEnabled !== undefined) demosaicEnabled = !!body.demosaicEnabled;
+            if (body.targetLang !== undefined) targetLang = String(body.targetLang || '');
           }
           if (typeof root.__agtUpdateConfig === 'function') {
             root.__agtUpdateConfig(body || {});
@@ -430,7 +475,8 @@
           var resObj = (caps && caps.result) ? caps.result : {
             engineHint: engineHint,
             translationEnabled: translationEnabled,
-            demosaicEnabled: demosaicEnabled
+            demosaicEnabled: demosaicEnabled,
+            targetLang: targetLang
           };
           sendJson(res, 200, { ok: true, state: 'executed', result: resObj });
         });

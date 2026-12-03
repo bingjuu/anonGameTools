@@ -146,13 +146,13 @@ namespace UnityTools
                 WriteHandshake();
                 // 失焦时 Unity 按 runInBackground=false 暂停 player loop，排队的桥接请求会一直等到超时
                 Application.runInBackground = true;
-                FocusGuard.PatchGameHandlers(AppDomain.CurrentDomain.GetAssemblies(), typeof(MonoBehaviour), _log.LogWarning);
+                FocusGuard.PatchGameHandlers(AppDomain.CurrentDomain.GetAssemblies(), typeof(MonoBehaviour), _log.LogWarning, _log.LogInfo);
                 if (!_quittingHooked)
                 {
                     _quittingHooked = true;
                     Application.quitting += OnQuitting;
                 }
-                _log.LogWarning("[diag] session bridge started on loopback port " + _host.Port);
+                _log.LogInfo("[diag] session bridge started on loopback port " + _host.Port);
                 TranslationSuppressor.Log = _log.LogWarning;
                 TranslationSuppressor.EnsurePatched(); // 启动即装开关补丁：默认关闭启动时首个翻译任务前就挡住
                 _log.LogInfo("translation.control: " + TranslationSuppressor.ControlReason);
@@ -305,6 +305,7 @@ namespace UnityTools
         {
             if (path == "/objects/find") return FindObjectsFrames(args);
             if (path == "/objects/inspect") return _objectAccess.ExecuteFrames("inspect", args);
+            if (path == "/types/search") return TypeSearch.SearchFrames(args);
             if (path == "/mosaic/candidates") return MosaicFrames();
             if (path == "/mosaic/inspect") return MosaicInspector.InspectFrames(args, _mosaicHost);
             if (path == "/values/search") return _objectAccess.SearchValues(args, ValueRoots());

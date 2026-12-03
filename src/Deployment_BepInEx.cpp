@@ -317,6 +317,13 @@ QStringList defaultDemosaicModules(bool il2cpp)
     return {"DumbRenderer", "CombinedMesh"};
 }
 
+QStringList defaultDemosaicModules(const QString &gameDir, bool il2cpp)
+{
+    if (il2cpp) return {"Eikanya"};
+    if (isUrpUnityGame(gameDir)) return {"DumbRenderer"};
+    return {"DumbRenderer", "CombinedMesh"};
+}
+
 // TEMPORARY_UPSTREAM_WORKAROUND: UUD v1.7 DumbRendererDemosaic reads renderer.material (cloning/detaching
 // materials in Naninovel/Spine/Live2D); replaced by SafeRendererDemosaic (sharedMaterials-only in UnityToolsBridge).
 static constexpr const char *SAFE_RENDERER_CFG_REL = "config/UnityTools.SafeRendererDemosaic.cfg";
@@ -462,6 +469,18 @@ static bool isUntunedEikanyaStockCfg(const QString &cfgPath)
         && reverify.compare(QStringLiteral("true"), Qt::CaseInsensitive) == 0;
 }
 
+static bool needsEikanyaRecheckZeroUpgrade(const QString &cfgPath)
+{
+    QString eol;
+    const QStringList lines = cfgLines(cfgPath, &eol);
+    const QString switchOff = readCfgValue(lines, QStringLiteral("Advanced"), QStringLiteral("EnableMosaicSwitchOff"));
+    const QString recheck = readCfgValue(lines, QStringLiteral("Advanced"), QStringLiteral("MosaicSwitchRecheckInterval"));
+    bool recheckOk = false;
+    const double recheckVal = recheck.toDouble(&recheckOk);
+    return switchOff.compare(QStringLiteral("false"), Qt::CaseInsensitive) == 0
+        && recheckOk && recheckVal == 1.0;
+}
+
 namespace detail {
 
 bool ensureSafeRendererDemosaicCfg(const QString &gameDir, bool enabled, QString *err)
@@ -484,14 +503,21 @@ bool ensureSafeRendererDemosaicCfg(const QString &gameDir, bool enabled, QString
 bool tuneEikanyaDemosaicCfg(const QString &gameDir, QString *err)
 {
     const QString path = gameDir + "/BepInEx/config/demosaic.cfg";
-    if (QFile::exists(path) && !isUntunedEikanyaStockCfg(path))
-        return true;
-    return patchBepInExPluginCfg(gameDir, path, {
-        {QStringLiteral("Advanced/EnableMosaicSwitchOff"), QStringLiteral("false")},
-        {QStringLiteral("Scan/PeriodicScanInterval"), QStringLiteral("30")},
-        {QStringLiteral("Scan/ReverifyProcessedRenderers"), QStringLiteral("false")},
-        {QStringLiteral("Scan/WatchlistRecheckInterval"), QStringLiteral("5")}
-    }, err);
+    if (!QFile::exists(path) || isUntunedEikanyaStockCfg(path)) {
+        return patchBepInExPluginCfg(gameDir, path, {
+            {QStringLiteral("Advanced/EnableMosaicSwitchOff"), QStringLiteral("false")},
+            {QStringLiteral("Advanced/MosaicSwitchRecheckInterval"), QStringLiteral("0")},
+            {QStringLiteral("Scan/PeriodicScanInterval"), QStringLiteral("30")},
+            {QStringLiteral("Scan/ReverifyProcessedRenderers"), QStringLiteral("false")},
+            {QStringLiteral("Scan/WatchlistRecheckInterval"), QStringLiteral("5")}
+        }, err);
+    }
+    if (needsEikanyaRecheckZeroUpgrade(path)) {
+        return patchBepInExPluginCfg(gameDir, path, {
+            {QStringLiteral("Advanced/MosaicSwitchRecheckInterval"), QStringLiteral("0")}
+        }, err);
+    }
+    return true;
 }
 
 bool copyPlugin(const QString &gameDir, const QString &src, const QString &dst, QString *err)
@@ -657,6 +683,7 @@ bool ensureXUAT(const QString &gameDir, const AppConfig &config, QString *err)
         && hasPluginDll(gameDir, "ResourceRedirector")
         && QFile::exists(gameDir + "/BepInEx/config/AutoTranslatorConfig.ini");
     if (complete) {
+        if (!ensureSmartXuatIni(gameDir, config, err)) return false;
         ensureFont(gameDir, config, nullptr);
         return configureTranslationLaunch(gameDir, config, false, err)
             && ensureBridge(gameDir, false, err);
@@ -672,10 +699,7 @@ bool ensureXUAT(const QString &gameDir, const AppConfig &config, QString *err)
         return false;
     }
     // 接管：让 XUAT 走本工具内置翻译代理（键名即 XUAT AutoTranslatorConfig.ini 的标准键）
-    const QString ini = gameDir + "/BepInEx/config/AutoTranslatorConfig.ini";
-    if (!QFile::exists(ini)) {
-        if (!detail::writeFreshXuatIni(gameDir, config, err)) return false;
-    }
+    if (!ensureSmartXuatIni(gameDir, config, err)) return false;
     // 字体：uGUI 覆盖 + TMP 中文回退（Mono/IL2CPP 共用逻辑，见 ensureFont）+ Mono Bridge（提供通用 TMP 字体回退）
     ensureFont(gameDir, config, nullptr);
     // 真并发端点插件 + ini 端点兜底切换（新装 ini 已写 anonGameToolsTranslate）

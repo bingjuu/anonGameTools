@@ -48,6 +48,7 @@ void MainWindow::wireSessionSignals()
         if (xuat && !localModelNotReady && !m_launcher->gameExePath().isEmpty() && deployment::bepinexInstall(gd) != deployment::Install::Incompatible
             && deployment::xuatInstall(gd) != deployment::Install::Incompatible) {
             QString lerr;
+            deployment::ensureSmartXuatIni(gd, uiCfg, &lerr);
             deployment::setXuatIniValue(gd, "General", "FromLanguage", xuatLanguageCode(uiCfg.hijack_from_lang, false), &lerr);
             deployment::setXuatIniValue(gd, "General", "Language", xuatLanguageCode(uiCfg.hijack_to_lang, true), &lerr);
             const QString gameKey = QFileInfo(m_launcher->gameExePath()).completeBaseName();

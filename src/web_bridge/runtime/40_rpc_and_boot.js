@@ -5,6 +5,10 @@
     }
     if (state.config.translationEnabled) {
       if (adapter === 'rpgmaker') {
+        if (state.domObserver) {
+          state.domObserver.disconnect();
+          state.domObserver = null;
+        }
         installRpgTranslationHooks();
       } else if (typeof MutationObserver === 'function' && typeof document !== 'undefined' && document.body && !state.domObserver) {
         var target = (adapter === 'sugarcube' && document.getElementById('passages'))
@@ -114,6 +118,24 @@
   root.__agtResolveTranslate = resolveTranslate;
 
   syncHooks();
+  if (detectAdapter() === 'generic-web' &&
+      typeof document !== 'undefined' && document &&
+      document.readyState !== 'complete') {
+    var onLateBootSync = function () {
+      try {
+        syncHooks();
+        if (state.config.demosaicEnabled) {
+          handleMosaicApply({ action: 'hide' });
+        }
+      } catch (_) {}
+    };
+    if (document.readyState === 'loading' && typeof document.addEventListener === 'function') {
+      document.addEventListener('DOMContentLoaded', onLateBootSync, false);
+    }
+    if (typeof root.addEventListener === 'function') {
+      root.addEventListener('load', onLateBootSync, false);
+    }
+  }
   if (state.config.demosaicEnabled) {
     handleMosaicApply({ action: 'hide' });
   }

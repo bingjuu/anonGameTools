@@ -10,6 +10,9 @@
   // Capture unscaled host timers before speed.set can wrap root.setTimeout / root.clearTimeout
   var nativeSetTimeout = typeof root.setTimeout === 'function' ? root.setTimeout.bind(root) : null;
   var nativeClearTimeout = typeof root.clearTimeout === 'function' ? root.clearTimeout.bind(root) : null;
+  var nativeDateNow = (root.Date && typeof root.Date.now === 'function')
+    ? root.Date.now.bind(root.Date)
+    : function () { return new Date().getTime(); };
 
   if (root.__agtRuntimeInstalled) {
     if (typeof root.__agtUpdateConfig === 'function') {
@@ -305,7 +308,7 @@
       translationEnabled: !!bootCfg.translationEnabled,
       demosaicEnabled: !!bootCfg.demosaicEnabled,
       sourceLang: String(bootCfg.sourceLang || 'auto'),
-      targetLang: String(bootCfg.targetLang || 'zh')
+      targetLang: String(bootCfg.targetLang || '')
     },
     freezes: createStrMap(), // path -> { value }
     freezeTimer: null,
@@ -318,7 +321,6 @@
     mosaicSwitchUndo: createStrMap(), // String(switchId) -> { id, orig }
     mosaicPictureUndo: createStrMap(), // String(pictureId) -> { id, targetRef, opacity }
     speedMultiplier: 1.0,
-    origSceneUpdateMain: null,
     speedClockInstalled: false,
     speedClock: null,
     translateSeq: 1,
@@ -326,9 +328,17 @@
     translationCache: createStrMap(32768), // src -> dst (O(1) bounded LRU)
     translationQueue: [], // { text, callbacks[] }
     translationQueueMap: createStrMap(), // text -> queueItem
+    translationInFlight: createStrMap(2048), // text -> { text, callbacks[] }
+    translationRetryAfter: createStrMap(2048), // text -> { retryAt, failures }
+    pendingRefreshWindows: createObjSet(), // coalesced Window_Base instances awaiting refresh
+    pendingRefreshList: [],
+    refreshWindowsScheduled: false,
+    windowRefreshCallbacks: createObjMap(), // win -> stable refresh scheduler callback
     translationFlushTimer: null,
     inTranslateHook: false,
     rpgHooksInstalled: false,
+    rpgConvertHooked: false,
+    rpgDrawTextHooked: false,
     rpgCreateObjectsWrapped: false,
     domObserver: null
   };

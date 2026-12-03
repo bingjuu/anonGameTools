@@ -94,7 +94,8 @@ public:
                                    QString *errorOut = nullptr);
 
     void setTranslationEndpoint(const QString &baseUrl, const QString &sessionId, const QString &token);
-    void setRuntimeConfig(bool translationEnabled, bool demosaicEnabled);
+    void setRuntimeConfig(bool translationEnabled, bool demosaicEnabled, const QString &targetLang = QString());
+    void setTargetLang(const QString &targetLang);
     void setTranslationEnabled(bool enabled);
     void setDemosaicEnabled(bool enabled);
 
@@ -187,6 +188,7 @@ private:
     QString m_translationBaseUrl;
     QString m_translationSessionId;
     QString m_translationToken;
+    QString m_targetLang;
 
     QJsonObject m_capabilities;
     int m_nextCdpId = 1;

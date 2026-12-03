@@ -121,6 +121,10 @@
     if (origRaf) {
       try {
         root.requestAnimationFrame = function (cb) {
+          if (state.speedMultiplier === 1.0 &&
+              (!clk.rafInitialized || (clk.rafSeenMult === 1.0 && clk.rafVirtBase === clk.rafRealBase))) {
+            return origRaf.call(root, cb);
+          }
           return origRaf(function (ts) {
             cb(computeRafTs(ts));
           });
@@ -163,7 +167,7 @@
     var prev = state.speedMultiplier;
 
     // Zero wrapping overhead if speed has never left 1.0x
-    if (!state.speedClockInstalled && clamped === 1.0 && !state.origSceneUpdateMain) {
+    if (!state.speedClockInstalled && clamped === 1.0) {
       return okResult({ multiplier: 1.0, previousMultiplier: prev, mode: 'noop' });
     }
 
@@ -175,34 +179,7 @@
     }
     state.speedMultiplier = clamped;
 
-    var mode = 'js-monotonic';
-    if (root.SceneManager && typeof root.SceneManager.updateMain === 'function') {
-      mode = 'rpgmaker-scene';
-      if (clamped === 1.0) {
-        if (state.origSceneUpdateMain) {
-          root.SceneManager.updateMain = state.origSceneUpdateMain;
-          state.origSceneUpdateMain = null;
-        }
-      } else {
-        if (!state.origSceneUpdateMain) {
-          state.origSceneUpdateMain = root.SceneManager.updateMain;
-        }
-        var orig = state.origSceneUpdateMain;
-        var accum = 0;
-        root.SceneManager.updateMain = function () {
-          accum += state.speedMultiplier;
-          var steps = Math.min(Math.floor(accum), 8);
-          accum = Math.min(accum - steps, 8);
-          if (steps <= 0) return;
-          var i;
-          for (i = 0; i < steps; i++) {
-            orig.apply(this, arguments);
-          }
-        };
-      }
-    }
-
-    return okResult({ multiplier: state.speedMultiplier, previousMultiplier: prev, mode: mode });
+    return okResult({ multiplier: state.speedMultiplier, previousMultiplier: prev, mode: 'js-monotonic' });
   }
 
   // ---- CORS/CSP-immune Translation Bridge (Node http.request or CDP Runtime.addBinding) ----
@@ -276,11 +253,81 @@
     }
   }
 
+  var NON_SOURCE_FOREIGN_RE = /[\u3040-\u309F\u30A0-\u30FF\u31F0-\u31FF\uFF65-\uFF9FA-Za-z\uFF21-\uFF3A\uFF41-\uFF5A\uAC00-\uD7AF\u1100-\u11FF\u3130-\u318F]/;
+  var SIMPLIFIED_CN_ONLY_RE = /[请问谢译选择剧务仓库备态设继续结认删读载语简戏标题单项说错误败过这吗们为对让给还该谁样边头间时东长进爱欢买卖举捡寻丢记应许护杀变换补闭锁连贴动币经验级击闪乐]/;
+
+  function isTargetSimplifiedChinese() {
+    var tl = String(state.config.targetLang || '').trim().toLowerCase();
+    if (!tl) return false;
+    if (tl === 'zh-tw' || tl === 'zh_tw' || tl === 'zh-hk' || tl === 'zh_hk' ||
+        tl === 'zh-hant' || strContains(tl, '繁體') || strContains(tl, '繁体')) {
+      return false;
+    }
+    return tl === 'zh' || strStartsWith(tl, 'zh-') || strStartsWith(tl, 'zh_') ||
+           strContains(tl, '中文') || strContains(tl, 'chinese');
+  }
+
+  function shouldSkipTargetLangText(trimmed) {
+    if (!isTargetSimplifiedChinese()) return false;
+    if (NON_SOURCE_FOREIGN_RE.test(trimmed)) return false;
+    return SIMPLIFIED_CN_ONLY_RE.test(trimmed);
+  }
+
+  function flushPendingWindowRefreshes() {
+    var list = state.pendingRefreshList;
+    state.pendingRefreshList = [];
+    state.pendingRefreshWindows = createObjSet();
+    state.refreshWindowsScheduled = false;
+    var i;
+    for (i = 0; i < list.length; i++) {
+      var win = list[i];
+      try {
+        if (win && !win._destroyed && !win.destroyed && typeof win.refresh === 'function') {
+          win.refresh();
+        }
+      } catch (_) {}
+    }
+  }
+
+  function scheduleWindowRefresh(win) {
+    if (!win || win._destroyed || win.destroyed || typeof win.refresh !== 'function') return;
+    if (!state.pendingRefreshWindows.has(win)) {
+      state.pendingRefreshWindows.add(win);
+      state.pendingRefreshList.push(win);
+    }
+    if (!state.refreshWindowsScheduled) {
+      state.refreshWindowsScheduled = true;
+      (nativeSetTimeout || setTimeout)(flushPendingWindowRefreshes, 0);
+    }
+  }
+
+  function getWindowRefreshCallback(win) {
+    if (!win || typeof win.refresh !== 'function') return null;
+    var cb = state.windowRefreshCallbacks.get(win);
+    if (!cb) {
+      cb = function () { scheduleWindowRefresh(win); };
+      state.windowRefreshCallbacks.set(win, cb);
+    }
+    return cb;
+  }
+
   function enqueueTranslation(text, onDone) {
     if (!state.config.translationEnabled) return;
     if (typeof text !== 'string' || !text.trim()) return;
-    if (state.translationCache.has(text)) {
-      if (typeof onDone === 'function') onDone(state.translationCache.get(text));
+    var cached = state.translationCache.get(text);
+    if (cached !== undefined) {
+      if (typeof onDone === 'function') onDone(cached);
+      return;
+    }
+    var inFlight = state.translationInFlight.get(text);
+    if (inFlight) {
+      if (typeof onDone === 'function' && inFlight.callbacks.indexOf(onDone) === -1) {
+        inFlight.callbacks.push(onDone);
+      }
+      return;
+    }
+    var retryRec = state.translationRetryAfter.get(text);
+    if (retryRec && nativeDateNow() < retryRec.retryAt) {
       return;
     }
     var item = state.translationQueueMap.get(text);
@@ -289,7 +336,9 @@
       state.translationQueueMap.set(text, item);
       state.translationQueue.push(item);
     }
-    if (typeof onDone === 'function') item.callbacks.push(onDone);
+    if (typeof onDone === 'function' && item.callbacks.indexOf(onDone) === -1) {
+      item.callbacks.push(onDone);
+    }
     if (state.translationFlushTimer === null) {
       state.translationFlushTimer = (nativeSetTimeout || setTimeout)(flushTranslationQueue, 25);
     }
@@ -300,27 +349,41 @@
     if (state.translationQueue.length === 0) return;
     var batch = state.translationQueue.splice(0, 20);
     var i, j;
+    var texts = [];
     for (i = 0; i < batch.length; i++) {
-      state.translationQueueMap.del(batch[i].text);
+      var bItem = batch[i];
+      state.translationQueueMap.del(bItem.text);
+      state.translationInFlight.set(bItem.text, bItem);
+      texts.push(bItem.text);
     }
     if (state.translationQueue.length > 0) {
       state.translationFlushTimer = (nativeSetTimeout || setTimeout)(flushTranslationQueue, 25);
     }
-    var texts = [];
-    for (i = 0; i < batch.length; i++) texts.push(batch[i].text);
     requestTranslateCallback(texts, null, null, function (res) {
       var results = res.translations;
+      var now = nativeDateNow();
       for (i = 0; i < batch.length; i++) {
-        var translated = typeof results[i] === 'string' ? results[i] : batch[i].text;
+        var entry = batch[i];
+        state.translationInFlight.del(entry.text);
+        var translated = typeof results[i] === 'string' ? results[i] : entry.text;
         // Only cache confirmed translations; never poison cache on error/timeout fallback
         if (res.ok) {
-          state.translationCache.set(batch[i].text, translated);
-        }
-        var cbs = batch[i].callbacks;
-        for (j = 0; j < cbs.length; j++) {
-          try {
-            cbs[j](translated);
-          } catch (_) {}
+          state.translationCache.set(entry.text, translated);
+          state.translationRetryAfter.del(entry.text);
+          var cbs = entry.callbacks;
+          for (j = 0; j < cbs.length; j++) {
+            try {
+              cbs[j](translated);
+            } catch (_) {}
+          }
+        } else {
+          var prevRetry = state.translationRetryAfter.get(entry.text);
+          var failures = (prevRetry ? prevRetry.failures : 0) + 1;
+          var delayMs = Math.min(30000, 2000 * Math.pow(2, Math.min(failures - 1, 4)));
+          state.translationRetryAfter.set(entry.text, {
+            retryAt: now + delayMs,
+            failures: failures
+          });
         }
       }
     });
@@ -328,52 +391,77 @@
 
   function installRpgTranslationHooks() {
     if (state.rpgHooksInstalled) return;
-    if (root.Window_Base && root.Window_Base.prototype &&
+    if (!root.Window_Base || !root.Window_Base.prototype) return;
+
+    if (!state.rpgConvertHooked &&
         typeof root.Window_Base.prototype.convertEscapeCharacters === 'function') {
       var origConvert = root.Window_Base.prototype.convertEscapeCharacters;
       root.Window_Base.prototype.convertEscapeCharacters = function (text) {
-        if (!state.config.translationEnabled || state.inTranslateHook || typeof text !== 'string' || !text.trim()) {
+        if (!state.config.translationEnabled || state.inTranslateHook || typeof text !== 'string') {
           return origConvert.call(this, text);
         }
-        if (state.translationCache.has(text)) {
+        var trimmed = text.trim();
+        if (!trimmed) {
+          return origConvert.call(this, text);
+        }
+        var cached = state.translationCache.get(text);
+        if (cached !== undefined) {
           state.inTranslateHook = true;
           try {
-            return origConvert.call(this, state.translationCache.get(text));
+            return origConvert.call(this, cached);
           } finally {
             state.inTranslateHook = false;
           }
         }
-        enqueueTranslation(text, null);
+        if (!shouldSkipTargetLangText(trimmed)) {
+          enqueueTranslation(text, getWindowRefreshCallback(this));
+        }
         return origConvert.call(this, text);
       };
-
-      if (typeof root.Window_Base.prototype.drawText === 'function') {
-        var origDrawText = root.Window_Base.prototype.drawText;
-        root.Window_Base.prototype.drawText = function (text) {
-          if (!state.config.translationEnabled || state.inTranslateHook || typeof text !== 'string') {
-            return origDrawText.apply(this, arguments);
-          }
-          var trimmed = text.trim();
-          if (!trimmed || trimmed.length < 2 || NUMERIC_ONLY_RE.test(trimmed)) {
-            return origDrawText.apply(this, arguments);
-          }
-          if (state.translationCache.has(text)) {
-            var argsCopy = Array.prototype.slice.call(arguments);
-            argsCopy[0] = state.translationCache.get(text);
-            state.inTranslateHook = true;
-            try {
-              return origDrawText.apply(this, argsCopy);
-            } finally {
-              state.inTranslateHook = false;
-            }
-          }
-          enqueueTranslation(text, null);
-          return origDrawText.apply(this, arguments);
-        };
-      }
-
-      state.rpgHooksInstalled = true;
+      state.rpgConvertHooked = true;
     }
+
+    if (!state.rpgDrawTextHooked &&
+        typeof root.Window_Base.prototype.drawText === 'function') {
+      var origDrawText = root.Window_Base.prototype.drawText;
+      root.Window_Base.prototype.drawText = function (text, x, y, maxWidth, align) {
+        if (!state.config.translationEnabled || state.inTranslateHook || typeof text !== 'string') {
+          return origDrawText.apply(this, arguments);
+        }
+        var trimmed = text.trim();
+        if (!trimmed || trimmed.length < 2 || NUMERIC_ONLY_RE.test(trimmed) || shouldSkipTargetLangText(trimmed)) {
+          return origDrawText.apply(this, arguments);
+        }
+        var cached = state.translationCache.get(trimmed);
+        if (cached !== undefined) {
+          var mapped = (text === trimmed) ? cached : text.replace(trimmed, cached);
+          state.inTranslateHook = true;
+          try {
+            if (arguments.length <= 5) {
+              switch (arguments.length) {
+                case 1: return origDrawText.call(this, mapped);
+                case 2: return origDrawText.call(this, mapped, x);
+                case 3: return origDrawText.call(this, mapped, x, y);
+                case 4: return origDrawText.call(this, mapped, x, y, maxWidth);
+                default: return origDrawText.call(this, mapped, x, y, maxWidth, align);
+              }
+            }
+            var argsCopy = new Array(arguments.length);
+            var i;
+            argsCopy[0] = mapped;
+            for (i = 1; i < arguments.length; i++) argsCopy[i] = arguments[i];
+            return origDrawText.apply(this, argsCopy);
+          } finally {
+            state.inTranslateHook = false;
+          }
+        }
+        enqueueTranslation(trimmed, getWindowRefreshCallback(this));
+        return origDrawText.apply(this, arguments);
+      };
+      state.rpgDrawTextHooked = true;
+    }
+
+    state.rpgHooksInstalled = state.rpgConvertHooked || state.rpgDrawTextHooked;
   }
 
   function ensureRpgCreateObjectsHook() {

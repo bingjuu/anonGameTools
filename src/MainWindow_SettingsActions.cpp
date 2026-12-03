@@ -1,5 +1,6 @@
 #include "MainWindow.h"
 #include "MainWindowInternal.h"
+#include "WebCdpBridge.h"
 #include "LogManager.h"
 #include "SwitchCheckBox.h"
 #include "ThemeOverlays.h"
@@ -347,6 +348,7 @@ void MainWindow::saveSettings()
     const AppConfig config = getUiConfig();
     ConfigManager::saveConfig(config);
     if (m_isServerRunning) server->updateConfig(config);
+    if (m_webCdpBridge) m_webCdpBridge->setTargetLang(config.hijack_to_lang);
     server->injectLog(t("💾 设置已写入 config.ini", "💾 Settings written to config.ini"));
     applyAgentConfig(config);
     showToast(this, t("设置已保存", "Settings saved"));

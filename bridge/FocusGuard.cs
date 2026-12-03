@@ -13,7 +13,7 @@ namespace UnityTools
         private const BindingFlags Declared = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
         private static readonly Harmony harmony = new Harmony("UnityTools.Focus");
 
-        public static void PatchGameHandlers(IEnumerable<Assembly> assemblies, Type behaviour, Action<string> log)
+        public static void PatchGameHandlers(IEnumerable<Assembly> assemblies, Type behaviour, Action<string> log, Action<string> infoLog = null)
         {
             var prefix = new HarmonyMethod(typeof(FocusGuard).GetMethod("KeepFocus", BindingFlags.Static | BindingFlags.NonPublic));
             var patched = new List<string>();
@@ -23,7 +23,7 @@ namespace UnityTools
                 try { harmony.Patch(method, prefix: prefix); patched.Add(name); }
                 catch (Exception error) { log("focus guard: patching " + name + " failed: " + (error.InnerException ?? error).Message); }
             }
-            log("focus guard: patched " + patched.Count + " OnApplicationFocus handler(s): " + String.Join(", ", patched.ToArray()));
+            (infoLog ?? log)("focus guard: patched " + patched.Count + " OnApplicationFocus handler(s): " + String.Join(", ", patched.ToArray()));
         }
 
         // 游戏程序集（复用 TypeSearch 的引擎/系统/BepInEx 程序集排除表）里 behaviour 子类自己声明的 OnApplicationFocus(bool)

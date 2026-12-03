@@ -152,7 +152,12 @@ private:
     llm::SseAccumulator m_stream{llm::ApiFormat::Chat};   // 当前流式回复的累加器（askModel 重置）
     QString m_streamText;
     QTimer m_deltaTimer;                                  // 单次 50 ms：合并增量后发 assistantDelta
+    QTimer m_streamDeadlineTimer;                         // 流式请求总耗时硬截止保护
     bool m_emittedVisibleDelta = false;
+    bool m_streamTimedOut = false;
+    static constexpr int kMaxNetworkRetries = 3;
+    static constexpr int kReadOnlyExploreRemindRounds = 8;
+    static constexpr int kReadOnlyExploreStopRounds = 10;
     struct ModelSettings {
         QString address, key, model;
         int contextWindow = 128000;
@@ -174,6 +179,7 @@ private:
     bool m_turnRetained = true;
     bool m_toolErrors = false;
     int m_retryDelay = 250;
+    int m_networkRetries = 0;
     QString m_repeatError;
     int m_repeatErrorRounds = 0;
     bool m_errorThisTurn = false;
@@ -181,7 +187,12 @@ private:
     // 本轮是否有进展、是否含写操作（1）或用户输入（2）；本次用户输入后是否已附过 note
     QSet<size_t> m_seenResults;
     int m_rounds = 0, m_stalledRounds = 0, m_roundReset = 0;
-    bool m_roundProgress = false, m_noteSent = false;
+    int m_readOnlyExploreRounds = 0, m_repeatedProgressRounds = 0;
+    bool m_roundProgress = false, m_noteSent = false, m_exploreReminderSent = false;
+    bool m_roundHadTargetedRead = false, m_roundHadBroadExplore = false;
+    bool m_capabilitiesFetched = false;
+    QString m_capsSessionKey;
+    QString m_lastProgressText;
     QString m_taskId;
     QString m_state;
     quint64 m_generation = 0;

@@ -168,7 +168,7 @@ unless defined?($__agt_rgss_hooked) && $__agt_rgss_hooked
         def update
           __agt_orig_update
           ver = ::AgtRgssBridge.cached_poll_version
-          if @__agt_poll_ver.nil? && (ver & 1) == 0
+          if @__agt_poll_ver.nil?
             @__agt_poll_ver = ver
           elsif @__agt_poll_ver != ver
             @__agt_poll_ver = ver

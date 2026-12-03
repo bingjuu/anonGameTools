@@ -23,6 +23,8 @@ namespace UnityTools
             public JSONArray path;
             public int sceneHandle;
             public string hierarchy;
+            public bool hasRoot;
+            public IntPtr rootPtr;
         }
         private sealed class Observation
         {
@@ -165,8 +167,7 @@ namespace UnityTools
             var nativeName = NativeTypeName(native, true);
             if (String.IsNullOrEmpty(nativeName)) return value;
             Type projection;
-            var cached = projections.TryGetValue(nativeName, out projection);
-            if (!cached || projection == null)
+            if (!projections.TryGetValue(nativeName, out projection))
             {
                 var assemblies = AppDomain.CurrentDomain.GetAssemblies();
                 if (assemblies.Length != projectionAssemblyCount)
@@ -179,32 +180,29 @@ namespace UnityTools
                         foreach (var key in stale) projections.Remove(key);
                     }
                     projectionAssemblyCount = assemblies.Length;
-                    cached = false;
                 }
-                if (!cached)
+                var il2cppDotPrefixed = nativeName.IndexOf('.') < 0 ? "Il2Cpp." + nativeName : null;
+                var il2cppSysPrefixed = nativeName.StartsWith("System.", StringComparison.Ordinal) ? "Il2Cpp" + nativeName : null;
+                projection = null;
+                foreach (var assembly in assemblies)
                 {
-                    var il2cppDotPrefixed = nativeName.IndexOf('.') < 0 ? "Il2Cpp." + nativeName : null;
-                    var il2cppSysPrefixed = nativeName.StartsWith("System.", StringComparison.Ordinal) ? "Il2Cpp" + nativeName : null;
-                    projection = null;
-                    foreach (var assembly in assemblies)
+                    var candidate = assembly.GetType(nativeName, false);
+                    if (Il2CppNativeRuntime.IsSafeProjectionType(candidate)) { projection = candidate; break; }
+                    if (il2cppDotPrefixed != null)
                     {
-                        var candidate = assembly.GetType(nativeName, false);
+                        candidate = assembly.GetType(il2cppDotPrefixed, false);
                         if (Il2CppNativeRuntime.IsSafeProjectionType(candidate)) { projection = candidate; break; }
-                        if (il2cppDotPrefixed != null)
-                        {
-                            candidate = assembly.GetType(il2cppDotPrefixed, false);
-                            if (Il2CppNativeRuntime.IsSafeProjectionType(candidate)) { projection = candidate; break; }
-                        }
-                        if (il2cppSysPrefixed != null)
-                        {
-                            candidate = assembly.GetType(il2cppSysPrefixed, false);
-                            if (Il2CppNativeRuntime.IsSafeProjectionType(candidate)) { projection = candidate; break; }
-                        }
                     }
-                    projections[nativeName] = projection; // 命中与未命中（null）统一缓存，避免反复扫全量程序集
+                    if (il2cppSysPrefixed != null)
+                    {
+                        candidate = assembly.GetType(il2cppSysPrefixed, false);
+                        if (Il2CppNativeRuntime.IsSafeProjectionType(candidate)) { projection = candidate; break; }
+                    }
                 }
+                projections[nativeName] = projection; // 命中与未命中（null）统一缓存，避免反复扫全量程序集
             }
-            if (!Il2CppNativeRuntime.IsSafeProjectionType(projection)) return value;
+            if (projection == null || !Il2CppNativeRuntime.IsSafeProjectionType(projection)) return value;
+            if (projection.IsInstanceOfType(native)) return native;
             return TryCastToType(native, projection);
         }
         private static GameObject GameObjectOf(object value)
@@ -249,7 +247,8 @@ namespace UnityTools
                 if (native != null) roots[native.Pointer] = id;
             }
             references[id] = new Reference { value = value, parent = parent, path = path == null ? null : JSON.Parse(path.ToString()).AsArray,
-                sceneHandle = gameObject == null ? 0 : SceneHandleOf(gameObject.scene), hierarchy = gameObject == null ? null : Hierarchy(gameObject) };
+                sceneHandle = gameObject == null ? 0 : SceneHandleOf(gameObject.scene), hierarchy = gameObject == null ? null : Hierarchy(gameObject),
+                hasRoot = native != null, rootPtr = native != null ? native.Pointer : IntPtr.Zero };
             var observed = ObjectObserved;
             if (observed != null) { try { observed(value, id); } catch { } }
             return id;
@@ -296,9 +295,13 @@ namespace UnityTools
                     if (args["all"].AsBool) Clear();
                     else
                     {
-                        if (!String.IsNullOrEmpty(args["objectId"].Value)) ReleaseTree(args["objectId"].Value);
-                        foreach (var id in args["objectIds"].Children) ReleaseTree(id.Value);
-                        foreach (var id in args["snapshotIds"].Children) observations.Remove(id.Value);
+                        var rootsToRemove = new HashSet<string>(StringComparer.Ordinal);
+                        if (!String.IsNullOrEmpty(args["objectId"].Value)) rootsToRemove.Add(args["objectId"].Value);
+                        foreach (var id in args["objectIds"].Children)
+                            if (!String.IsNullOrEmpty(id.Value)) rootsToRemove.Add(id.Value);
+                        if (rootsToRemove.Count > 0) ReleaseBatch(rootsToRemove);
+                        foreach (var id in args["snapshotIds"].Children)
+                            if (!String.IsNullOrEmpty(id.Value)) observations.Remove(id.Value);
                     }
                     return new JSONObject { ["state"] = "completed" };
                 }
@@ -383,19 +386,63 @@ namespace UnityTools
         private static object Hold(object value) { return value; }
         private static object Unhold(object value) { return value; }
         private static bool MustWriteBack(object value) { return value != null && (value.GetType().IsValueType || value.GetType().Namespace == "Il2CppInterop.Runtime.InteropTypes.Arrays"); }
-        private void ReleaseTree(string root)
+        private void ReleaseBatch(HashSet<string> removed)
         {
-            var removed = new HashSet<string>(StringComparer.Ordinal) { root };
-            bool changed;
-            do
+            if (removed == null || removed.Count == 0) return;
+            Dictionary<string, List<string>> childrenByParent = null;
+            foreach (var pair in references)
             {
-                changed = false;
-                foreach (var pair in references)
-                    if (!String.IsNullOrEmpty(pair.Value.parent) && removed.Contains(pair.Value.parent) && removed.Add(pair.Key)) changed = true;
-            } while (changed);
-            foreach (var id in removed) references.Remove(id);
-            foreach (var id in methods.Where(pair => removed.Contains(pair.Value.root)).Select(pair => pair.Key).ToList()) methods.Remove(id);
-            foreach (var id in observations.Where(pair => removed.Contains(pair.Value.root)).Select(pair => pair.Key).ToList()) observations.Remove(id);
+                var parentId = pair.Value.parent;
+                if (String.IsNullOrEmpty(parentId)) continue;
+                if (childrenByParent == null) childrenByParent = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+                List<string> children;
+                if (!childrenByParent.TryGetValue(parentId, out children))
+                    childrenByParent[parentId] = children = new List<string>();
+                children.Add(pair.Key);
+            }
+            if (childrenByParent != null)
+            {
+                var queue = new Queue<string>(removed);
+                while (queue.Count > 0)
+                {
+                    List<string> children;
+                    if (!childrenByParent.TryGetValue(queue.Dequeue(), out children)) continue;
+                    for (int i = 0; i < children.Count; ++i)
+                    {
+                        if (removed.Add(children[i]))
+                            queue.Enqueue(children[i]);
+                    }
+                }
+            }
+            foreach (var id in removed)
+            {
+                Reference rec;
+                if (references.TryGetValue(id, out rec))
+                {
+                    if (rec.hasRoot)
+                    {
+                        string mappedId;
+                        if (roots.TryGetValue(rec.rootPtr, out mappedId) && StringComparer.Ordinal.Equals(mappedId, id))
+                            roots.Remove(rec.rootPtr);
+                    }
+                    references.Remove(id);
+                }
+                StaleReasons.Remove(id);
+            }
+            if (methods.Count > 0)
+            {
+                var deadMethods = new List<string>();
+                foreach (var pair in methods)
+                    if (removed.Contains(pair.Value.root)) deadMethods.Add(pair.Key);
+                for (int i = 0; i < deadMethods.Count; ++i) methods.Remove(deadMethods[i]);
+            }
+            if (observations.Count > 0)
+            {
+                var deadObs = new List<string>();
+                foreach (var pair in observations)
+                    if (removed.Contains(pair.Value.root)) deadObs.Add(pair.Key);
+                for (int i = 0; i < deadObs.Count; ++i) observations.Remove(deadObs[i]);
+            }
         }
         private void ValidateObservation(string id, string root, JSONArray path, List<object> chain, List<CollectionObservation> checks, Type declared)
         {

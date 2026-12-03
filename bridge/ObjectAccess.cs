@@ -39,6 +39,7 @@ namespace UnityTools
             public WeakReference value;
             public string rootId;
             public JSONArray path;
+            public int bucketHash;
         }
 
         private readonly Dictionary<string, ObjectRecord> objects = new Dictionary<string, ObjectRecord>();
@@ -94,7 +95,7 @@ namespace UnityTools
                 if (existing != null && ReferenceEquals(existing, value)) { NotifyObserved(value, key); return key; }
             }
             var id = Guid.NewGuid().ToString("N");
-            objects[id] = new ObjectRecord { value = new WeakReference(value) };
+            objects[id] = new ObjectRecord { value = new WeakReference(value), bucketHash = RuntimeHelpers.GetHashCode(value) };
             bucket.Add(id);
             NotifyObserved(value, id);
             return id;
@@ -143,6 +144,11 @@ namespace UnityTools
 
         public JSONNode Describe(object value, Type declared = null)
         {
+            return Describe(value, declared, true);
+        }
+
+        private JSONNode Describe(object value, Type declared, bool registerObject)
+        {
             if (value == null)
             {
                 var nil = new JSONObject();
@@ -164,25 +170,68 @@ namespace UnityTools
             }
             else
             {
-                result["objectId"] = Register(value);
+                if (registerObject) result["objectId"] = Register(value);
                 result["text"] = type.FullName;
             }
             return result;
         }
 
-        private void Release(string rootId)
+        private void ReleaseBatch(HashSet<string> removed)
         {
-            var removed = new HashSet<string>(StringComparer.Ordinal) { rootId };
-            bool changed;
-            do
+            if (removed == null || removed.Count == 0) return;
+            Dictionary<string, List<string>> childrenByParent = null;
+            foreach (var pair in objects)
             {
-                changed = false;
-                foreach (var pair in objects)
-                    if (pair.Value.rootId != null && removed.Contains(pair.Value.rootId) && removed.Add(pair.Key)) changed = true;
-            } while (changed);
-            foreach (var id in removed) objects.Remove(id);
-            foreach (var id in methods.Where(pair => removed.Contains(pair.Value.objectId)).Select(pair => pair.Key).ToList()) methods.Remove(id);
-            foreach (var id in snapshots.Where(pair => removed.Contains(pair.Value.rootId)).Select(pair => pair.Key).ToList()) snapshots.Remove(id);
+                var parentId = pair.Value.rootId;
+                if (String.IsNullOrEmpty(parentId)) continue;
+                if (childrenByParent == null) childrenByParent = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+                List<string> children;
+                if (!childrenByParent.TryGetValue(parentId, out children))
+                    childrenByParent[parentId] = children = new List<string>();
+                children.Add(pair.Key);
+            }
+            if (childrenByParent != null)
+            {
+                var queue = new Queue<string>(removed);
+                while (queue.Count > 0)
+                {
+                    List<string> children;
+                    if (!childrenByParent.TryGetValue(queue.Dequeue(), out children)) continue;
+                    for (int i = 0; i < children.Count; ++i)
+                    {
+                        if (removed.Add(children[i]))
+                            queue.Enqueue(children[i]);
+                    }
+                }
+            }
+            foreach (var id in removed)
+            {
+                ObjectRecord rec;
+                if (objects.TryGetValue(id, out rec))
+                {
+                    List<string> bucket;
+                    if (buckets.TryGetValue(rec.bucketHash, out bucket))
+                    {
+                        bucket.Remove(id);
+                        if (bucket.Count == 0) buckets.Remove(rec.bucketHash);
+                    }
+                    objects.Remove(id);
+                }
+            }
+            if (methods.Count > 0)
+            {
+                var deadMethods = new List<string>();
+                foreach (var pair in methods)
+                    if (removed.Contains(pair.Value.objectId)) deadMethods.Add(pair.Key);
+                for (int i = 0; i < deadMethods.Count; ++i) methods.Remove(deadMethods[i]);
+            }
+            if (snapshots.Count > 0)
+            {
+                var deadSnapshots = new List<string>();
+                foreach (var pair in snapshots)
+                    if (removed.Contains(pair.Value.rootId)) deadSnapshots.Add(pair.Key);
+                for (int i = 0; i < deadSnapshots.Count; ++i) snapshots.Remove(deadSnapshots[i]);
+            }
         }
 
         private static bool SafeType(Type type)
@@ -577,9 +626,19 @@ namespace UnityTools
                 if (args["all"].AsBool) Clear();
                 else
                 {
-                    if (!String.IsNullOrEmpty(args["objectId"].Value)) Release(args["objectId"].Value);
-                    if (args["objectIds"].IsArray) foreach (var id in args["objectIds"].Children) Release(id.Value);
-                    if (args["snapshotIds"].IsArray) foreach (var id in args["snapshotIds"].Children) snapshots.Remove(id.Value);
+                    var rootsToRemove = new HashSet<string>(StringComparer.Ordinal);
+                    if (!String.IsNullOrEmpty(args["objectId"].Value)) rootsToRemove.Add(args["objectId"].Value);
+                    if (args["objectIds"].IsArray)
+                    {
+                        foreach (var id in args["objectIds"].Children)
+                            if (!String.IsNullOrEmpty(id.Value)) rootsToRemove.Add(id.Value);
+                    }
+                    if (rootsToRemove.Count > 0) ReleaseBatch(rootsToRemove);
+                    if (args["snapshotIds"].IsArray)
+                    {
+                        foreach (var id in args["snapshotIds"].Children)
+                            if (!String.IsNullOrEmpty(id.Value)) snapshots.Remove(id.Value);
+                    }
                 }
                 return new JSONObject { ["state"] = "completed" };
             }
@@ -632,11 +691,12 @@ namespace UnityTools
             var before = Get(current, leaf);
             if (operation == "read")
             {
-                var result = Describe(before, ValueType(current, leaf));
-                if (result["objectId"] != null && before != null && !before.GetType().IsValueType)
+                var isRefObject = before != null && !(before is string) && !before.GetType().IsValueType;
+                var result = Describe(before, ValueType(current, leaf), !isRefObject);
+                if (isRefObject)
                 {
                     var childId = Guid.NewGuid().ToString("N");
-                    objects[childId] = new ObjectRecord { value = new WeakReference(before), rootId = objectId, path = JSON.Parse(path.ToString()).AsArray };
+                    objects[childId] = new ObjectRecord { value = new WeakReference(before), rootId = objectId, path = JSON.Parse(path.ToString()).AsArray, bucketHash = RuntimeHelpers.GetHashCode(before) };
                     Bucket(before).Add(childId);
                     result["objectId"] = childId;
                     result["parentId"] = objectId;

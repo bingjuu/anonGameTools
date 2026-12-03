@@ -25,7 +25,9 @@
 #include <QDesktopServices>
 #include <QUrl>
 #include <QDialogButtonBox>
+#include <QProgressBar>
 #include <QProgressDialog>
+#include <QSignalBlocker>
 #include <QCoreApplication>
 #include <QJsonObject>
 
@@ -573,42 +575,76 @@ void MainWindow::buildGeneralSection(QVBoxLayout *contentLayout)
         if (dialog.exec() != QDialog::Accepted) {
             setUpdateStatus(QString());
             m_checkUpdateButton->setEnabled(true);
+            restoreSettingsAnchor();
             return;
         }
         auto *progress = new QProgressDialog(
-            m_currentLang == 1 ? "正在下载更新…" : "Downloading update…",
-            m_currentLang == 1 ? "取消" : "Cancel", 0, 100, this);
+            t("正在下载更新…", "Downloading update…"),
+            t("取消", "Cancel"), 0, 100, this);
+        progress->setWindowTitle(t("软件更新", "Software update"));
         progress->setWindowModality(Qt::WindowModal);
         progress->setMinimumDuration(0);
-        connect(m_updater, &UpdateChecker::downloadProgress, progress,
-                [progress](qint64 received, qint64 total) {
-                    if (total > 0)
-                        progress->setValue(int(received * 100 / total));
+        progress->setMinimumWidth(360);
+        progress->setAutoClose(false);
+        progress->setAutoReset(false);
+        progress->setAttribute(Qt::WA_DeleteOnClose, true);
+        auto *bar = new QProgressBar(progress);
+        bar->setTextVisible(false);
+        progress->setBar(bar);
+        progress->setRange(0, 100);
+        setUpdateStatus(t("正在下载更新…", "Downloading update…"), "secondary");
+        auto closeProgress = [progress] {
+            const QSignalBlocker quiet(progress);
+            progress->close();
+        };
+        auto progressConn = std::make_shared<QMetaObject::Connection>();
+        *progressConn = connect(m_updater, &UpdateChecker::downloadProgress, progress,
+                [this, progress, bar](qint64 received, qint64 total) {
+                    if (progress->wasCanceled() || !progress->isVisible()) return;
+                    if (total > 0) {
+                        const int percent = int(std::clamp<qint64>(received * 100 / total, 0, 100));
+                        progress->setLabelText(QStringLiteral("%1 %2%").arg(t("正在下载更新…", "Downloading update…")).arg(percent));
+                        if (bar->minimum() != 0 || bar->maximum() != 100) bar->setRange(0, 100);
+                        bar->setValue(percent);
+                    } else {
+                        progress->setLabelText(t("正在下载更新…", "Downloading update…"));
+                        if (bar->minimum() != 0 || bar->maximum() != 0) bar->setRange(0, 0);
+                    }
                 });
+        connect(m_updater, &UpdateChecker::preparing, progress, [this, progress, bar, progressConn, setUpdateStatus] {
+            QObject::disconnect(*progressConn);
+            if (progress->wasCanceled() || !progress->isVisible()) return;
+            progress->setLabelText(t("正在校验并准备更新…", "Verifying and preparing update…"));
+            bar->setRange(0, 0);
+            setUpdateStatus(t("正在校验并准备更新…", "Verifying and preparing update…"), "secondary");
+        });
         connect(progress, &QProgressDialog::canceled, m_updater, &UpdateChecker::cancel);
-        connect(m_updater, &UpdateChecker::readyToApply, progress, [this, progress, setUpdateStatus](const QString &) {
+        connect(m_updater, &UpdateChecker::readyToApply, progress, [this, closeProgress, setUpdateStatus](const QString &) {
             QString error;
             const bool started = m_updater->apply(&error); // 先启动替换再关进度框：close() 会发 canceled，不得先于 apply
-            progress->close();
+            closeProgress();
             if (started) {
-                LogManager::instance().addLog(m_currentLang == 1 ? "更新完成，正在重启…" : "Update finished, restarting…");
+                LogManager::instance().addLog(t("更新完成，正在重启…", "Update finished, restarting…"));
                 QCoreApplication::exit();
             } else {
-                setUpdateStatus(m_currentLang == 1 ? "更新失败：" + error : "Update failed: " + error, "danger");
+                setUpdateStatus(t("更新失败：", "Update failed: ") + error, "danger");
                 m_checkUpdateButton->setEnabled(true);
+                restoreSettingsAnchor();
             }
         });
-        connect(m_updater, &UpdateChecker::cancelled, progress, [this, progress, setUpdateStatus] {
-            progress->close();
-            setUpdateStatus(QString());
-        });
+        connect(m_updater, &UpdateChecker::failed, progress, [closeProgress](const QString &) { closeProgress(); });
+        connect(m_updater, &UpdateChecker::cancelled, progress, [closeProgress] { closeProgress(); });
+        bar->setValue(0);
+        progress->show();
         m_updater->downloadAndPrepare(meta);
     });
     connect(m_updater, &UpdateChecker::upToDate, this, [this, setUpdateStatus] {
-        setUpdateStatus(m_currentLang == 1 ? "当前已是最新版本" : "You are up to date", "secondary");
+        setUpdateStatus(t("当前已是最新版本", "You are up to date"), "secondary");
+        m_checkUpdateButton->setEnabled(true);
+        restoreSettingsAnchor();
     });
     connect(m_updater, &UpdateChecker::failed, this, [this, setUpdateStatus](const QString &reason) {
-        setUpdateStatus(m_currentLang == 1 ? "更新失败：" + reason : "Update failed: " + reason, "danger");
+        setUpdateStatus(t("更新失败：", "Update failed: ") + reason, "danger");
         m_checkUpdateButton->setEnabled(true);
         restoreSettingsAnchor();
     });
@@ -624,11 +660,6 @@ void MainWindow::buildGeneralSection(QVBoxLayout *contentLayout)
         m_checkUpdateButton->setEnabled(true);
         restoreSettingsAnchor();
     });
-    connect(m_updater, &UpdateChecker::upToDate, m_checkUpdateButton, [this] {
-        m_checkUpdateButton->setEnabled(true);
-        restoreSettingsAnchor();
-    });
-    connect(m_updater, &UpdateChecker::cancelled, this, [this, setUpdateStatus] { setUpdateStatus(QString()); });
     connect(m_checkUpdateButton, &QPushButton::clicked, this, [this, setUpdateStatus] {
         captureSettingsAnchor();
         m_checkUpdateButton->setEnabled(false);

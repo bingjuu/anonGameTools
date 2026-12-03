@@ -241,7 +241,7 @@ bool ensureIl2CppMetadataCompatPatch(const QString &gameDir, int metadataVersion
     const QString finalZipSha = !vendorZipSha.isEmpty() ? vendorZipSha : detail::fileSha256(zip);
     const QByteArray markerContent = QStringLiteral(
         "patch=BepInEx-IL2CPP-Metadata108-Patch\n"
-        "sources=BepInEx#1434@f456ac7+Il2CppInterop#292@72a5fd3+Il2CppInterop#297@bf8b7ea\n"
+        "sources=BepInEx#1434@f456ac7+Il2CppInterop#292@72a5fd3+Il2CppInterop#297@bf8b7ea+Class_6000_6+Il2CppInterop#284@1.5.3-v108.3\n"
         "patch_zip_sha256=%1\n"
         "zip_sha256=%1\n"
         "cpp2il_sha256=%2\n"
@@ -532,9 +532,8 @@ static bool anyDirHasAssemblyMatching(const QStringList &dirs, const QStringList
     return false;
 }
 
-static QString buildSmartTextFrameworksSection(const QString &gameDir)
+static QString buildSmartTextFrameworksSection(const QStringList &dirs)
 {
-    const QStringList dirs = gameAssemblyDirs(gameDir);
     // 首次部署 IL2CPP 时 BepInEx/interop 尚未生成（且无 *_Data/Managed）：
     // 无法判断游戏是否使用 NGUI / FairyGUI / UIElements，保守开启以免永久丢失翻译
     const bool canInspect = !dirs.isEmpty();
@@ -567,19 +566,68 @@ bool writeFreshXuatIni(const QString &gameDir, const AppConfig &config, QString 
         if (err) *err = f.errorString();
         return false;
     }
-    const QString content = QStringLiteral(
+    const QStringList assemblyDirs = gameAssemblyDirs(gameDir);
+    QString content = QStringLiteral(
         "[General]\nMaxConcurrentTranslations=%1\nMaxTranslationsPerRequest=%2\n\n"
         "[Service]\nEndpoint=%3\nFallbackEndpoint=\n\n"
         "[Custom]\nUrl=http://127.0.0.1:6800\n")
         .arg(config.max_concurrency)
         .arg(config.max_batch_lines)
         .arg(QStringLiteral("anonGameToolsTranslate"))
-        + buildSmartTextFrameworksSection(gameDir);
+        + buildSmartTextFrameworksSection(assemblyDirs);
+    if (anyDirHasAssemblyMatching(assemblyDirs, {QStringLiteral("Elringus.Naninovel.Runtime.dll")}))
+        content += QStringLiteral("\n[Behaviour]\nDisableTextMeshProScrollInEffects=True\n");
     f.write(content.toUtf8());
     return true;
 }
 
 } // namespace detail
+
+bool ensureSmartXuatIni(const QString &gameDir, const AppConfig &config, QString *err)
+{
+    const QString ini = gameDir + QStringLiteral("/BepInEx/config/AutoTranslatorConfig.ini");
+    if (!QFile::exists(ini))
+        return detail::writeFreshXuatIni(gameDir, config, err);
+
+    QFile f(ini);
+    if (!f.open(QIODevice::ReadOnly)) {
+        if (err) *err = f.errorString();
+        return false;
+    }
+    const QByteArray rawBytes = f.readAll();
+    f.close();
+
+    const bool hasBom = rawBytes.startsWith("\xEF\xBB\xBF");
+    const QString rawText = QString::fromUtf8(hasBom ? rawBytes.mid(3) : rawBytes);
+    QString eol;
+    const QStringList lines = detail::splitIniLines(rawText, &eol);
+    bool hasTextFrameworks = false;
+    bool hasService = false;
+    for (const QString &rawLine : lines) {
+        const QString trimmed = rawLine.trimmed();
+        if (trimmed.compare(QStringLiteral("[TextFrameworks]"), Qt::CaseInsensitive) == 0)
+            hasTextFrameworks = true;
+        else if (trimmed.compare(QStringLiteral("[Service]"), Qt::CaseInsensitive) == 0)
+            hasService = true;
+    }
+    if (hasTextFrameworks && hasService)
+        return true;
+
+    auto readGeneralKey = [&](const QString &key) -> QString {
+        const int idx = detail::findIniKeyLine(lines, QStringLiteral("General"), key);
+        return idx >= 0 ? lines[idx].trimmed().section(QLatin1Char('='), 1).trimmed() : QString();
+    };
+    const QString prevFrom = readGeneralKey(QStringLiteral("FromLanguage"));
+    const QString prevLang = readGeneralKey(QStringLiteral("Language"));
+
+    if (!detail::writeFreshXuatIni(gameDir, config, err))
+        return false;
+    if (!prevFrom.isEmpty() && !setXuatIniValue(gameDir, QStringLiteral("General"), QStringLiteral("FromLanguage"), prevFrom, err))
+        return false;
+    if (!prevLang.isEmpty() && !setXuatIniValue(gameDir, QStringLiteral("General"), QStringLiteral("Language"), prevLang, err))
+        return false;
+    return true;
+}
 
 bool ensureXUATIl2Cpp(const QString &gameDir, const AppConfig &config, QString *err)
 {
@@ -587,6 +635,7 @@ bool ensureXUATIl2Cpp(const QString &gameDir, const AppConfig &config, QString *
         && hasPluginDll(gameDir, "BepInEx-IL2CPP")
         && QFile::exists(gameDir + "/BepInEx/config/AutoTranslatorConfig.ini");
     if (complete) {
+        if (!ensureSmartXuatIni(gameDir, config, err)) return false;
         ensureFont(gameDir, config, nullptr);
         return configureTranslationLaunch(gameDir, config, true, err)
             && ensureBridge(gameDir, true, err);
@@ -601,16 +650,12 @@ bool ensureXUATIl2Cpp(const QString &gameDir, const AppConfig &config, QString *
         return false;
     }
     // 接管配置与 Mono 链路相同（键名见 Mono 版 ensureXUAT）
-    const QString ini = gameDir + "/BepInEx/config/AutoTranslatorConfig.ini";
-    if (!QFile::exists(ini)) {
-        if (!detail::writeFreshXuatIni(gameDir, config, err)) return false;
-    } else {
-        // 已有 ini（旧模板建的）可能缺并发键，补齐防串行
-        setXuatIniValue(gameDir, "General", "MaxConcurrentTranslations",
-                        QString::number(config.max_concurrency), nullptr);
-        setXuatIniValue(gameDir, "General", "MaxTranslationsPerRequest",
-                        QString::number(config.max_batch_lines), nullptr);
-    }
+    if (!ensureSmartXuatIni(gameDir, config, err)) return false;
+    // 已有 ini（旧模板建的）可能缺并发键，补齐防串行
+    setXuatIniValue(gameDir, "General", "MaxConcurrentTranslations",
+                    QString::number(config.max_concurrency), nullptr);
+    setXuatIniValue(gameDir, "General", "MaxTranslationsPerRequest",
+                    QString::number(config.max_batch_lines), nullptr);
     // TMP 中文字体回退（IL2CPP 游戏同样可能用 TMP 渲染中文）+ IL2CPP Bridge（提供通用 TMP 字体回退）
     ensureFont(gameDir, config, nullptr);
     // IL2CPP 变体端点插件部署成功才切端点

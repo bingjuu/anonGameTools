@@ -7,23 +7,48 @@ void UnityAgentController::nextTool()
     if (!active() || !sameSession()) return;
     if (m_callIndex >= m_calls.size()) {
         // round8 Task A（用户批准的 note 与 check-in 卡）：轮末记进展。写操作清零轮数与无进展数；用户输入另外让 note 重新可用
-        if (m_roundReset) { m_rounds = m_stalledRounds = 0; if (m_roundReset == 2) m_noteSent = false; }
-        else { ++m_rounds; m_stalledRounds = m_roundProgress ? 0 : m_stalledRounds + 1; }
-        if (!m_noteSent && m_stalledRounds >= 3) {
-            // 连续 3 轮无进展：本轮最后一条工具结果另加 note（不动 hint），每次用户输入后只加一次；不拦任何调用
-            auto last = m_messages.last().toObject();
-            auto content = QJsonDocument::fromJson(last.value("content").toString().toUtf8()).object();
-            content["note"] = QStringLiteral("No progress in the last 3 rounds (results were empty, errors or repeats of earlier results). Stop searching now: "
-                "in your reply, summarise in 1-2 sentences what you tried and found, then call ask_user offering: keep searching (say what you would try next), "
-                "give more detail (e.g. the exact name or value shown on screen), or stop.");
-            last["content"] = QString::fromUtf8(QJsonDocument(content).toJson(QJsonDocument::Compact));
-            m_messages[m_messages.size() - 1] = last;
-            m_noteSent = true; m_stalledRounds = 0;
-        } else if (m_rounds >= 25 || (m_noteSent && m_stalledRounds >= 3)) {
-            // 距上次用户输入 25 轮，或 note 之后又 3 轮无进展：发下一个请求前停下，由用户选继续 / 停止或直接输入（不是失败）
+        if (m_roundReset) {
+            m_rounds = m_stalledRounds = m_readOnlyExploreRounds = m_repeatedProgressRounds = 0;
+            m_exploreReminderSent = false;
+            m_lastProgressText.clear();
+            if (m_roundReset == 2) m_noteSent = false;
+        } else {
+            ++m_rounds;
+            if (m_roundHadTargetedRead) m_readOnlyExploreRounds = 0;
+            else if (m_roundHadBroadExplore) ++m_readOnlyExploreRounds;
+            m_stalledRounds = m_roundProgress ? 0 : m_stalledRounds + 1;
+        }
+        const bool shouldStopForExplore = m_readOnlyExploreRounds >= kReadOnlyExploreStopRounds
+            || (m_exploreReminderSent && m_repeatedProgressRounds >= 2);
+        const bool shouldStopForStall = m_rounds >= 25 || (m_noteSent && m_stalledRounds >= 3);
+        if (shouldStopForExplore || shouldStopForStall) {
+            // 距上次用户输入达到只读探索上限、重复进度未收敛、25 轮总上限，或 note 之后又 3 轮无进展：发下一个请求前停下，由用户选继续 / 停止或直接输入（不是失败）
             setState("awaiting-checkin");
             emit confirmationRequired(QJsonObject{{"tool", "check-in"}, {"rounds", m_rounds}});
             return;
+        }
+        const bool needExploreRemind = !m_exploreReminderSent
+            && (m_readOnlyExploreRounds >= kReadOnlyExploreRemindRounds || m_repeatedProgressRounds >= 1);
+        const bool needStallNote = !m_noteSent && m_stalledRounds >= 3;
+        if ((needExploreRemind || needStallNote) && !m_messages.isEmpty()) {
+            // 连续只读探索达阈值 / 连续重复进度句 / 连续 3 轮无进展：本轮最后一条工具结果另加 note（不动 hint），每次用户输入后只加一次；不拦任何调用
+            auto last = m_messages.last().toObject();
+            auto content = QJsonDocument::fromJson(last.value("content").toString().toUtf8()).object();
+            if (needExploreRemind) {
+                content["note"] = QStringLiteral("Stop exploring and answer now: summarise the confirmed facts you have already found directly. "
+                    "If an exact threshold, hidden formula, or hardcoded logic cannot be read directly (for example because IL2CPP compiled it to native code or no matching data exists), "
+                    "state that honestly and clearly instead of repeating searches or progress updates. "
+                    "(请立刻汇总已查到的事实作答，若某项分界值/硬编码逻辑无法读取请直接如实说明。)");
+                m_exploreReminderSent = true;
+                if (needStallNote) { m_noteSent = true; m_stalledRounds = 0; }
+            } else {
+                content["note"] = QStringLiteral("No progress in the last 3 rounds (results were empty, errors or repeats of earlier results). Stop searching now: "
+                    "in your reply, summarise in 1-2 sentences what you tried and found, then call ask_user offering: keep searching (say what you would try next), "
+                    "give more detail (e.g. the exact name or value shown on screen), or stop.");
+                m_noteSent = true; m_stalledRounds = 0;
+            }
+            last["content"] = QString::fromUtf8(QJsonDocument(content).toJson(QJsonDocument::Compact));
+            m_messages[m_messages.size() - 1] = last;
         }
         askModel(); return;
     }
@@ -218,6 +243,14 @@ void UnityAgentController::nextTool()
                     description.isEmpty() ? QString() : QStringLiteral(" — ") + description);
             }
         completeTool({{"query", query}, {"total", total}, {"commands", boundedForModel(matches, QStringLiteral("命令查询"))}});
+        return;
+    }
+    if (name == "get_capabilities" && m_capabilitiesFetched && !m_requestCaps.isEmpty()) {
+        // 同一会话已拉取过能力快照：O(1) 直接返回缓存并附带提示，不再重复打 Bridge HTTP
+        QJsonObject cached = m_requestCaps;
+        cached[QStringLiteral("cached")] = true;
+        cached[QStringLiteral("note")] = QStringLiteral("Capabilities were already fetched in this session and are already in the system prompt; do not call get_capabilities again without a query.");
+        completeTool(cached);
         return;
     }
     if (name == "find_objects" || name == "search_values") {
