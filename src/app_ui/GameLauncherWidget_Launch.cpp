@@ -170,7 +170,32 @@ void GameLauncherWidget::checkBridgeHandshake()
 {
     if (m_phase != Phase::Playing || m_handshakePath.isEmpty() || !isProcessAlive(m_pid)) return;
     QFile file(m_handshakePath);
-    if (!file.open(QIODevice::ReadOnly)) return;
+    if (!file.open(QIODevice::ReadOnly)) {
+        if (!m_handshakeDiagLogged
+            && m_engineProfile.family == engine::RuntimeFamily::Unity
+            && m_launchStartedUtc.isValid()) {
+            const QDateTime nowUtc = QDateTime::currentDateTimeUtc();
+            const qint64 elapsedMs = m_launchStartedUtc.msecsTo(nowUtc);
+            if (elapsedMs >= 15000
+                && (!m_lastHandshakeDiagCheckUtc.isValid() || m_lastHandshakeDiagCheckUtc.msecsTo(nowUtc) >= 5000)) {
+                m_lastHandshakeDiagCheckUtc = nowUtc;
+                const QString gameDir = QFileInfo(m_exePath).absolutePath();
+                if (!QFile::exists(gameDir + QStringLiteral("/BepInEx/plugins/UnityToolsBridge.dll"))) {
+                    m_handshakeDiagLogged = true;
+                } else {
+                    const auto diag = deployment::inspectPlayerLogBridgeErrorDetail(gameDir, {}, m_launchStartedUtc);
+                    if (diag.detected()) {
+                        m_handshakeDiagLogged = true;
+                        LogManager::instance().addLog(QStringLiteral("⚠ ") + (m_lang == 1 ? diag.messageZh : diag.messageEn));
+                        showStatus(diag.messageZh, diag.messageEn, "danger");
+                    } else if (elapsedMs >= 60000) {
+                        m_handshakeDiagLogged = true;
+                    }
+                }
+            }
+        }
+        return;
+    }
     const auto document = QJsonDocument::fromJson(file.readAll());
     if (!document.isObject()) return;
     const auto object = document.object();
@@ -191,6 +216,8 @@ void GameLauncherWidget::releasePolling()
         ++m_launchGen;
         m_pollTimer.stop();
         m_handshakeTimer.stop();
+        m_handshakeDiagLogged = false;
+        m_lastHandshakeDiagCheckUtc = {};
         m_unrealPidRedirected = false;
         emit controlSessionDetached();
         m_session = {};
@@ -253,6 +280,8 @@ void GameLauncherWidget::continueNonUnityLaunch(const engine::EngineProfile &pro
     m_launchStartedUtc = QDateTime::currentDateTimeUtc();
     m_injectionFailureReported = false;
     m_chainloaderConfirmed = true; // 非 Unity 游戏不走 BepInEx 日志诊断
+    m_handshakeDiagLogged = false;
+    m_lastHandshakeDiagCheckUtc = {};
     m_handshakePath.clear();
     m_session = {QUuid::createUuid().toString(QUuid::WithoutBraces), 0, profile.kindId, 0,
                  QUuid::createUuid().toString(QUuid::WithoutBraces) + QUuid::createUuid().toString(QUuid::WithoutBraces)};
@@ -486,6 +515,8 @@ void GameLauncherWidget::startUnityDeployAsync(const QString &gameDir, bool bepi
         self->m_launchStartedUtc = QDateTime::currentDateTimeUtc();
         self->m_injectionFailureReported = false;
         self->m_chainloaderConfirmed = false;
+        self->m_handshakeDiagLogged = false;
+        self->m_lastHandshakeDiagCheckUtc = {};
         if (!self->startGameProcess(out.launchPath, workDir, &self->m_pid)) {
             self->m_busy = false;
             self->m_startBtn->setEnabled(true);
@@ -676,6 +707,8 @@ void GameLauncherWidget::finishInteropRestart(quint64 gen)
     m_launchStartedUtc = QDateTime::currentDateTimeUtc();
     m_injectionFailureReported = false;
     m_chainloaderConfirmed = false;
+    m_handshakeDiagLogged = false;
+    m_lastHandshakeDiagCheckUtc = {};
     if (!startGameProcess(m_launchPath, dir2, &newPid)) {
         m_pollTimer.stop();
         m_busy = false;

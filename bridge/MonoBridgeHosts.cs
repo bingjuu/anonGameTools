@@ -21,9 +21,9 @@ namespace UnityTools
 
         internal static IEnumerable<object> ValueRoots()
         {
-            foreach (var item in Resources.FindObjectsOfTypeAll<MonoBehaviour>())
+            foreach (var item in UnityCoreReflect.FindObjectsOfTypeAll<MonoBehaviour>())
                 if (item != null && item.gameObject.scene.isLoaded) yield return item;
-            foreach (var item in Resources.FindObjectsOfTypeAll<ScriptableObject>())
+            foreach (var item in UnityCoreReflect.FindObjectsOfTypeAll<ScriptableObject>())
                 if (item != null) yield return item;
             foreach (var type in ValueSearch.StaticRoots()) yield return type;
         }
@@ -33,9 +33,16 @@ namespace UnityTools
             var candidates = new JSONArray();
             var unsupported = new JSONArray();
             var graphic = Type.GetType("UnityEngine.UI.Graphic, UnityEngine.UI");
-            var items = new List<UnityEngine.Object>(Resources.FindObjectsOfTypeAll<Renderer>());
-            if (graphic != null) items.AddRange(Resources.FindObjectsOfTypeAll(graphic));
-            items.AddRange(Resources.FindObjectsOfTypeAll<Camera>());
+            var items = new List<UnityEngine.Object>(UnityCoreReflect.FindObjectsOfTypeAll<Renderer>());
+            if (graphic != null)
+            {
+                foreach (var obj in UnityCoreReflect.FindObjectsOfTypeAll(graphic))
+                {
+                    var uobj = obj as UnityEngine.Object;
+                    if (uobj != null) items.Add(uobj);
+                }
+            }
+            items.AddRange(UnityCoreReflect.FindObjectsOfTypeAll<Camera>());
             var graphicMaterial = graphic == null ? null : graphic.GetProperty("material");
             var clock = Stopwatch.StartNew();
             for (var i = 0; i < items.Count; ++i)
@@ -57,16 +64,19 @@ namespace UnityTools
                 return;
             }
             var renderer = component as Renderer;
-            var materials = renderer != null ? renderer.sharedMaterials : new[] { graphicMaterial.GetValue(component, null) as Material };
+            var rawMaterials = renderer != null
+                ? UnityCoreReflect.GetRendererSharedMaterials(renderer)
+                : new object[] { graphicMaterial != null ? graphicMaterial.GetValue(component, null) : null };
             Material first = null, matched = null;
-            foreach (var material in materials)
+            foreach (var item in rawMaterials)
             {
+                var material = item as Material;
                 if (material == null) continue;
                 if (first == null) first = material;
                 if (matched == null && (MosaicNames.Matches(material.name) || material.shader != null && MosaicNames.Matches(material.shader.name))) matched = material;
             }
             if (matched == null && !MosaicNames.Matches(component.gameObject.name)) return;
-            candidates.Add(MosaicRow(objectAccess, component, renderer != null ? "renderer" : "graphic", matched ?? first, materials.Length));
+            candidates.Add(MosaicRow(objectAccess, component, renderer != null ? "renderer" : "graphic", matched ?? first, rawMaterials.Length));
         }
 
         private static JSONObject MosaicRow(ObjectAccess objectAccess, Component component, string kind, Material material, int materialCount)
@@ -140,7 +150,7 @@ namespace UnityTools
 
         private static IEnumerable<object> FindMonoUiObjects(Type textType)
         {
-            var items = Resources.FindObjectsOfTypeAll(textType);
+            var items = UnityCoreReflect.FindObjectsOfTypeAll(textType);
             if (items == null) yield break;
             for (int i = 0; i < items.Length; ++i)
                 yield return items[i];
@@ -259,25 +269,25 @@ namespace UnityTools
 
         private static IEnumerable<object> FindLoadedTextAssets()
         {
-            foreach (var item in Resources.FindObjectsOfTypeAll<TextAsset>())
+            foreach (var item in UnityCoreReflect.FindObjectsOfTypeAll<TextAsset>())
                 if (item != null) yield return item;
         }
 
         private static IEnumerable<object> FindLoadedGameObjects()
         {
-            foreach (var go in Resources.FindObjectsOfTypeAll<GameObject>())
+            foreach (var go in UnityCoreReflect.FindObjectsOfTypeAll<GameObject>())
                 if (go != null && go.scene.isLoaded) yield return go;
         }
 
         private static IEnumerable<object> FindLoadedScriptableObjects()
         {
-            foreach (var item in Resources.FindObjectsOfTypeAll<ScriptableObject>())
+            foreach (var item in UnityCoreReflect.FindObjectsOfTypeAll<ScriptableObject>())
                 if (item != null) yield return item;
         }
 
         private static IEnumerable<object> FindLoadedComponents<T>() where T : Component
         {
-            foreach (var item in Resources.FindObjectsOfTypeAll<T>())
+            foreach (var item in UnityCoreReflect.FindObjectsOfTypeAll<T>())
                 if (item != null && item.gameObject != null && item.gameObject.scene.isLoaded) yield return item;
         }
 
@@ -285,7 +295,7 @@ namespace UnityTools
         {
             var graphic = Type.GetType("UnityEngine.UI.Graphic, UnityEngine.UI");
             if (graphic == null) yield break;
-            foreach (var item in Resources.FindObjectsOfTypeAll(graphic))
+            foreach (var item in UnityCoreReflect.FindObjectsOfTypeAll(graphic))
             {
                 var comp = item as Component;
                 if (comp != null && comp.gameObject != null && comp.gameObject.scene.isLoaded) yield return comp;
@@ -299,9 +309,13 @@ namespace UnityTools
             for (int i = 0; i < SceneManager.sceneCount; ++i)
             {
                 var s = SceneManager.GetSceneAt(i);
-                if (s.isLoaded) scenes.Add(String.IsNullOrEmpty(s.path) ? s.name : s.path);
+                if (s.isLoaded)
+                {
+                    var path = s.path;
+                    scenes.Add(String.IsNullOrEmpty(path) ? UnityCoreReflect.GetSceneName(s, path) : path);
+                }
             }
-            return new JSONObject { ["activeScene"] = active.name ?? "", ["loadedScenes"] = scenes };
+            return new JSONObject { ["activeScene"] = UnityCoreReflect.GetSceneName(active, active.path), ["loadedScenes"] = scenes };
         }
 
         private static object GetOrCreateTransparentMaterial(object originalObj)
@@ -339,7 +353,7 @@ namespace UnityTools
             if (String.IsNullOrEmpty(query))
             {
                 var gameObjects = new List<GameObject>();
-                try { gameObjects.AddRange(Resources.FindObjectsOfTypeAll<GameObject>()); }
+                try { gameObjects.AddRange(UnityCoreReflect.FindObjectsOfTypeAll<GameObject>()); }
                 catch (Exception error) { unsupported.Add(new JSONObject { ["type"] = "UnityEngine.GameObject", ["reason"] = error.Message }); }
                 foreach (var gameObject in gameObjects)
                 {
@@ -377,7 +391,11 @@ namespace UnityTools
                         var items = new List<UnityEngine.Object>();
                         try
                         {
-                            foreach (var item in Resources.FindObjectsOfTypeAll(type)) items.Add(item);
+                            foreach (var raw in UnityCoreReflect.FindObjectsOfTypeAll(type))
+                            {
+                                var item = raw as UnityEngine.Object;
+                                if (item != null) items.Add(item);
+                            }
                         }
                         catch (Exception error) { unsupported.Add(new JSONObject { ["type"] = type.FullName, ["reason"] = error.Message }); }
                         foreach (var item in items)

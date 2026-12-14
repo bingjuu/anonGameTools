@@ -51,6 +51,20 @@ struct InjectionFailure {
     QString logFile;
 };
 InjectionFailure inspectInjectionFailure(const QString &gameDir, const QDateTime &sinceUtc, bool processExited = false);
+struct PlayerLogBridgeError {
+    QString exceptionLine;
+    QString playerLogPath;
+    QString messageZh;
+    QString messageEn;
+    bool detected() const { return !exceptionLine.isEmpty(); }
+};
+QString resolveUnityPlayerLogPath(const QString &gameDir);
+PlayerLogBridgeError inspectPlayerLogBridgeErrorDetail(const QString &gameDir,
+                                                       const QString &explicitPlayerLog = {},
+                                                       const QDateTime &sinceUtc = {});
+QString inspectPlayerLogBridgeError(const QString &gameDir,
+                                    const QString &explicitPlayerLog = {},
+                                    const QDateTime &sinceUtc = {});
 void applyProxyEnvironment(QProcessEnvironment &env, const AppConfig &cfg);
 // 去马赛克状态：调用方持有 scan，从 offset 增量读 BepInEx/LogOutput.log（文件变短 = 新一次启动重写 → 重置）
 // inactive = 某模块自行停用（如 CombinedMesh 找不到替换着色器），不算加载错误

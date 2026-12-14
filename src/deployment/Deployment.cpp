@@ -455,6 +455,132 @@ InjectionFailure inspectInjectionFailure(const QString &gameDir, const QDateTime
     return {};
 }
 
+static bool isSafeAppInfoSegment(const QString &segment)
+{
+    if (segment.isEmpty() || segment == QLatin1String(".") || segment == QLatin1String(".."))
+        return false;
+    if (segment.contains(QStringLiteral("..")))
+        return false;
+    for (const QChar ch : segment) {
+        const ushort u = ch.unicode();
+        if (u < 0x20 || ch == QLatin1Char('/') || ch == QLatin1Char('\\') || ch == QLatin1Char(':'))
+            return false;
+    }
+    return true;
+}
+
+QString resolveUnityPlayerLogPath(const QString &gameDir)
+{
+    if (gameDir.isEmpty()) return {};
+    const QDir dir(gameDir);
+    if (!dir.exists()) return {};
+
+    for (const QFileInfo &di : dir.entryInfoList(QStringList() << QStringLiteral("*_Data"), QDir::Dirs)) {
+        QFile f(di.absoluteFilePath() + QStringLiteral("/app.info"));
+        if (!f.exists() || !f.open(QIODevice::ReadOnly)) continue;
+        QByteArray raw = f.read(4096);
+        if (raw.startsWith("\xEF\xBB\xBF")) raw.remove(0, 3);
+        const QStringList rawLines = QString::fromUtf8(raw).split(QLatin1Char('\n'));
+        QStringList clean;
+        for (QString line : rawLines) {
+            if (line.endsWith(QLatin1Char('\r'))) line.chop(1);
+            line = line.trimmed();
+            if (!line.isEmpty()) clean << line;
+            if (clean.size() >= 2) break;
+        }
+        if (clean.size() >= 2) {
+            if (!isSafeAppInfoSegment(clean[0]) || !isSafeAppInfoSegment(clean[1]))
+                return {};
+            return QDir::homePath() + QStringLiteral("/AppData/LocalLow/")
+                + clean[0] + QLatin1Char('/') + clean[1] + QStringLiteral("/Player.log");
+        }
+    }
+    return {};
+}
+
+PlayerLogBridgeError inspectPlayerLogBridgeErrorDetail(const QString &gameDir,
+                                                       const QString &explicitPlayerLog,
+                                                       const QDateTime &sinceUtc)
+{
+    const QString logPath = explicitPlayerLog.isEmpty() ? resolveUnityPlayerLogPath(gameDir) : explicitPlayerLog;
+    if (logPath.isEmpty()) return {};
+
+    const QFileInfo fi(logPath);
+    if (!isFreshLog(fi, sinceUtc)) return {};
+
+    QFile f(logPath);
+    if (!f.open(QIODevice::ReadOnly)) return {};
+
+    // O(1) bounded memory read: head 512 KB (startup Chainloader:Start()) + tail 512 KB.
+    constexpr qint64 kHalfBudget = 512 * 1024;
+    const qint64 fileSize = f.size();
+    QByteArray raw;
+    if (fileSize <= kHalfBudget * 2) {
+        raw = f.readAll();
+    } else {
+        raw = f.read(kHalfBudget);
+        raw.append('\n');
+        f.seek(fileSize - kHalfBudget);
+        QByteArray tail = f.readAll();
+        const qsizetype nl = tail.indexOf('\n');
+        if (nl >= 0) tail.remove(0, nl + 1);
+        raw.append(tail);
+    }
+
+    const QStringList lines = QString::fromUtf8(raw).split(QLatin1Char('\n'));
+    const auto isExceptionLine = [](const QString &line) {
+        return line.contains(QStringLiteral("MissingMethodException"), Qt::CaseInsensitive)
+            || line.contains(QStringLiteral("TypeLoadException"), Qt::CaseInsensitive)
+            || line.contains(QStringLiteral("MissingFieldException"), Qt::CaseInsensitive)
+            || line.contains(QStringLiteral("BadImageFormatException"), Qt::CaseInsensitive);
+    };
+    const auto isBridgeContext = [](const QString &line) {
+        return line.contains(QStringLiteral("UnityToolsBridge"), Qt::CaseInsensitive)
+            || line.contains(QStringLiteral("UnityTools."), Qt::CaseInsensitive)
+            || line.contains(QStringLiteral("BepInEx.Bootstrap.Chainloader:Start"), Qt::CaseInsensitive)
+            || line.contains(QStringLiteral("BepInEx.Bootstrap.Chainloader.Start"), Qt::CaseInsensitive)
+            || (line.contains(QStringLiteral("Chainloader"), Qt::CaseInsensitive)
+                && line.contains(QStringLiteral("AddComponent"), Qt::CaseInsensitive));
+    };
+
+    const qsizetype n = lines.size();
+    for (qsizetype i = 0; i < n; ++i) {
+        const QString line = lines[i].trimmed();
+        if (line.isEmpty() || !isExceptionLine(line)) continue;
+        const qsizetype lo = qMax<qsizetype>(0, i - 4);
+        const qsizetype hi = qMin<qsizetype>(n - 1, i + 12);
+        bool nearBridge = false;
+        for (qsizetype j = lo; j <= hi; ++j) {
+            if (isBridgeContext(lines[j])) {
+                nearBridge = true;
+                break;
+            }
+        }
+        if (!nearBridge) continue;
+
+        QString exLine = line;
+        if (exLine.size() > 320) exLine = exLine.left(320) + QStringLiteral("...");
+        PlayerLogBridgeError err;
+        err.exceptionLine = exLine;
+        err.playerLogPath = logPath;
+        err.messageZh = QStringLiteral("检测到桥接插件加载异常（%1），游戏控制桥接未就绪；详见 Unity 日志：%2")
+                            .arg(exLine, logPath);
+        err.messageEn = QStringLiteral("Bridge plugin failed to load (%1); live game control is unavailable. See Unity log: %2")
+                            .arg(exLine, logPath);
+        return err;
+    }
+    return {};
+}
+
+QString inspectPlayerLogBridgeError(const QString &gameDir,
+                                    const QString &explicitPlayerLog,
+                                    const QDateTime &sinceUtc)
+{
+    const PlayerLogBridgeError err = inspectPlayerLogBridgeErrorDetail(gameDir, explicitPlayerLog, sinceUtc);
+    if (!err.detected()) return {};
+    return g_language == 1 ? err.messageZh : err.messageEn;
+}
+
 void applyProxyEnvironment(QProcessEnvironment &env, const AppConfig &cfg)
 {
     agt::proc::applyProxyEnvironment(env, cfg);

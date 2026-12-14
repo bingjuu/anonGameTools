@@ -200,6 +200,8 @@ private:
     QDateTime m_launchStartedUtc;
     bool m_injectionFailureReported = false;
     bool m_chainloaderConfirmed = false;
+    bool m_handshakeDiagLogged = false;
+    QDateTime m_lastHandshakeDiagCheckUtc;
     quint64 m_launchGen = 0;
     QList<QPointer<QFutureWatcherBase>> m_bgWatchers;
     BeforeLaunchHook m_beforeLaunchHook;

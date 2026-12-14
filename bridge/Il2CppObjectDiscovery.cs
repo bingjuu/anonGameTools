@@ -146,18 +146,19 @@ namespace UnityTools
                 return;
             }
             var renderer = item.TryCast<Renderer>();
-            IList<Material> materials;
-            if (renderer != null) materials = renderer.sharedMaterials;
-            else materials = new[] { graphicMaterial.GetValue(_owner.Project(item)) as Material };
+            object[] rawMaterials;
+            if (renderer != null) rawMaterials = UnityCoreReflect.GetRendererSharedMaterials(renderer);
+            else rawMaterials = new object[] { graphicMaterial != null ? graphicMaterial.GetValue(_owner.Project(item)) : null };
             Material first = null, matched = null;
-            foreach (var material in materials)
+            foreach (var rawMat in rawMaterials)
             {
+                var material = rawMat as Material;
                 if (material == null) continue;
                 if (first == null) first = material;
                 if (matched == null && (MosaicNames.Matches(material.name) || material.shader != null && MosaicNames.Matches(material.shader.name))) matched = material;
             }
             if (matched == null && !MosaicNames.Matches(gameObject.name)) return;
-            rows.Add(MosaicRow(component, renderer != null ? "renderer" : "graphic", matched ?? first, materials.Count));
+            rows.Add(MosaicRow(component, renderer != null ? "renderer" : "graphic", matched ?? first, rawMaterials.Length));
         }
 
         private JSONObject MosaicRow(Component component, string kind, Material material, int materialCount)

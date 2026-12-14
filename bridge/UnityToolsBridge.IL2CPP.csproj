@@ -16,6 +16,7 @@
     <Compile Include="core/BepInExLogCapture.cs" />
     <Compile Include="core/UiTextCollector.cs" />
     <Compile Include="core/BridgeRouter.cs" />
+    <Compile Include="core/UnityCoreReflect.cs" />
     <Compile Include="BridgeProtocol.cs" />
     <Compile Include="Il2CppNativeRuntime.cs" />
     <Compile Include="Il2CppMetadataReader.cs" />

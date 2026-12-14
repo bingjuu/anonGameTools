@@ -38,8 +38,8 @@ namespace UnityTools
         private static CommonRouteDeps commonRoutes;
         private static Material transparentMaterial;
         private static readonly Func<float> GetTimeScale = () => Time.timeScale;
-        private static readonly Func<float> GetFixedDelta = () => Time.fixedDeltaTime;
-        private static readonly Action<float, float> WriteTime = (ts, fd) => { Time.timeScale = ts; Time.fixedDeltaTime = fd; };
+        private static readonly Func<float> GetFixedDelta = () => UnityCoreReflect.GetFixedDeltaTime(0.02f);
+        private static readonly Action<float, float> WriteTime = (ts, fd) => { Time.timeScale = ts; UnityCoreReflect.TrySetFixedDeltaTime(fd); };
         internal static readonly Action ApplySpeedAction = ApplySpeed;
         internal static readonly Action TickDemosaicAction = () => SafeRendererDemosaic.Tick(Time.realtimeSinceStartup);
 
@@ -77,7 +77,7 @@ namespace UnityTools
             }
             AddComponent<BridgeDispatcher>();
             // 失焦时 Unity 按 runInBackground=false 暂停 player loop，排队的桥接请求会一直等到超时
-            Application.runInBackground = true;
+            UnityCoreReflect.TrySetRunInBackground(true);
             access = new Il2CppObjectAccess();
             entries = new GameEntries { IsAlive = Il2CppObjectAccess.Alive, ResolveObject = access.ResolveForBridge, SameObject = Il2CppObjectAccess.Same, RegisterObject = access.RegisterForBridge, CaptureOutput = BepInExLogCapture.CaptureOutput };
             access.ObjectObserved = entries.RegisterProvider;
@@ -428,9 +428,13 @@ namespace UnityTools
             for (int i = 0; i < SceneManager.sceneCount; ++i)
             {
                 var s = SceneManager.GetSceneAt(i);
-                if (s.isLoaded) scenes.Add(String.IsNullOrEmpty(s.path) ? s.name : s.path);
+                if (s.isLoaded)
+                {
+                    var path = s.path;
+                    scenes.Add(String.IsNullOrEmpty(path) ? UnityCoreReflect.GetSceneName(s, path) : path);
+                }
             }
-            return new JSONObject { ["activeScene"] = active.name ?? "", ["loadedScenes"] = scenes };
+            return new JSONObject { ["activeScene"] = UnityCoreReflect.GetSceneName(active, active.path), ["loadedScenes"] = scenes };
         }
 
         private static object GetOrCreateTransparentMaterial(object originalObj)
@@ -597,8 +601,9 @@ namespace UnityTools
         public BridgeDispatcher(IntPtr handle) : base(handle) { }
         private void Update()
         {
-            if ((_tickCount++ & 63) == 0 && UnityToolsBridgeIl2Cpp.SessionActive && !Application.runInBackground)
-                Application.runInBackground = true; // 游戏自己改回 false 时写回：失焦不暂停主线程（每 64 帧查一次）
+            bool runInBg;
+            if ((_tickCount++ & 63) == 0 && UnityToolsBridgeIl2Cpp.SessionActive && UnityCoreReflect.TryGetRunInBackground(out runInBg) && !runInBg)
+                UnityCoreReflect.TrySetRunInBackground(true); // 游戏自己改回 false 时写回：失焦不暂停主线程（每 64 帧查一次）
             BridgeFramePump.PumpFrame(
                 UnityToolsBridgeIl2Cpp.Queue,
                 UnityToolsBridgeIl2Cpp.Protocol,

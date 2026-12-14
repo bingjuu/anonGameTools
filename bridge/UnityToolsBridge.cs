@@ -25,6 +25,7 @@ namespace UnityTools
         private static string _token;
         private static string _handshakePath;
         private static bool _quittingHooked;
+        private static int _quittingRan;
         private static readonly GameSpeed _speed = new GameSpeed();
         private static readonly ValueFreeze _valueFreeze = new ValueFreeze();
         private static readonly NoclipController _noclip = new NoclipController();
@@ -37,8 +38,8 @@ namespace UnityTools
         private static CommonRouteDeps _commonRoutes;
         private static readonly CodeInspector _codeInspector = new CodeInspector();
         private static readonly Func<float> _getTimeScale = () => Time.timeScale;
-        private static readonly Func<float> _getFixedDelta = () => Time.fixedDeltaTime;
-        private static readonly Action<float, float> _writeTime = (ts, fd) => { Time.timeScale = ts; Time.fixedDeltaTime = fd; };
+        private static readonly Func<float> _getFixedDelta = () => UnityCoreReflect.GetFixedDeltaTime(0.02f);
+        private static readonly Action<float, float> _writeTime = (ts, fd) => { Time.timeScale = ts; UnityCoreReflect.TrySetFixedDeltaTime(fd); };
         private static readonly Action _applySpeedAction = ApplySpeed;
         private static readonly Action _tickDemosaicAction = () => SafeRendererDemosaic.Tick(Time.realtimeSinceStartup);
 
@@ -47,8 +48,9 @@ namespace UnityTools
         // Ruling 25：4ms 帧预算排空主线程请求队列、每帧重新套用变速并执行激活的数值冻结
         private void Update()
         {
-            if ((_tickCount++ & 63) == 0 && _host != null && !Application.runInBackground)
-                Application.runInBackground = true; // 游戏自己改回 false 时写回：失焦不暂停主线程（每 64 帧查一次）
+            bool runInBg;
+            if ((_tickCount++ & 63) == 0 && _host != null && UnityCoreReflect.TryGetRunInBackground(out runInBg) && !runInBg)
+                UnityCoreReflect.TrySetRunInBackground(true); // 游戏自己改回 false 时写回：失焦不暂停主线程（每 64 帧查一次）
             BridgeFramePump.PumpFrame(_mainQueue, _protocol, _speed, _valueFreeze, _applySpeedAction, _tickDemosaicAction);
         }
 
@@ -123,12 +125,13 @@ namespace UnityTools
                 };
                 BridgeRouter.WriteHandshakeFile(_handshakePath, _sessionId, ProcessId(), "mono", _host.Port, "1",
                     msg => _log?.LogWarning(msg));
-                Application.runInBackground = true;
+                UnityCoreReflect.TrySetRunInBackground(true);
                 FocusGuard.PatchGameHandlers(AppDomain.CurrentDomain.GetAssemblies(), typeof(MonoBehaviour), _log.LogWarning, _log.LogInfo);
+                System.Threading.Interlocked.Exchange(ref _quittingRan, 0);
                 if (!_quittingHooked)
                 {
                     _quittingHooked = true;
-                    Application.quitting += OnQuitting;
+                    UnityCoreReflect.TryHookApplicationQuitting(OnQuitting);
                 }
                 _log.LogInfo("[diag] session bridge started on loopback port " + _host.Port);
                 TranslationSuppressor.Log = _log.LogWarning;
@@ -166,8 +169,14 @@ namespace UnityTools
             return System.Diagnostics.Process.GetCurrentProcess().Id;
         }
 
+        private void OnApplicationQuit()
+        {
+            OnQuitting();
+        }
+
         private static void OnQuitting()
         {
+            if (System.Threading.Interlocked.Exchange(ref _quittingRan, 1) != 0) return;
             BridgeRouter.RemoveHandshakeFile(_handshakePath);
             try { _protocol?.Close(); } catch { }
             try { _host?.Stop(); } catch { }
@@ -202,7 +211,7 @@ namespace UnityTools
 
         private static JSONNode CapabilitiesNode()
         {
-            foreach (var component in Resources.FindObjectsOfTypeAll<MonoBehaviour>())
+            foreach (var component in UnityCoreReflect.FindObjectsOfTypeAll<MonoBehaviour>())
             {
                 if (component != null && component.gameObject != null && component.gameObject.scene.isLoaded)
                     _entries.RegisterProvider(component, null);
