@@ -18,9 +18,9 @@ Want god mode, a puzzle answer or better drop rates? Just ask AnonAgent.
 
 ## Download
 
-Get it from [Releases](https://github.com/bingjuu/anonGameTools/releases). Both packages contain the same program; pick one:
+Get it from [Latest Releases](https://github.com/bingjuu/anonGameTools/releases/latest). Both packages contain the same program; pick one:
 
-| | Portable `anonGameTools-windows-x64-v1.2.0.zip` | Installer `anonGameTools-Setup-1.2.0.exe` |
+| | Portable `anonGameTools-windows-x64-v<version>.zip` | Installer `anonGameTools-Setup-<version>.exe` |
 |---|---|---|
 | How | Unzip to any writable folder and run `anonGameTools.exe` | Run it; no admin rights needed, installs to `%LOCALAPPDATA%\Programs\anonGameTools` by default |
 | Best for | A USB stick, a folder of your choice, no registry entries | A Start menu entry and uninstalling from Apps & features |
@@ -132,11 +132,11 @@ In `config.ini` in the program folder (the install folder for the installer vers
 <details>
 <summary>Show build steps</summary>
 
-You need Visual Studio 2022 or later (MSVC x64 with the C# compiler csc), Qt 6.12 (msvc2022_64) and CMake 3.16+; the IL2CPP plugins also need the .NET SDK.
+You need Visual Studio 2022 or later (MSVC x64 with the C# compiler csc), Qt 6.12.1 (msvc2022_64) and CMake 3.21+; the IL2CPP plugins also need the .NET SDK. The release version is driven from the root `VERSION` file (currently `1.4.0`), and the application icon lives at `src/resources/unityTools.ico`.
 
 ```powershell
 cmake -S . -B build -A x64 `
-  -DQt6_DIR="<Qt>/6.12.0/msvc2022_64/lib/cmake/Qt6" `
+  -DQt6_DIR="<Qt>/6.12.1/msvc2022_64/lib/cmake/Qt6" `
   -DGAME_MANAGED="<a Mono game>/<GameName>_Data/Managed" `
   -DIL2CPP_INTEROP="<an injected IL2CPP game>/BepInEx/interop"
 cmake --build build --config Release
@@ -161,7 +161,7 @@ Everything deployed into games comes from these projects; this tool would not ex
 - [UniversalUnityDemosaics](https://github.com/ManlyMarco/UniversalUnityDemosaics) (ManlyMarco) and [UnityDemosaic](https://github.com/Eikanya/UnityDemosaic) (Eikanya): demosaic
 - [RuntimeUnityEditor](https://github.com/ManlyMarco/RuntimeUnityEditor) (ManlyMarco): in-game debugging and editor
 
-The program itself uses [Qt](https://www.qt.io), [cpp-httplib](https://github.com/yhirose/cpp-httplib), [nlohmann/json](https://github.com/nlohmann/json), [SimpleJSON](https://github.com/Bunny83/SimpleJSON) and the [Maple Mono](https://github.com/subframe7536/maple-font) font.
+The program itself uses [Qt](https://www.qt.io), [cpp-httplib](https://github.com/yhirose/cpp-httplib), [nlohmann/json](https://github.com/nlohmann/json), [miniz](https://github.com/richgel999/miniz), [Zydis](https://github.com/zyantific/zydis), [AsmJit](https://github.com/asmjit/asmjit), [MinHook](https://github.com/TsudaKageyu/minhook), [SimpleJSON](https://github.com/Bunny83/SimpleJSON) and the [Maple Mono](https://github.com/subframe7536/maple-font) font.
 
 ## Community
 

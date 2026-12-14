@@ -1,6 +1,22 @@
 cmake_minimum_required(VERSION 3.16)
 project(anonGameTools LANGUAGES C CXX)
 
+set(_agt_version_file "${CMAKE_CURRENT_SOURCE_DIR}/VERSION")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_agt_version_file}")
+file(READ "${_agt_version_file}" _agt_version_raw)
+string(STRIP "${_agt_version_raw}" AGT_VERSION_STRING)
+if(NOT AGT_VERSION_STRING MATCHES "^([0-9]+)\\.([0-9]+)\\.([0-9]+)$")
+    message(FATAL_ERROR "Invalid root VERSION '${AGT_VERSION_STRING}' (expected MAJOR.MINOR.PATCH)")
+endif()
+set(AGT_VERSION_MAJOR "${CMAKE_MATCH_1}")
+set(AGT_VERSION_MINOR "${CMAKE_MATCH_2}")
+set(AGT_VERSION_PATCH "${CMAKE_MATCH_3}")
+set(AGT_ICON_PATH "${CMAKE_CURRENT_SOURCE_DIR}/src/resources/unityTools.ico")
+configure_file("${CMAKE_CURRENT_SOURCE_DIR}/cmake/AppVersion.h.in"
+               "${CMAKE_CURRENT_BINARY_DIR}/generated/AppVersion.h" @ONLY)
+configure_file("${CMAKE_CURRENT_SOURCE_DIR}/cmake/logo.rc.in"
+               "${CMAKE_CURRENT_BINARY_DIR}/generated/logo.rc" @ONLY)
+
 # Qt 位置只从命令行 -DQt6_DIR=... 传入（构建命令见 AGENTS.md），这里不写死任何本机路径。
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -9,7 +25,7 @@ set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
 set(CMAKE_AUTOUIC ON)
 
-find_package(Qt6 REQUIRED COMPONENTS Widgets Network Core Concurrent)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Network Concurrent)
 
 # 第三方静态库：Zydis (MIT)、AsmJit (Zlib)、AsmTK (Zlib)，仅用于原生内存调试与代码补丁
 add_library(zydis_amalgamated STATIC
@@ -21,6 +37,16 @@ target_include_directories(zydis_amalgamated PUBLIC ${CMAKE_SOURCE_DIR}/third_pa
 target_compile_definitions(zydis_amalgamated PUBLIC ZYDIS_STATIC_BUILD ZYCORE_STATIC_BUILD)
 if(MSVC)
     target_compile_options(zydis_amalgamated PRIVATE /W0)
+endif()
+
+add_library(miniz_static STATIC
+    third_party/miniz/miniz.c
+    third_party/miniz/miniz.h
+)
+set_target_properties(miniz_static PROPERTIES AUTOMOC OFF AUTORCC OFF AUTOUIC OFF)
+target_include_directories(miniz_static PUBLIC "${CMAKE_SOURCE_DIR}/third_party/miniz")
+if(MSVC)
+    target_compile_options(miniz_static PRIVATE /W0)
 endif()
 
 add_library(asmjit_static STATIC
@@ -92,13 +118,13 @@ if(MSVC)
     target_compile_options(asmtk_static PRIVATE /W0 /MP)
 endif()
 
-# 将 src/web_bridge/runtime/*.js 按序拼接为生成脚本并嵌入 C++ 字节数组头文件，避免 MSVC C2026 16KB 字面量上限
+# 将 src/bridges/web/runtime/*.js 按序拼接为生成脚本并嵌入 C++ 字节数组头文件，避免 MSVC C2026 16KB 字面量上限
 set(WEB_BRIDGE_RUNTIME_PARTS
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/web_bridge/runtime/00_prelude_collections.js"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/web_bridge/runtime/10_stats_and_freeze.js"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/web_bridge/runtime/20_demosaic.js"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/web_bridge/runtime/30_speed_and_translation.js"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/web_bridge/runtime/40_rpc_and_boot.js"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/web/runtime/00_prelude_collections.js"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/web/runtime/10_stats_and_freeze.js"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/web/runtime/20_demosaic.js"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/web/runtime/30_speed_and_translation.js"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/web/runtime/40_rpc_and_boot.js"
 )
 set(WEB_BRIDGE_RUNTIME_CONCAT "${CMAKE_CURRENT_BINARY_DIR}/generated/bridge_runtime.js")
 set(WEB_BRIDGE_RUNTIME_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/bridge_runtime_js.h")
@@ -112,11 +138,11 @@ add_custom_command(
         -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_file.cmake"
     DEPENDS ${WEB_BRIDGE_RUNTIME_PARTS} "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_file.cmake"
     VERBATIM
-    COMMENT "Embedding src/web_bridge/runtime/*.js"
+    COMMENT "Embedding src/bridges/web/runtime/*.js"
 )
 
-# 将 src/web_bridge/nwjs_plugin_shell.js 作为唯一源码嵌入 C++ 字节数组头文件
-set(NWJS_PLUGIN_SHELL_JS "${CMAKE_CURRENT_SOURCE_DIR}/src/web_bridge/nwjs_plugin_shell.js")
+# 将 src/bridges/nwjs/nwjs_plugin_shell.js 作为唯一源码嵌入 C++ 字节数组头文件
+set(NWJS_PLUGIN_SHELL_JS "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/nwjs/nwjs_plugin_shell.js")
 set(NWJS_PLUGIN_SHELL_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/nwjs_plugin_shell_js.h")
 add_custom_command(
     OUTPUT "${NWJS_PLUGIN_SHELL_HEADER}"
@@ -126,16 +152,16 @@ add_custom_command(
         "-DSYMBOL=kNwjsPluginShellJs"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_file.cmake"
     DEPENDS "${NWJS_PLUGIN_SHELL_JS}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_file.cmake"
-    COMMENT "Embedding src/web_bridge/nwjs_plugin_shell.js"
+    COMMENT "Embedding src/bridges/nwjs/nwjs_plugin_shell.js"
 )
 
-# 将 src/renpy_bridge/parts/*.rpy 按序拼接为生成脚本并嵌入 C++ 字节数组头文件
+# 将 src/bridges/renpy/parts/*.rpy 按序拼接为生成脚本并嵌入 C++ 字节数组头文件
 set(RENPY_BRIDGE_RPY_PARTS
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/renpy_bridge/parts/00_header_compat.rpy"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/renpy_bridge/parts/10_state_and_introspect.rpy"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/renpy_bridge/parts/20_demosaic_and_speed.rpy"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/renpy_bridge/parts/30_translation_hooks.rpy"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/renpy_bridge/parts/40_http_server.rpy"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/renpy/parts/00_header_compat.rpy"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/renpy/parts/10_state_and_introspect.rpy"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/renpy/parts/20_demosaic_and_speed.rpy"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/renpy/parts/30_translation_hooks.rpy"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/renpy/parts/40_http_server.rpy"
 )
 set(RENPY_BRIDGE_RPY_CONCAT "${CMAKE_CURRENT_BINARY_DIR}/generated/_anongametools_bridge.rpy")
 set(RENPY_BRIDGE_RPY_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/renpy_bridge_rpy.h")
@@ -149,11 +175,11 @@ add_custom_command(
         -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_file.cmake"
     DEPENDS ${RENPY_BRIDGE_RPY_PARTS} "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_file.cmake"
     VERBATIM
-    COMMENT "Embedding src/renpy_bridge/parts/*.rpy"
+    COMMENT "Embedding src/bridges/renpy/parts/*.rpy"
 )
 
-# 将 src/rgss_bridge/rgss_hook.rb 作为唯一源码嵌入 C++ 字节数组头文件
-set(RGSS_HOOK_RB "${CMAKE_CURRENT_SOURCE_DIR}/src/rgss_bridge/rgss_hook.rb")
+# 将 src/bridges/rgss/rgss_hook.rb 作为唯一源码嵌入 C++ 字节数组头文件
+set(RGSS_HOOK_RB "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/rgss/rgss_hook.rb")
 set(RGSS_HOOK_RB_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/rgss_hook_rb.h")
 add_custom_command(
     OUTPUT "${RGSS_HOOK_RB_HEADER}"
@@ -163,12 +189,12 @@ add_custom_command(
         "-DSYMBOL=kRgssRubyHookScript"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_file.cmake"
     DEPENDS "${RGSS_HOOK_RB}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_file.cmake"
-    COMMENT "Embedding src/rgss_bridge/rgss_hook.rb"
+    COMMENT "Embedding src/bridges/rgss/rgss_hook.rb"
 )
 add_custom_target(embed_rgss_hook_rb DEPENDS "${RGSS_HOOK_RB_HEADER}")
 
-# 将 src/ue4ss_bridge/main.lua 作为唯一源码嵌入 C++ 字节数组头文件
-set(UE4SS_TRANSLATE_LUA "${CMAKE_CURRENT_SOURCE_DIR}/src/ue4ss_bridge/main.lua")
+# 将 src/bridges/ue4ss/main.lua 作为唯一源码嵌入 C++ 字节数组头文件
+set(UE4SS_TRANSLATE_LUA "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/ue4ss/main.lua")
 set(UE4SS_TRANSLATE_LUA_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/ue4ss_translate_lua.h")
 add_custom_command(
     OUTPUT "${UE4SS_TRANSLATE_LUA_HEADER}"
@@ -178,24 +204,20 @@ add_custom_command(
         "-DSYMBOL=kUe4ssTranslateLua"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_file.cmake"
     DEPENDS "${UE4SS_TRANSLATE_LUA}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_file.cmake"
-    COMMENT "Embedding src/ue4ss_bridge/main.lua"
+    COMMENT "Embedding src/bridges/ue4ss/main.lua"
 )
 
-# 除 main.cpp 外的全部源码编成一个静态库，程序和每个测试可执行文件都链接它；新增 src/*.cpp 登记在 cmake/core_sources.cmake
-include(cmake/core_sources.cmake)
-add_library(unityTools_core STATIC ${UNITYTOOLS_CORE_SOURCES})
+# 5 层严格 DAG 静态库（Layer 0-3 严禁链接 Qt6::Widgets，third_party 与 detail/ 严格 PRIVATE 隔离）
+include(cmake/targets_foundation.cmake)
+include(cmake/targets_domain.cmake)
+include(cmake/targets_app.cmake)
+include(cmake/targets_ui.cmake)
 
-# src/ 同时提供本项目头文件与内置的 httplib.h / json.hpp；generated/ 提供内嵌脚本头文件
-target_include_directories(unityTools_core PUBLIC ${CMAKE_SOURCE_DIR}/src ${CMAKE_CURRENT_BINARY_DIR}/generated)
-# version/shell32/user32/gdi32/advapi32/ws2_32/iphlpapi：Win32 文件版本、Shell、窗口、截屏、注册表与网络 API；runtimeobject/ole32：Windows.Media.Ocr WinRT ABI
-target_link_libraries(unityTools_core PUBLIC Qt6::Core Qt6::Widgets Qt6::Network Qt6::Concurrent zydis_amalgamated asmjit_static asmtk_static version shell32 user32 gdi32 advapi32 ws2_32 iphlpapi $<$<BOOL:${WIN32}>:runtimeobject> $<$<BOOL:${WIN32}>:ole32>)
-
-add_executable(anonGameTools src/main.cpp src/theme.qrc logo.rc src/unityTools.ico)
-target_link_libraries(anonGameTools PRIVATE unityTools_core)
+add_executable(anonGameTools src/main.cpp src/resources/theme.qrc "${CMAKE_CURRENT_BINARY_DIR}/generated/logo.rc" src/resources/unityTools.ico)
+target_link_libraries(anonGameTools PRIVATE agt_app_ui agt_bridges)
 
 if(WIN32)
-    # cpp-httplib 要求 Windows 10 API 级别；程序为 GUI 子系统，启动不带控制台窗口
-    target_compile_definitions(unityTools_core PUBLIC _WIN32_WINNT=0x0A00)
+    # 程序为 GUI 子系统，启动不带控制台窗口（_WIN32_WINNT=0x0A00 由 agt_foundation PUBLIC 传递）
     set_target_properties(anonGameTools PROPERTIES WIN32_EXECUTABLE ON)
 
     # 全静音隐藏桌面测试执行器（独立 C++20 Win32 CLI，零 Qt/第三方依赖；tools/ 不进公开仓库）
@@ -212,6 +234,25 @@ if(WIN32)
         target_link_libraries(muted_runner PRIVATE ole32 user32 kernel32 advapi32 psapi)
     endif()
 
+    # 通过 vswhere.exe 动态定位最新 Visual Studio 安装根目录，避免写死 VS 版本路径
+    set(_ut_vs_install "")
+    set(_ut_pf86_var "ProgramFiles(x86)")
+    find_program(_ut_vswhere_exe vswhere.exe
+        PATHS "$ENV{${_ut_pf86_var}}/Microsoft Visual Studio/Installer"
+              "$ENV{ProgramFiles}/Microsoft Visual Studio/Installer"
+        NO_DEFAULT_PATH)
+    if(_ut_vswhere_exe)
+        execute_process(
+            COMMAND "${_ut_vswhere_exe}" -latest -products * -property installationPath
+            OUTPUT_VARIABLE _ut_vs_install
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET
+        )
+        if(_ut_vs_install)
+            file(TO_CMAKE_PATH "${_ut_vs_install}" _ut_vs_install)
+        endif()
+    endif()
+
     # 按需原生 Speedhack DLL（x64 + WOW64 x86，纯 Win32 + BSD-2-Clause MinHook，零 UI / 零图形钩子）
     if(MSVC)
         get_filename_component(_ut_msvc_bin_arch "${CMAKE_CXX_COMPILER}" DIRECTORY)
@@ -221,21 +262,26 @@ if(WIN32)
         get_filename_component(_ut_msvc_root "${_ut_msvc_ver_dir}" DIRECTORY)
         get_filename_component(_ut_vc_tools "${_ut_msvc_root}" DIRECTORY)
         get_filename_component(_ut_vc_dir "${_ut_vc_tools}" DIRECTORY)
+        set(_ut_vcvars_paths "${_ut_vc_dir}/Auxiliary/Build")
+        if(_ut_vs_install)
+            list(APPEND _ut_vcvars_paths "${_ut_vs_install}/VC/Auxiliary/Build")
+        endif()
+        list(APPEND _ut_vcvars_paths
+            "C:/Program Files/Microsoft Visual Studio/2022/Community/VC/Auxiliary/Build"
+            "C:/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Auxiliary/Build"
+            "C:/Program Files/Microsoft Visual Studio/2022/Professional/VC/Auxiliary/Build")
         find_file(MSVC_VCVARS_X86
             NAMES vcvarsamd64_x86.bat
-            PATHS "${_ut_vc_dir}/Auxiliary/Build"
-                  "C:/Program Files/Microsoft Visual Studio/18/Community/VC/Auxiliary/Build"
-                  "C:/Program Files/Microsoft Visual Studio/2022/Community/VC/Auxiliary/Build"
-                  "C:/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Auxiliary/Build"
-                  "C:/Program Files/Microsoft Visual Studio/2022/Professional/VC/Auxiliary/Build"
+            PATHS ${_ut_vcvars_paths}
             NO_DEFAULT_PATH)
     endif()
 
     set(_ut_speedhack_out_dir "${CMAKE_CURRENT_BINARY_DIR}$<$<BOOL:${CMAKE_CONFIGURATION_TYPES}>:/$<CONFIG>>/speedhack")
 
     add_library(speedhack_x64 SHARED
-        src/speedhack/speedhack_dll.cpp
-        src/speedhack/speedhack_shared.h
+        src/bridges/speedhack/speedhack_dll.cpp
+        src/bridges/speedhack/speedhack_shared.h
+        src/bridges/native_shared/native_host_watchdog.h
         third_party/minhook/src/buffer.c
         third_party/minhook/src/hook.c
         third_party/minhook/src/trampoline.c
@@ -248,7 +294,8 @@ if(WIN32)
     )
     target_include_directories(speedhack_x64 PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/include"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/speedhack"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/speedhack"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/native_shared"
     )
     target_compile_definitions(speedhack_x64 PRIVATE UNICODE _UNICODE _WIN32_WINNT=0x0A00 WIN32_LEAN_AND_MEAN NOMINMAX)
     target_link_libraries(speedhack_x64 PRIVATE kernel32)
@@ -265,11 +312,13 @@ if(WIN32)
     set(_ut_ntext_out_dir "${CMAKE_CURRENT_BINARY_DIR}$<$<BOOL:${CMAKE_CONFIGURATION_TYPES}>:/$<CONFIG>>/native_text")
 
     add_library(native_text_bridge_x64 SHARED
-        src/native_text_bridge/native_text_dll.cpp
-        src/native_text_bridge/native_text_batch.cpp
-        src/native_text_bridge/native_text_hooks.cpp
-        src/native_text_bridge/native_text_internal.h
-        src/native_text_bridge/native_text_shared.h
+        src/bridges/native_text/native_text_dll.cpp
+        src/bridges/native_text/native_text_batch.cpp
+        src/bridges/native_text/native_text_hooks.cpp
+        src/bridges/native_text/detail/native_text_internal.h
+        src/bridges/native_text/native_text_shared.h
+        src/bridges/native_shared/native_winhttp_client.h
+        src/bridges/native_shared/native_host_watchdog.h
         third_party/minhook/src/buffer.c
         third_party/minhook/src/hook.c
         third_party/minhook/src/trampoline.c
@@ -284,7 +333,9 @@ if(WIN32)
     )
     target_include_directories(native_text_bridge_x64 PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/include"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/native_text_bridge"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/native_text"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/native_text/detail"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/native_shared"
     )
     target_compile_definitions(native_text_bridge_x64 PRIVATE UNICODE _UNICODE _WIN32_WINNT=0x0A00 WIN32_LEAN_AND_MEAN NOMINMAX)
     target_link_libraries(native_text_bridge_x64 PRIVATE kernel32 user32 gdi32 winhttp)
@@ -302,13 +353,14 @@ if(WIN32)
         set(_ut_sh_x86_dll "${_ut_speedhack_out_dir}/speedhack_x86.dll")
         set(_ut_sh_x86_rsp "${CMAKE_CURRENT_BINARY_DIR}/speedhack_x86_$<CONFIG>.rsp")
         file(GENERATE OUTPUT "${_ut_sh_x86_rsp}" CONTENT
-"/O2 /MT /EHsc /LD /std:c++17 /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /DWIN32_LEAN_AND_MEAN /DNOMINMAX\n\"/I${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/include\"\n\"/I${CMAKE_CURRENT_SOURCE_DIR}/src/speedhack\"\n\"/Fo${_ut_sh_x86_obj}/\"\n\"/Fe${_ut_sh_x86_dll}\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/src/speedhack/speedhack_dll.cpp\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/buffer.c\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/hook.c\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/trampoline.c\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/hde/hde32.c\"\n/link /DLL kernel32.lib\n")
+"/O2 /MT /EHsc /LD /std:c++17 /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /DWIN32_LEAN_AND_MEAN /DNOMINMAX\n\"/I${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/include\"\n\"/I${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/speedhack\"\n\"/I${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/native_shared\"\n\"/Fo${_ut_sh_x86_obj}/\"\n\"/Fe${_ut_sh_x86_dll}\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/speedhack/speedhack_dll.cpp\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/buffer.c\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/hook.c\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/trampoline.c\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/hde/hde32.c\"\n/link /DLL kernel32.lib\n")
         add_custom_target(speedhack_x86 ALL
             COMMAND ${CMAKE_COMMAND} -E make_directory "${_ut_speedhack_out_dir}" "${_ut_sh_x86_obj}"
             COMMAND cmd.exe /c call "${CMAKE_CURRENT_SOURCE_DIR}/cmake/build_x86_msvc.cmd" "${MSVC_VCVARS_X86}" "${_ut_sh_x86_rsp}"
             DEPENDS
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/speedhack/speedhack_dll.cpp"
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/speedhack/speedhack_shared.h"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/speedhack/speedhack_dll.cpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/speedhack/speedhack_shared.h"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/native_shared/native_host_watchdog.h"
                 "${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/buffer.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/hook.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/trampoline.c"
@@ -321,12 +373,12 @@ if(WIN32)
         set(_ut_inj_x86_exe "${_ut_speedhack_out_dir}/speedhack_inject_x86.exe")
         set(_ut_inj_x86_rsp "${CMAKE_CURRENT_BINARY_DIR}/speedhack_inject_x86_$<CONFIG>.rsp")
         file(GENERATE OUTPUT "${_ut_inj_x86_rsp}" CONTENT
-"/O2 /MT /EHsc /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /DWIN32_LEAN_AND_MEAN /DNOMINMAX\n\"/Fo${_ut_inj_x86_obj}/\"\n\"/Fe${_ut_inj_x86_exe}\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/src/speedhack/speedhack_inject_x86.cpp\"\n/link kernel32.lib\n")
+"/O2 /MT /EHsc /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /DWIN32_LEAN_AND_MEAN /DNOMINMAX\n\"/Fo${_ut_inj_x86_obj}/\"\n\"/Fe${_ut_inj_x86_exe}\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/speedhack/speedhack_inject_x86.cpp\"\n/link kernel32.lib\n")
         add_custom_target(speedhack_inject_x86 ALL
             COMMAND ${CMAKE_COMMAND} -E make_directory "${_ut_speedhack_out_dir}" "${_ut_inj_x86_obj}"
             COMMAND cmd.exe /c call "${CMAKE_CURRENT_SOURCE_DIR}/cmake/build_x86_msvc.cmd" "${MSVC_VCVARS_X86}" "${_ut_inj_x86_rsp}"
             DEPENDS
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/speedhack/speedhack_inject_x86.cpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/speedhack/speedhack_inject_x86.cpp"
                 "${CMAKE_CURRENT_SOURCE_DIR}/cmake/build_x86_msvc.cmd"
             COMMENT "Building 32-bit speedhack_inject_x86.exe"
         )
@@ -337,18 +389,20 @@ if(WIN32)
         set(_ut_rgss_x86_dll "${_ut_rgss_out_dir}/rgss_bridge_x86.dll")
         set(_ut_rgss_x86_rsp "${CMAKE_CURRENT_BINARY_DIR}/rgss_bridge_x86_$<CONFIG>.rsp")
         file(GENERATE OUTPUT "${_ut_rgss_x86_rsp}" CONTENT
-"/O2 /MT /EHsc /LD /std:c++20 /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /DWIN32_LEAN_AND_MEAN /DNOMINMAX\n\"/I${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/include\"\n\"/I${CMAKE_CURRENT_SOURCE_DIR}/src/rgss_bridge\"\n\"/I${CMAKE_CURRENT_BINARY_DIR}/generated\"\n\"/Fo${_ut_rgss_x86_obj}/\"\n\"/Fe${_ut_rgss_x86_dll}\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/src/rgss_bridge/rgss_bridge_x86.cpp\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/src/rgss_bridge/rgss_bridge_batch.cpp\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/buffer.c\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/hook.c\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/trampoline.c\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/hde/hde32.c\"\n/link /DLL \"/DEF:${CMAKE_CURRENT_SOURCE_DIR}/src/rgss_bridge/rgss_bridge_x86.def\" kernel32.lib user32.lib winhttp.lib\n")
+"/O2 /MT /EHsc /LD /std:c++20 /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /DWIN32_LEAN_AND_MEAN /DNOMINMAX\n\"/I${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/include\"\n\"/I${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/rgss\"\n\"/I${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/rgss/detail\"\n\"/I${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/native_shared\"\n\"/I${CMAKE_CURRENT_BINARY_DIR}/generated\"\n\"/Fo${_ut_rgss_x86_obj}/\"\n\"/Fe${_ut_rgss_x86_dll}\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/rgss/rgss_bridge_x86.cpp\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/rgss/rgss_bridge_batch.cpp\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/buffer.c\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/hook.c\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/trampoline.c\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/hde/hde32.c\"\n/link /DLL \"/DEF:${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/rgss/rgss_bridge_x86.def\" kernel32.lib user32.lib winhttp.lib\n")
         add_custom_target(rgss_bridge_x86 ALL
             COMMAND ${CMAKE_COMMAND} -E make_directory "${_ut_rgss_out_dir}" "${_ut_rgss_x86_obj}"
             COMMAND cmd.exe /c call "${CMAKE_CURRENT_SOURCE_DIR}/cmake/build_x86_msvc.cmd" "${MSVC_VCVARS_X86}" "${_ut_rgss_x86_rsp}"
             DEPENDS
                 embed_rgss_hook_rb
                 "${RGSS_HOOK_RB_HEADER}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/rgss_bridge/rgss_bridge_x86.cpp"
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/rgss_bridge/rgss_bridge_batch.cpp"
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/rgss_bridge/rgss_bridge_internal.h"
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/rgss_bridge/rgss_bridge_shared.h"
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/rgss_bridge/rgss_bridge_x86.def"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/rgss/rgss_bridge_x86.cpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/rgss/rgss_bridge_batch.cpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/rgss/detail/rgss_bridge_internal.h"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/rgss/rgss_bridge_shared.h"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/native_shared/native_winhttp_client.h"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/native_shared/native_host_watchdog.h"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/rgss/rgss_bridge_x86.def"
                 "${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/buffer.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/hook.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/trampoline.c"
@@ -361,16 +415,18 @@ if(WIN32)
         set(_ut_ntext_x86_dll "${_ut_ntext_out_dir}/native_text_bridge_x86.dll")
         set(_ut_ntext_x86_rsp "${CMAKE_CURRENT_BINARY_DIR}/native_text_bridge_x86_$<CONFIG>.rsp")
         file(GENERATE OUTPUT "${_ut_ntext_x86_rsp}" CONTENT
-"/O2 /MT /EHsc /LD /std:c++20 /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /DWIN32_LEAN_AND_MEAN /DNOMINMAX\n\"/I${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/include\"\n\"/I${CMAKE_CURRENT_SOURCE_DIR}/src/native_text_bridge\"\n\"/Fo${_ut_ntext_x86_obj}/\"\n\"/Fe${_ut_ntext_x86_dll}\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/src/native_text_bridge/native_text_dll.cpp\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/src/native_text_bridge/native_text_batch.cpp\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/src/native_text_bridge/native_text_hooks.cpp\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/buffer.c\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/hook.c\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/trampoline.c\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/hde/hde32.c\"\n/link /DLL kernel32.lib user32.lib gdi32.lib winhttp.lib\n")
+"/O2 /MT /EHsc /LD /std:c++20 /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /DWIN32_LEAN_AND_MEAN /DNOMINMAX\n\"/I${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/include\"\n\"/I${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/native_text\"\n\"/I${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/native_text/detail\"\n\"/I${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/native_shared\"\n\"/Fo${_ut_ntext_x86_obj}/\"\n\"/Fe${_ut_ntext_x86_dll}\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/native_text/native_text_dll.cpp\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/native_text/native_text_batch.cpp\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/native_text/native_text_hooks.cpp\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/buffer.c\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/hook.c\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/trampoline.c\"\n\"${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/hde/hde32.c\"\n/link /DLL kernel32.lib user32.lib gdi32.lib winhttp.lib\n")
         add_custom_target(native_text_bridge_x86 ALL
             COMMAND ${CMAKE_COMMAND} -E make_directory "${_ut_ntext_out_dir}" "${_ut_ntext_x86_obj}"
             COMMAND cmd.exe /c call "${CMAKE_CURRENT_SOURCE_DIR}/cmake/build_x86_msvc.cmd" "${MSVC_VCVARS_X86}" "${_ut_ntext_x86_rsp}"
             DEPENDS
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/native_text_bridge/native_text_dll.cpp"
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/native_text_bridge/native_text_batch.cpp"
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/native_text_bridge/native_text_hooks.cpp"
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/native_text_bridge/native_text_internal.h"
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/native_text_bridge/native_text_shared.h"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/native_text/native_text_dll.cpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/native_text/native_text_batch.cpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/native_text/native_text_hooks.cpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/native_text/detail/native_text_internal.h"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/native_text/native_text_shared.h"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/native_shared/native_winhttp_client.h"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/native_shared/native_host_watchdog.h"
                 "${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/buffer.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/hook.c"
                 "${CMAKE_CURRENT_SOURCE_DIR}/third_party/minhook/src/trampoline.c"
@@ -383,16 +439,22 @@ if(WIN32)
         message(STATUS "x86 MSVC toolchain (vcvarsamd64_x86.bat) not found; skipping speedhack_x86.dll, speedhack_inject_x86.exe, rgss_bridge_x86.dll, and native_text_bridge_x86.dll")
     endif()
 endif()
-configure_file(${CMAKE_CURRENT_SOURCE_DIR}/src/UpdateHelper.ps1 ${CMAKE_CURRENT_BINARY_DIR}/UpdateHelper.ps1 COPYONLY)
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/src/resources/UpdateHelper.ps1 ${CMAKE_CURRENT_BINARY_DIR}/UpdateHelper.ps1 COPYONLY)
 
 # ==========================================
 # UnityToolsBridge (C# BepInEx plugin, csc single-file build)
 # ==========================================
 include(cmake/bridge_sources.cmake)
 set(GAME_MANAGED "" CACHE PATH "Unity 游戏 Managed 目录（UnityEngine.CoreModule.dll 所在）")
-find_program(CSC_EXE csc.exe
-    PATHS "C:/Program Files/Microsoft Visual Studio/18/Community/MSBuild/Current/Bin/Roslyn"
-          "C:/Program Files/Microsoft Visual Studio/2022/Community/MSBuild/Current/Bin/Roslyn")
+set(_ut_csc_paths "")
+if(_ut_vs_install)
+    list(APPEND _ut_csc_paths "${_ut_vs_install}/MSBuild/Current/Bin/Roslyn")
+endif()
+list(APPEND _ut_csc_paths
+    "C:/Program Files/Microsoft Visual Studio/2022/Community/MSBuild/Current/Bin/Roslyn"
+    "C:/Program Files/Microsoft Visual Studio/2022/Enterprise/MSBuild/Current/Bin/Roslyn"
+    "C:/Program Files/Microsoft Visual Studio/2022/Professional/MSBuild/Current/Bin/Roslyn")
+find_program(CSC_EXE csc.exe PATHS ${_ut_csc_paths})
 if(CSC_EXE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bridge/refs/BepInEx.dll" AND EXISTS "${GAME_MANAGED}/UnityEngine.dll")
     add_custom_target(bridge ALL
         COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/bridge
@@ -417,6 +479,7 @@ endif()
 set(IL2CPP_INTEROP "" CACHE PATH "IL2CPP 游戏 BepInEx/interop 目录（UnityEngine.CoreModule.dll interop 版）")
 if(CSC_EXE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bridge/refs/XUnity.AutoTranslator.Plugin.Core.dll" AND EXISTS "${GAME_MANAGED}/UnityEngine.dll")
     add_custom_target(unityToolsTranslateMono ALL
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/bridge
         COMMAND ${CSC_EXE} -nologo -target:library -out:${CMAKE_CURRENT_BINARY_DIR}/bridge/UnityToolsTranslate.dll
                 -r:${CMAKE_CURRENT_SOURCE_DIR}/bridge/refs/XUnity.AutoTranslator.Plugin.Core.dll
                 -r:${GAME_MANAGED}/UnityEngine.dll
@@ -460,5 +523,14 @@ endif()
 # 更新 helper 必须与主可执行文件同目录（UpdateChecker 从 applicationDirPath 定位）
 add_custom_command(TARGET anonGameTools POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            ${CMAKE_CURRENT_SOURCE_DIR}/src/UpdateHelper.ps1
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/resources/UpdateHelper.ps1
             $<TARGET_FILE_DIR:anonGameTools>/UpdateHelper.ps1)
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../vendor/BepInEx-IL2CPP-Metadata108-Patch.zip")
+    add_custom_command(TARGET anonGameTools POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:anonGameTools>/patches"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${CMAKE_CURRENT_SOURCE_DIR}/../vendor/BepInEx-IL2CPP-Metadata108-Patch.zip"
+                "$<TARGET_FILE_DIR:anonGameTools>/patches/BepInEx-IL2CPP-Metadata108-Patch.zip"
+        COMMENT "Staging patches/BepInEx-IL2CPP-Metadata108-Patch.zip")
+endif()

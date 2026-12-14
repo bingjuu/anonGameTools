@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Reflection;
 using SimpleJSON;
 
@@ -53,6 +54,55 @@ namespace UnityTools
 
     public static class TranslationState
     {
+        public static bool UsesAnonGameToolsEndpoint(string gameDir)
+        {
+            if (string.IsNullOrEmpty(gameDir)) return false;
+            var ini = Path.Combine(Path.Combine(Path.Combine(gameDir, "BepInEx"), "config"), "AutoTranslatorConfig.ini");
+            if (!File.Exists(ini)) return false;
+            try
+            {
+                var inService = false;
+                string endpoint = null;
+                using (var reader = new StreamReader(ini))
+                {
+                    string raw;
+                    while ((raw = reader.ReadLine()) != null)
+                    {
+                        var line = raw.Trim();
+                        if (line.Length == 0 || line[0] == ';' || line[0] == '#') continue;
+                        if (line[0] == '[' && line[line.Length - 1] == ']')
+                        {
+                            var section = line.Substring(1, line.Length - 2).Trim();
+                            inService = string.Equals(section, "Service", StringComparison.OrdinalIgnoreCase);
+                            continue;
+                        }
+                        if (!inService) continue;
+                        var eq = line.IndexOf('=');
+                        if (eq <= 0) continue;
+                        if (string.Equals(line.Substring(0, eq).Trim(), "Endpoint", StringComparison.OrdinalIgnoreCase))
+                            endpoint = line.Substring(eq + 1).Trim();
+                    }
+                }
+                return string.Equals(endpoint, "anonGameToolsTranslate", StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool ApplyStandaloneSuppressionIfConfigured(string gameDir, Action<string> infoLog, Action<string> warnLog = null)
+        {
+            if (!UsesAnonGameToolsEndpoint(gameDir)) return false;
+            if (warnLog != null) TranslationSuppressor.Log = warnLog;
+            TranslationSuppressor.AllowCachedApply = true;
+            TranslationGate.Set(false);
+            TranslationSuppressor.EnsurePatched();
+            if (infoLog != null)
+                infoLog("standalone launch with anonGameToolsTranslate: suppressing offline translation requests");
+            return true;
+        }
+
         public static bool HasXuat()
         {
             foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())

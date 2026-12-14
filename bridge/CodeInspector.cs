@@ -16,7 +16,11 @@ namespace UnityTools
     {
         private readonly object _gate = new object();
         private readonly Dictionary<string, AssemblyDefinition> _cache = new Dictionary<string, AssemblyDefinition>(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<AssemblyDefinition, AssemblyCodeIndex> _indexCache = new Dictionary<AssemblyDefinition, AssemblyCodeIndex>();
         private readonly Func<IEnumerable<string>> _assemblyPathProvider;
+
+        public long LastFindRefsCandidateChecks { get; private set; }
+        public long TotalIlWalks { get; private set; }
 
         public CodeInspector(Func<IEnumerable<string>> assemblyPathProvider = null)
         {
@@ -37,6 +41,7 @@ namespace UnityTools
                     try { asm?.Dispose(); } catch { }
                 }
                 _cache.Clear();
+                _indexCache.Clear();
             }
         }
 
@@ -60,6 +65,17 @@ namespace UnityTools
             return NotExecuted("invalid-code-inspect-mode");
         }
 
+        private AssemblyCodeIndex GetOrBuildIndex(AssemblyDefinition asm)
+        {
+            AssemblyCodeIndex idx;
+            if (_indexCache.TryGetValue(asm, out idx))
+                return idx;
+            TotalIlWalks++;
+            idx = AssemblyCodeIndex.Build(asm, NormalizeTypeFullName, ShortTypeName, FormatMethodSignature);
+            _indexCache[asm] = idx;
+            return idx;
+        }
+
         private JSONNode FindRefs(JSONNode args)
         {
             var query = (args["query"].Value ?? "").Trim();
@@ -73,94 +89,86 @@ namespace UnityTools
 
             var assemblies = LoadCandidateAssemblies(assemblyFilter);
             var hits = new List<RefHit>();
+            long candidateChecks = 0;
 
             foreach (var asm in assemblies)
             {
-                var asmName = asm.Name != null ? (asm.Name.Name ?? "") : "";
-                var isPrimary = String.Equals(asmName, "Assembly-CSharp", StringComparison.OrdinalIgnoreCase)
-                    || String.Equals(asmName, "Assembly-CSharp-firstpass", StringComparison.OrdinalIgnoreCase);
-                foreach (var type in EnumerateAllTypes(asm.MainModule))
+                var idx = GetOrBuildIndex(asm);
+                var candidates = idx.QueryCandidates(query);
+                for (int ci = 0; ci < candidates.Count; ++ci)
                 {
-                    if (!MatchesTypeFilter(type, typeFilter)) continue;
-                    foreach (var method in type.Methods)
+                    var m = candidates[ci];
+                    if (!String.IsNullOrEmpty(typeFilter)
+                        && !ContainsIgnoreCase(m.TypeFullName, typeFilter)
+                        && !ContainsIgnoreCase(m.TypeShortName, typeFilter))
+                        continue;
+
+                    candidateChecks++;
+                    List<string> matchedStrings = null;
+                    List<string> matchedFields = null;
+                    List<string> matchedCalls = null;
+                    HashSet<string> seenStrings = null;
+                    HashSet<string> seenFields = null;
+                    HashSet<string> seenCalls = null;
+
+                    for (int i = 0; i < m.Strings.Length; ++i)
                     {
-                        if (!method.HasBody || method.Body == null) continue;
-                        var instrs = method.Body.Instructions;
-                        if (instrs == null || instrs.Count == 0) continue;
-
-                        List<string> matchedStrings = null;
-                        List<string> matchedFields = null;
-                        List<string> matchedCalls = null;
-                        HashSet<string> seenStrings = null;
-                        HashSet<string> seenFields = null;
-                        HashSet<string> seenCalls = null;
-
-                        for (int i = 0; i < instrs.Count; ++i)
+                        var s = m.Strings[i];
+                        if (ContainsIgnoreCase(s, query))
                         {
-                            var instr = instrs[i];
-                            if (instr.OpCode == OpCodes.Ldstr)
+                            if (seenStrings == null) { seenStrings = new HashSet<string>(StringComparer.Ordinal); matchedStrings = new List<string>(); }
+                            if (matchedStrings.Count < 10)
                             {
-                                var s = instr.Operand as string;
-                                if (!String.IsNullOrEmpty(s) && ContainsIgnoreCase(s, query))
-                                {
-                                    if (seenStrings == null) { seenStrings = new HashSet<string>(StringComparer.Ordinal); matchedStrings = new List<string>(); }
-                                    if (matchedStrings.Count < 10)
-                                    {
-                                        var preview = Truncate(s, 160);
-                                        if (seenStrings.Add(preview)) matchedStrings.Add(preview);
-                                    }
-                                }
-                                continue;
-                            }
-
-                            var field = instr.Operand as FieldReference;
-                            if (field != null)
-                            {
-                                var display = ShortTypeName(field.DeclaringType) + "." + field.Name;
-                                if (ContainsIgnoreCase(field.Name, query) || ContainsIgnoreCase(display, query))
-                                {
-                                    if (seenFields == null) { seenFields = new HashSet<string>(StringComparer.Ordinal); matchedFields = new List<string>(); }
-                                    if (matchedFields.Count < 10 && seenFields.Add(display))
-                                        matchedFields.Add(display);
-                                }
-                                continue;
-                            }
-
-                            var call = instr.Operand as MethodReference;
-                            if (call != null)
-                            {
-                                var display = ShortTypeName(call.DeclaringType) + "." + call.Name;
-                                if (ContainsIgnoreCase(call.Name, query) || ContainsIgnoreCase(display, query))
-                                {
-                                    if (seenCalls == null) { seenCalls = new HashSet<string>(StringComparer.Ordinal); matchedCalls = new List<string>(); }
-                                    if (matchedCalls.Count < 10 && seenCalls.Add(display))
-                                        matchedCalls.Add(display);
-                                }
+                                var preview = Truncate(s, 160);
+                                if (seenStrings.Add(preview)) matchedStrings.Add(preview);
                             }
                         }
-
-                        if (matchedStrings == null && matchedFields == null && matchedCalls == null)
-                            continue;
-
-                        hits.Add(new RefHit
-                        {
-                            PrimaryPriority = isPrimary ? 0 : 1,
-                            MatchScore = (matchedStrings != null ? matchedStrings.Count : 0)
-                                       + (matchedFields != null ? matchedFields.Count * 2 : 0)
-                                       + (matchedCalls != null ? matchedCalls.Count : 0),
-                            AssemblyName = asmName,
-                            TypeFullName = NormalizeTypeFullName(type),
-                            MethodName = method.Name,
-                            Signature = FormatMethodSignature(method),
-                            InstructionCount = instrs.Count,
-                            MatchedStrings = matchedStrings,
-                            MatchedFields = matchedFields,
-                            MatchedCalls = matchedCalls
-                        });
                     }
+
+                    for (int i = 0; i < m.FieldDisplays.Length; ++i)
+                    {
+                        var display = m.FieldDisplays[i];
+                        if (ContainsIgnoreCase(m.FieldNames[i], query) || ContainsIgnoreCase(display, query))
+                        {
+                            if (seenFields == null) { seenFields = new HashSet<string>(StringComparer.Ordinal); matchedFields = new List<string>(); }
+                            if (matchedFields.Count < 10 && seenFields.Add(display))
+                                matchedFields.Add(display);
+                        }
+                    }
+
+                    for (int i = 0; i < m.CallDisplays.Length; ++i)
+                    {
+                        var display = m.CallDisplays[i];
+                        if (ContainsIgnoreCase(m.CallNames[i], query) || ContainsIgnoreCase(display, query))
+                        {
+                            if (seenCalls == null) { seenCalls = new HashSet<string>(StringComparer.Ordinal); matchedCalls = new List<string>(); }
+                            if (matchedCalls.Count < 10 && seenCalls.Add(display))
+                                matchedCalls.Add(display);
+                        }
+                    }
+
+                    if (matchedStrings == null && matchedFields == null && matchedCalls == null)
+                        continue;
+
+                    hits.Add(new RefHit
+                    {
+                        PrimaryPriority = idx.IsPrimary ? 0 : 1,
+                        MatchScore = (matchedStrings != null ? matchedStrings.Count : 0)
+                                   + (matchedFields != null ? matchedFields.Count * 2 : 0)
+                                   + (matchedCalls != null ? matchedCalls.Count : 0),
+                        AssemblyName = idx.AssemblyName,
+                        TypeFullName = m.TypeFullName,
+                        MethodName = m.MethodName,
+                        Signature = m.Signature,
+                        InstructionCount = m.InstructionCount,
+                        MatchedStrings = matchedStrings,
+                        MatchedFields = matchedFields,
+                        MatchedCalls = matchedCalls
+                    });
                 }
             }
 
+            LastFindRefsCandidateChecks = candidateChecks;
             hits.Sort((a, b) =>
             {
                 int cmp = a.PrimaryPriority.CompareTo(b.PrimaryPriority);
@@ -226,16 +234,14 @@ namespace UnityTools
 
             foreach (var asm in assemblies)
             {
-                foreach (var type in EnumerateAllTypes(asm.MainModule))
+                var idx = GetOrBuildIndex(asm);
+                var td = idx.TryFindTypeExact(typeQuery);
+                if (td != null)
                 {
-                    if (IsExactTypeMatch(type, typeQuery))
-                    {
-                        matchedType = type;
-                        matchedAsmName = asm.Name != null ? (asm.Name.Name ?? "") : "";
-                        break;
-                    }
+                    matchedType = td;
+                    matchedAsmName = idx.AssemblyName;
+                    break;
                 }
-                if (matchedType != null) break;
             }
 
             // Fallback: case-insensitive match if exact case match missed
@@ -243,16 +249,14 @@ namespace UnityTools
             {
                 foreach (var asm in assemblies)
                 {
-                    foreach (var type in EnumerateAllTypes(asm.MainModule))
+                    var idx = GetOrBuildIndex(asm);
+                    var td = idx.TryFindTypeIgnoreCase(typeQuery);
+                    if (td != null)
                     {
-                        if (IsCaseInsensitiveTypeMatch(type, typeQuery))
-                        {
-                            matchedType = type;
-                            matchedAsmName = asm.Name != null ? (asm.Name.Name ?? "") : "";
-                            break;
-                        }
+                        matchedType = td;
+                        matchedAsmName = idx.AssemblyName;
+                        break;
                     }
-                    if (matchedType != null) break;
                 }
             }
 
@@ -550,61 +554,11 @@ namespace UnityTools
             return 2;
         }
 
-        private static IEnumerable<TypeDefinition> EnumerateAllTypes(ModuleDefinition module)
-        {
-            if (module == null) yield break;
-            foreach (var type in module.Types)
-            {
-                foreach (var nested in EnumerateTypeTree(type))
-                    yield return nested;
-            }
-        }
-
-        private static IEnumerable<TypeDefinition> EnumerateTypeTree(TypeDefinition type)
-        {
-            if (type == null) yield break;
-            if (type.Name != "<Module>")
-                yield return type;
-            if (type.HasNestedTypes)
-            {
-                foreach (var nested in type.NestedTypes)
-                {
-                    foreach (var sub in EnumerateTypeTree(nested))
-                        yield return sub;
-                }
-            }
-        }
-
         private static string NormalizeTypeFullName(TypeReference type)
         {
             if (type == null) return "";
             var full = type.FullName ?? type.Name ?? "";
             return full.Replace('/', '+');
-        }
-
-        private static bool MatchesTypeFilter(TypeDefinition type, string filter)
-        {
-            if (String.IsNullOrEmpty(filter)) return true;
-            var full = NormalizeTypeFullName(type);
-            return ContainsIgnoreCase(full, filter) || ContainsIgnoreCase(type.Name ?? "", filter);
-        }
-
-        private static bool IsExactTypeMatch(TypeDefinition type, string query)
-        {
-            var normalized = NormalizeTypeFullName(type);
-            var qNorm = query.Replace('/', '+');
-            return String.Equals(normalized, qNorm, StringComparison.Ordinal)
-                || String.Equals(type.FullName, query, StringComparison.Ordinal)
-                || String.Equals(type.Name, query, StringComparison.Ordinal);
-        }
-
-        private static bool IsCaseInsensitiveTypeMatch(TypeDefinition type, string query)
-        {
-            var normalized = NormalizeTypeFullName(type);
-            var qNorm = query.Replace('/', '+');
-            return String.Equals(normalized, qNorm, StringComparison.OrdinalIgnoreCase)
-                || String.Equals(type.FullName, query, StringComparison.OrdinalIgnoreCase)
-                || String.Equals(type.Name, query, StringComparison.OrdinalIgnoreCase);
         }
 
         private static bool MethodContainsFilter(MethodDefinition method, string filter)

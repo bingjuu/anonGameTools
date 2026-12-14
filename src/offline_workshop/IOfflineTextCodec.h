@@ -1,7 +1,7 @@
 #pragma once
 
-#include "EngineDetector.h"
-#include "MToolTranslationStore.h"
+#include "detect/EngineDetector.h"
+#include "mtool/MToolTranslationStore.h"
 
 #include <QString>
 #include <QStringList>

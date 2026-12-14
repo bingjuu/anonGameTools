@@ -1,0 +1,111 @@
+# Layer 4: Qt Widgets UI toolkit and application views (ONLY layer linking Qt6::Widgets)
+
+add_library(agt_ui_kit STATIC
+    src/ui_kit/ThemeTokens.h
+    src/ui_kit/Theme.h
+    src/ui_kit/Theme.cpp
+    src/ui_kit/ThemeOverlays.h
+    src/ui_kit/I18nManager.h
+    src/ui_kit/I18nManager.cpp
+    src/ui_kit/SettingSpec.h
+    src/ui_kit/SettingSpec.cpp
+    src/ui_kit/LocalModelPanel.h
+    src/ui_kit/LocalModelPanel.cpp
+    src/ui_kit/PathPickerRow.h
+    src/ui_kit/PathPickerRow.cpp
+    src/ui_kit/DialogKit.h
+    src/ui_kit/DialogKit.cpp
+    src/ui_kit/PageScaffold.h
+    src/ui_kit/PageScaffold.cpp
+    src/ui_kit/TrailingEdgeDelegate.h
+    src/ui_kit/TrailingEdgeDelegate.cpp
+    src/ui_kit/EmbeddedTableModel.h
+    src/ui_kit/EmbeddedTableModel.cpp
+    src/ui_kit/CardGroup.h
+    src/ui_kit/CollapsibleSection.h
+    src/ui_kit/LoadingOverlay.h
+    src/ui_kit/SegmentedTabBar.h
+    src/ui_kit/SwitchCheckBox.h
+    src/ui_kit/GlossaryHighlighter.h
+    src/ui_kit/ConsolePresentation.h
+    src/ui_kit/ChatView.h
+    src/ui_kit/ChatView.cpp
+)
+target_include_directories(agt_ui_kit
+    PUBLIC
+        "${CMAKE_SOURCE_DIR}/src"
+)
+target_link_libraries(agt_ui_kit
+    PUBLIC
+        Qt6::Core
+        Qt6::Gui
+        Qt6::Widgets
+        agt_foundation
+        agt_llm_core
+)
+
+add_library(agt_app_ui STATIC
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/AppVersion.h"
+    src/app_ui/MainWindow.h
+    src/app_ui/detail/MainWindowInternal.h
+    src/app_ui/detail/SettingsSchemaInternal.h
+    src/app_ui/MainWindow.cpp
+    src/app_ui/MainWindowGlossary.cpp
+    src/app_ui/SettingsSchema.cpp
+    src/app_ui/SettingsPage.h
+    src/app_ui/SettingsPage.cpp
+    src/app_ui/MainWindow_Sessions.cpp
+    src/app_ui/MainWindow_Bridges.cpp
+    src/app_ui/MainWindow_SettingsActions.cpp
+    src/app_ui/MainWindow_Models.cpp
+    src/app_ui/MainWindow_Agent.cpp
+    src/app_ui/ClassicPresetDialog.h
+    src/app_ui/AgentPage.h
+    src/app_ui/AgentPage.cpp
+    src/app_ui/CheatCenterWindow.h
+    src/app_ui/detail/CheatCenterWindowInternal.h
+    src/app_ui/CheatCenterWindow.cpp
+    src/app_ui/CheatCenterWindow_Sessions.cpp
+    src/app_ui/CheatCenterWindow_Objects.cpp
+    src/app_ui/GameLauncherWidget.h
+    src/app_ui/detail/GameLauncherWidgetInternal.h
+    src/app_ui/GameLauncherWidget.cpp
+    src/app_ui/GameLauncherWidget_Deploy.cpp
+    src/app_ui/GameLauncherWidget_Launch.cpp
+    src/app_ui/ImageTranslateTab.h
+    src/app_ui/ImageTranslateTab.cpp
+    src/app_ui/ImageTranslateTab_Actions.cpp
+    src/app_ui/OfflineWorkshopDialog.h
+    src/app_ui/OfflineWorkshopDialog.cpp
+)
+target_include_directories(agt_app_ui
+    PUBLIC
+        "${CMAKE_SOURCE_DIR}/src"
+    PRIVATE
+        "${CMAKE_CURRENT_BINARY_DIR}/generated"
+        "${CMAKE_SOURCE_DIR}/src/app_ui/detail"
+)
+target_link_libraries(agt_app_ui
+    PUBLIC
+        Qt6::Core
+        Qt6::Gui
+        Qt6::Widgets
+        Qt6::Network
+        Qt6::Concurrent
+        agt_ui_kit
+        agt_session_app
+        agt_agent_core
+        agt_deployment
+        agt_translation_proxy
+        agt_local_model
+        agt_bridge_spi
+        agt_offline_image
+        agt_memory_cheat
+        agt_mtool_store
+        agt_engine_detect
+        agt_llm_core
+        agt_net_runtime
+    PRIVATE
+        $<$<BOOL:${WIN32}>:shell32>
+        $<$<BOOL:${WIN32}>:user32>
+)

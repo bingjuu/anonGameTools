@@ -1,4 +1,4 @@
-#include "ImageOcrEngineInternal.h"
+#include "detail/ImageOcrEngineInternal.h"
 
 #include <QRect>
 #include <QStringList>

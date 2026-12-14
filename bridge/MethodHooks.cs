@@ -17,7 +17,38 @@ namespace UnityTools
         {
             public MethodInfo Method;
             public ReturnKind Kind;
+            public object ReturnValue;
             public string ReturnText;
+        }
+
+        private sealed class ReturnSnapshot
+        {
+            public static readonly ReturnSnapshot Empty = new ReturnSnapshot(
+                new Dictionary<RuntimeMethodHandle, bool>(),
+                new Dictionary<RuntimeMethodHandle, int>(),
+                new Dictionary<RuntimeMethodHandle, float>(),
+                new Dictionary<RuntimeMethodHandle, double>(),
+                new Dictionary<RuntimeMethodHandle, string>());
+
+            public readonly Dictionary<RuntimeMethodHandle, bool> Bools;
+            public readonly Dictionary<RuntimeMethodHandle, int> Ints;
+            public readonly Dictionary<RuntimeMethodHandle, float> Floats;
+            public readonly Dictionary<RuntimeMethodHandle, double> Doubles;
+            public readonly Dictionary<RuntimeMethodHandle, string> Strings;
+
+            public ReturnSnapshot(
+                Dictionary<RuntimeMethodHandle, bool> bools,
+                Dictionary<RuntimeMethodHandle, int> ints,
+                Dictionary<RuntimeMethodHandle, float> floats,
+                Dictionary<RuntimeMethodHandle, double> doubles,
+                Dictionary<RuntimeMethodHandle, string> strings)
+            {
+                Bools = bools;
+                Ints = ints;
+                Floats = floats;
+                Doubles = doubles;
+                Strings = strings;
+            }
         }
 
         private static readonly object gate = new object();
@@ -30,34 +61,27 @@ namespace UnityTools
         private static readonly HarmonyMethod retString = new HarmonyMethod(typeof(MethodHooks).GetMethod("ReturnString", BindingFlags.Static | BindingFlags.NonPublic));
 
         private static readonly Dictionary<string, HookEntry> active = new Dictionary<string, HookEntry>(StringComparer.Ordinal);
-        private static readonly Dictionary<RuntimeMethodHandle, bool> returnBools = new Dictionary<RuntimeMethodHandle, bool>();
-        private static readonly Dictionary<RuntimeMethodHandle, int> returnInts = new Dictionary<RuntimeMethodHandle, int>();
-        private static readonly Dictionary<RuntimeMethodHandle, float> returnFloats = new Dictionary<RuntimeMethodHandle, float>();
-        private static readonly Dictionary<RuntimeMethodHandle, double> returnDoubles = new Dictionary<RuntimeMethodHandle, double>();
-        private static readonly Dictionary<RuntimeMethodHandle, string> returnStrings = new Dictionary<RuntimeMethodHandle, string>();
+        private static volatile ReturnSnapshot _snapshot = ReturnSnapshot.Empty;
 
         // POST /hooks/set {objectId, methodId, enabled, returnValue?}；resolve 按登记取 MethodInfo，未登记抛 method-inspection-required
         public static JSONNode Set(JSONNode args, Func<string, string, MethodInfo> resolve)
         {
             var methodId = args["methodId"].Value ?? "";
-            MethodInfo method;
-            ReturnKind desiredKind = ReturnKind.None;
-            object parsedReturn = null;
-            string returnText = null;
-            string existingKey = null;
-            HookEntry existingEntry = null;
+            var objectId = args["objectId"].Value;
+            var enabled = args["enabled"].AsBool;
+            var retNode = args["returnValue"];
 
-            try
+            lock (gate)
             {
-                if (!args["enabled"].AsBool)
+                if (!enabled)
                 {
-                    lock (gate)
+                    try
                     {
                         var key = methodId;
                         if (!active.ContainsKey(key))
                         {
                             MethodInfo target = null;
-                            try { target = resolve(args["objectId"].Value, methodId); } catch (Exception) { }
+                            try { target = resolve(objectId, methodId); } catch (Exception) { }
                             if (target != null)
                             {
                                 foreach (var pair in active)
@@ -69,63 +93,70 @@ namespace UnityTools
                         {
                             // 先撤补丁再改登记：撤销失败时 /hooks 仍如实列出仍生效的补丁
                             harmony.Unpatch(entry.Method, HarmonyPatchType.Prefix, harmony.Id);
-                            RemoveReturnValue(entry.Method.MethodHandle);
                             active.Remove(key);
+                            RebuildSnapshotLocked();
                         }
+                        return ListLocked();
                     }
-                    return List();
-                }
-
-                method = resolve(args["objectId"].Value, methodId);
-                var retNode = args["returnValue"];
-                if (retNode != null && !retNode.IsNull)
-                {
-                    ParseReturnValue(method.ReturnType, retNode, out desiredKind, out parsedReturn, out returnText);
-                }
-
-                lock (gate)
-                {
-                    // 同一方法换个 inspect（另一对象、另一 methodId）再开：按 MethodHandle 查找已有登记
-                    foreach (var pair in active)
+                    catch (Exception error)
                     {
-                        if (pair.Key == methodId || pair.Value.Method.MethodHandle == method.MethodHandle)
-                        {
-                            existingKey = pair.Key;
-                            existingEntry = pair.Value;
-                            break;
-                        }
-                    }
-
-                    // 已有同模式钩子：原地更新常量值或保持幂等，无需重打补丁
-                    if (existingEntry != null && existingEntry.Kind == desiredKind)
-                    {
-                        if (desiredKind != ReturnKind.None)
-                        {
-                            StoreReturnValue(existingEntry.Method.MethodHandle, desiredKind, parsedReturn);
-                            existingEntry.ReturnText = returnText;
-                        }
-                        return List();
+                        return new JSONObject { ["state"] = "not-executed", ["error"] = (error.InnerException ?? error).Message };
                     }
                 }
-            }
-            catch (Exception error)
-            {
-                return new JSONObject { ["state"] = "not-executed", ["error"] = (error.InnerException ?? error).Message };
-            }
 
-            var prefix = PrefixFor(desiredKind);
-            var targetMethod = existingEntry != null ? existingEntry.Method : method;
-            var regKey = existingKey ?? methodId;
+                MethodInfo method;
+                ReturnKind desiredKind = ReturnKind.None;
+                object parsedReturn = null;
+                string returnText = null;
+                try
+                {
+                    method = resolve(objectId, methodId);
+                    if (retNode != null && !retNode.IsNull)
+                    {
+                        ParseReturnValue(method.ReturnType, retNode, out desiredKind, out parsedReturn, out returnText);
+                    }
+                }
+                catch (Exception error)
+                {
+                    return new JSONObject { ["state"] = "not-executed", ["error"] = (error.InnerException ?? error).Message };
+                }
 
-            lock (gate)
-            {
+                string existingKey = null;
+                HookEntry existingEntry = null;
+                // 同一方法换个 inspect（另一对象、另一 methodId）再开：按 MethodHandle 查找已有登记
+                foreach (var pair in active)
+                {
+                    if (pair.Key == methodId || pair.Value.Method.MethodHandle == method.MethodHandle)
+                    {
+                        existingKey = pair.Key;
+                        existingEntry = pair.Value;
+                        break;
+                    }
+                }
+
+                // 已有同模式钩子：原地更新常量值或保持幂等，无需重打补丁
+                if (existingEntry != null && existingEntry.Kind == desiredKind)
+                {
+                    if (desiredKind != ReturnKind.None)
+                    {
+                        existingEntry.ReturnValue = parsedReturn;
+                        existingEntry.ReturnText = returnText;
+                        RebuildSnapshotLocked();
+                    }
+                    return ListLocked();
+                }
+
+                var prefix = PrefixFor(desiredKind);
+                var targetMethod = existingEntry != null ? existingEntry.Method : method;
+                var regKey = existingKey ?? methodId;
+
                 if (existingEntry != null)
                 {
                     try
                     {
                         harmony.Unpatch(existingEntry.Method, HarmonyPatchType.Prefix, harmony.Id);
-                        RemoveReturnValue(existingEntry.Method.MethodHandle);
                         active.Remove(existingKey);
+                        RebuildSnapshotLocked();
                     }
                     catch (Exception error)
                     {
@@ -133,8 +164,16 @@ namespace UnityTools
                     }
                 }
 
+                var nextEntry = new HookEntry
+                {
+                    Method = targetMethod,
+                    Kind = desiredKind,
+                    ReturnValue = parsedReturn,
+                    ReturnText = returnText
+                };
+                active[regKey] = nextEntry;
                 if (desiredKind != ReturnKind.None)
-                    StoreReturnValue(targetMethod.MethodHandle, desiredKind, parsedReturn);
+                    RebuildSnapshotLocked();
 
                 try
                 {
@@ -142,13 +181,13 @@ namespace UnityTools
                 }
                 catch (Exception error)
                 {
-                    RemoveReturnValue(targetMethod.MethodHandle);
+                    active.Remove(regKey);
+                    RebuildSnapshotLocked();
                     return new JSONObject { ["state"] = "not-executed", ["error"] = "hook-failed", ["reason"] = (error.InnerException ?? error).Message };
                 }
 
-                active[regKey] = new HookEntry { Method = targetMethod, Kind = desiredKind, ReturnText = returnText };
+                return ListLocked();
             }
-            return List();
         }
 
         public static bool SupportsConstantReturn(Type returnType)
@@ -159,39 +198,76 @@ namespace UnityTools
 
         public static JSONNode List()
         {
-            var hooks = new JSONArray();
             lock (gate)
             {
-                foreach (var pair in active)
+                return ListLocked();
+            }
+        }
+
+        private static JSONNode ListLocked()
+        {
+            var hooks = new JSONArray();
+            foreach (var pair in active)
+            {
+                var row = new JSONObject
                 {
-                    var row = new JSONObject
-                    {
-                        ["methodId"] = pair.Key,
-                        ["name"] = pair.Value.Method.Name,
-                        ["declaringType"] = pair.Value.Method.DeclaringType.FullName
-                    };
-                    if (pair.Value.Kind != ReturnKind.None)
-                        row["returnValue"] = pair.Value.ReturnText ?? "";
-                    hooks.Add(row);
-                }
+                    ["methodId"] = pair.Key,
+                    ["name"] = pair.Value.Method.Name,
+                    ["declaringType"] = pair.Value.Method.DeclaringType.FullName
+                };
+                if (pair.Value.Kind != ReturnKind.None)
+                    row["returnValue"] = pair.Value.ReturnText ?? "";
+                hooks.Add(row);
             }
             return new JSONObject { ["hooks"] = hooks };
         }
 
-        public static JSONNode Clear() { ClearAll(); return List(); }
+        public static JSONNode Clear()
+        {
+            lock (gate)
+            {
+                ClearLocked();
+                return ListLocked();
+            }
+        }
 
         public static void ClearAll()
         {
             lock (gate)
             {
-                harmony.UnpatchSelf();
-                active.Clear();
-                returnBools.Clear();
-                returnInts.Clear();
-                returnFloats.Clear();
-                returnDoubles.Clear();
-                returnStrings.Clear();
+                ClearLocked();
             }
+        }
+
+        private static void ClearLocked()
+        {
+            harmony.UnpatchSelf();
+            active.Clear();
+            _snapshot = ReturnSnapshot.Empty;
+        }
+
+        private static void RebuildSnapshotLocked()
+        {
+            var bools = new Dictionary<RuntimeMethodHandle, bool>();
+            var ints = new Dictionary<RuntimeMethodHandle, int>();
+            var floats = new Dictionary<RuntimeMethodHandle, float>();
+            var doubles = new Dictionary<RuntimeMethodHandle, double>();
+            var strings = new Dictionary<RuntimeMethodHandle, string>();
+            foreach (var pair in active)
+            {
+                var entry = pair.Value;
+                if (entry == null || entry.Method == null || entry.Kind == ReturnKind.None) continue;
+                var handle = entry.Method.MethodHandle;
+                switch (entry.Kind)
+                {
+                    case ReturnKind.Bool: bools[handle] = (bool)entry.ReturnValue; break;
+                    case ReturnKind.Int: ints[handle] = (int)entry.ReturnValue; break;
+                    case ReturnKind.Float: floats[handle] = (float)entry.ReturnValue; break;
+                    case ReturnKind.Double: doubles[handle] = (double)entry.ReturnValue; break;
+                    case ReturnKind.String: strings[handle] = (string)entry.ReturnValue; break;
+                }
+            }
+            _snapshot = new ReturnSnapshot(bools, ints, floats, doubles, strings);
         }
 
         private static HarmonyMethod PrefixFor(ReturnKind kind)
@@ -262,38 +338,14 @@ namespace UnityTools
             throw new InvalidOperationException("unsupported-return-type");
         }
 
-        private static void StoreReturnValue(RuntimeMethodHandle handle, ReturnKind kind, object value)
-        {
-            RemoveReturnValue(handle);
-            switch (kind)
-            {
-                case ReturnKind.Bool: returnBools[handle] = (bool)value; break;
-                case ReturnKind.Int: returnInts[handle] = (int)value; break;
-                case ReturnKind.Float: returnFloats[handle] = (float)value; break;
-                case ReturnKind.Double: returnDoubles[handle] = (double)value; break;
-                case ReturnKind.String: returnStrings[handle] = (string)value; break;
-            }
-        }
-
-        private static void RemoveReturnValue(RuntimeMethodHandle handle)
-        {
-            returnBools.Remove(handle);
-            returnInts.Remove(handle);
-            returnFloats.Remove(handle);
-            returnDoubles.Remove(handle);
-            returnStrings.Remove(handle);
-        }
-
         private static bool Skip() { return false; }
 
         private static bool ReturnBool(MethodBase __originalMethod, ref bool __result)
         {
             bool val;
-            lock (gate)
-            {
-                if (__originalMethod == null || !returnBools.TryGetValue(__originalMethod.MethodHandle, out val))
-                    return true;
-            }
+            var snap = _snapshot;
+            if (__originalMethod == null || !snap.Bools.TryGetValue(__originalMethod.MethodHandle, out val))
+                return true;
             __result = val;
             return false;
         }
@@ -301,11 +353,9 @@ namespace UnityTools
         private static bool ReturnInt(MethodBase __originalMethod, ref int __result)
         {
             int val;
-            lock (gate)
-            {
-                if (__originalMethod == null || !returnInts.TryGetValue(__originalMethod.MethodHandle, out val))
-                    return true;
-            }
+            var snap = _snapshot;
+            if (__originalMethod == null || !snap.Ints.TryGetValue(__originalMethod.MethodHandle, out val))
+                return true;
             __result = val;
             return false;
         }
@@ -313,11 +363,9 @@ namespace UnityTools
         private static bool ReturnFloat(MethodBase __originalMethod, ref float __result)
         {
             float val;
-            lock (gate)
-            {
-                if (__originalMethod == null || !returnFloats.TryGetValue(__originalMethod.MethodHandle, out val))
-                    return true;
-            }
+            var snap = _snapshot;
+            if (__originalMethod == null || !snap.Floats.TryGetValue(__originalMethod.MethodHandle, out val))
+                return true;
             __result = val;
             return false;
         }
@@ -325,11 +373,9 @@ namespace UnityTools
         private static bool ReturnDouble(MethodBase __originalMethod, ref double __result)
         {
             double val;
-            lock (gate)
-            {
-                if (__originalMethod == null || !returnDoubles.TryGetValue(__originalMethod.MethodHandle, out val))
-                    return true;
-            }
+            var snap = _snapshot;
+            if (__originalMethod == null || !snap.Doubles.TryGetValue(__originalMethod.MethodHandle, out val))
+                return true;
             __result = val;
             return false;
         }
@@ -337,11 +383,9 @@ namespace UnityTools
         private static bool ReturnString(MethodBase __originalMethod, ref string __result)
         {
             string val;
-            lock (gate)
-            {
-                if (__originalMethod == null || !returnStrings.TryGetValue(__originalMethod.MethodHandle, out val))
-                    return true;
-            }
+            var snap = _snapshot;
+            if (__originalMethod == null || !snap.Strings.TryGetValue(__originalMethod.MethodHandle, out val))
+                return true;
             __result = val;
             return false;
         }

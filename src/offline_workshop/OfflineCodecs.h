@@ -1,6 +1,6 @@
 #pragma once
 
-#include "IOfflineTextCodec.h"
+#include "offline_workshop/IOfflineTextCodec.h"
 
 #include <QVector>
 

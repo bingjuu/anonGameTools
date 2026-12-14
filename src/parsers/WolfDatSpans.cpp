@@ -1,7 +1,7 @@
 // Copyright 2026 anonGameTools contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "WolfDatInternal.h"
+#include "detail/WolfDatInternal.h"
 
 #include <QFileInfo>
 

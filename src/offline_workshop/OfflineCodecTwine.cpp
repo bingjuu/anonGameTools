@@ -1,15 +1,15 @@
 // Copyright 2026 anonGameTools contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "OfflineCodecHelpers.h"
-#include "Deployment.h"
+#include "detail/OfflineCodecHelpers.h"
+#include "foundation/BackupStore.h"
 #include <QDir>
 #include <QDirIterator>
 #include <QElapsedTimer>
+#include "foundation/SafeFs.h"
 #include <QFile>
 #include <QFileInfo>
 #include <QRegularExpression>
-#include <QSaveFile>
 #include <QStorageInfo>
 #include <algorithm>
 
@@ -399,7 +399,7 @@ public:
     }
     bool canHandle(const engine::EngineProfile &profile) const override
     {
-        return profile.kind == engine::EngineKind::HtmlWeb && profile.isSugarCube
+        return matchesOfflineCodec(profile, codecId()) && profile.isSugarCube
                && QFileInfo::exists(profile.targetPath);
     }
 
@@ -442,18 +442,18 @@ public:
             return false;
         }
 
-        // First backup original HTML before streaming write to QSaveFile
+        // First backup original HTML before streaming write to AtomicTempFile
         QString err;
-        if (!deployment::backupPaths(profile.gameDir, {profile.targetPath}, &err)) {
+        if (!agt::backup::backupPaths(profile.gameDir, {profile.targetPath}, &err)) {
             outReport.error = err;
             if (errorOut) *errorOut = err;
             return false;
         }
 
-        QSaveFile sf(profile.targetPath);
-        if (!sf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-            deployment::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回"), QStringLiteral("Offline translation apply"));
-            outReport.error = QStringLiteral("Failed to open QSaveFile: %1").arg(sf.errorString());
+        agt::fs::AtomicTempFile sf(profile.targetPath);
+        if (!sf.open()) {
+            agt::backup::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回"), QStringLiteral("Offline translation apply"));
+            outReport.error = QStringLiteral("Failed to open AtomicTempFile: %1").arg(sf.errorString());
             if (errorOut) *errorOut = outReport.error;
             return false;
         }
@@ -465,7 +465,7 @@ public:
 
         if (!ok) {
             sf.cancelWriting();
-            deployment::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回"), QStringLiteral("Offline translation apply"));
+            agt::backup::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回"), QStringLiteral("Offline translation apply"));
             outReport.error = err;
             if (errorOut) *errorOut = err;
             return false;
@@ -473,19 +473,19 @@ public:
 
         if (replaced == 0) {
             sf.cancelWriting();
-            deployment::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回"), QStringLiteral("Offline translation apply"));
+            agt::backup::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回"), QStringLiteral("Offline translation apply"));
             outReport.entriesSkipped = skipped;
             return true;
         }
 
         if (!sf.commit()) {
-            deployment::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回"), QStringLiteral("Offline translation apply"));
+            agt::backup::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回"), QStringLiteral("Offline translation apply"));
             outReport.error = QStringLiteral("Failed to commit Twine HTML: %1").arg(sf.errorString());
             if (errorOut) *errorOut = outReport.error;
             return false;
         }
 
-        deployment::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回"), QStringLiteral("Offline translation apply"));
+        agt::backup::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回"), QStringLiteral("Offline translation apply"));
         outReport.filesModified = 1;
         outReport.entriesReplaced = replaced;
         outReport.entriesSkipped = skipped;
@@ -495,7 +495,7 @@ public:
 private:
     // O(single passage) streaming scanner: processes 2MB chunks from QFile without loading 81MB DOM into RAM
     static bool streamPassages(QFile &inFile,
-                               QSaveFile *outFile,
+                               agt::fs::AtomicTempFile *outFile,
                                const QString &relPath,
                                EntryCollector *collector,
                                const MToolDictionary *dict,

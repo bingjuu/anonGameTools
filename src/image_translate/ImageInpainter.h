@@ -8,7 +8,7 @@
 #include <QVector>
 #include <atomic>
 #include <cstdint>
-#include "ImageTranslateTypes.h"
+#include "image_translate/ImageTranslateTypes.h"
 
 namespace imgtr {
 

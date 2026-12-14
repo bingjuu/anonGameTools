@@ -1,7 +1,8 @@
-#include "GameImageScanner.h"
+#include "image_translate/GameImageScanner.h"
 
-#include "ImageLogoFilter.h"
-#include "RpgMakerCrypto.h"
+#include "detect/EngineDescriptor.h"
+#include "image_translate/ImageLogoFilter.h"
+#include "image_translate/RpgMakerCrypto.h"
 
 #include <QDir>
 #include <QDirIterator>
@@ -232,127 +233,115 @@ ImageScanResult GameImageScanner::scan(const engine::EngineProfile &profile,
     const QDir root(result.rootDir);
     const bool webpOk = supportsWebp();
 
+    const auto *desc = agt::detect::findEngineDescriptor(profile.kind);
+    const QString scannerKey = (desc && desc->imageScannerKey && desc->imageScannerKey[0] != '\0')
+                                   ? QString::fromLatin1(desc->imageScannerKey)
+                                   : QStringLiteral("generic");
+
     if (!custom.isEmpty()) {
         ScanCollector col{root, rootCanon, profile.kind, false, true, webpOk, {}, result};
         col.scanDirectory(result.rootDir, cancelFlag);
-    } else {
-        switch (profile.kind) {
-        case engine::EngineKind::RpgMakerMv:
-        case engine::EngineKind::RpgMakerMz: {
-            ScanCollector col{root, rootCanon, profile.kind, true, false, false, {}, result};
-            QStringList imgRoots;
-            if (QFileInfo(root.filePath(QStringLiteral("www/img"))).isDir())
-                imgRoots << root.filePath(QStringLiteral("www/img"));
-            if (QFileInfo(root.filePath(QStringLiteral("img"))).isDir())
-                imgRoots << root.filePath(QStringLiteral("img"));
+    } else if (scannerKey == QLatin1String("rpgmaker-mv-mz")) {
+        ScanCollector col{root, rootCanon, profile.kind, true, false, false, {}, result};
+        QStringList imgRoots;
+        if (QFileInfo(root.filePath(QStringLiteral("www/img"))).isDir())
+            imgRoots << root.filePath(QStringLiteral("www/img"));
+        if (QFileInfo(root.filePath(QStringLiteral("img"))).isDir())
+            imgRoots << root.filePath(QStringLiteral("img"));
 
-            // Scan text-bearing panels & titles; skip sprite sheets (characters/tilesets/faces/animations/etc.)
-            static const char *const kRpgSubdirs[] = {
-                "pictures", "system", "parallaxes", "titles1", "titles2"
-            };
-            for (const QString &imgBase : imgRoots) {
-                const QDir imgDir(imgBase);
-                for (const char *sub : kRpgSubdirs) {
-                    col.scanDirectory(imgDir.filePath(QLatin1String(sub)), cancelFlag);
-                    if (cancelFlag.load())
-                        break;
-                }
+        // Scan text-bearing panels & titles; skip sprite sheets (characters/tilesets/faces/animations/etc.)
+        static const char *const kRpgSubdirs[] = {
+            "pictures", "system", "parallaxes", "titles1", "titles2"
+        };
+        for (const QString &imgBase : imgRoots) {
+            const QDir imgDir(imgBase);
+            for (const char *sub : kRpgSubdirs) {
+                col.scanDirectory(imgDir.filePath(QLatin1String(sub)), cancelFlag);
                 if (cancelFlag.load())
                     break;
             }
+            if (cancelFlag.load())
+                break;
+        }
 
-            bool hasEncrypted = false;
-            for (const ScannedImageItem &it : result.items) {
-                if (it.isEncryptedRpgMaker) {
-                    hasEncrypted = true;
-                    break;
-                }
+        bool hasEncrypted = false;
+        for (const ScannedImageItem &it : result.items) {
+            if (it.isEncryptedRpgMaker) {
+                hasEncrypted = true;
+                break;
             }
-            QString keyErr;
-            if (!RpgMakerCrypto::readEncryptionKeyFromGameDir(result.rootDir, result.rpgMakerKey16, &keyErr)) {
-                if (hasEncrypted) {
-                    result.warnings.append(
-                        QStringLiteral("Encrypted RPG Maker images found, but encryptionKey could not be read: %1").arg(keyErr));
-                }
-            }
-            break;
         }
-        case engine::EngineKind::UnityMono:
-        case engine::EngineKind::UnityIl2Cpp: {
-            ScanCollector col{root, rootCanon, profile.kind, false, false, webpOk, {}, result};
-            const QDir trDir(root.filePath(QStringLiteral("BepInEx/Translation")));
-            if (trDir.exists()) {
-                QStringList langDirs = trDir.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
-                std::sort(langDirs.begin(), langDirs.end(), [](const QString &a, const QString &b) {
-                    const int pa = unityLangPriority(a);
-                    const int pb = unityLangPriority(b);
-                    if (pa != pb)
-                        return pa < pb;
-                    return a.compare(b, Qt::CaseInsensitive) < 0;
-                });
-                for (const QString &lang : langDirs) {
-                    col.scanDirectory(trDir.filePath(lang + QStringLiteral("/Texture")), cancelFlag);
-                    if (cancelFlag.load())
-                        break;
-                }
-            }
-            if (result.items.isEmpty() && !result.cancelled) {
+        QString keyErr;
+        if (!RpgMakerCrypto::readEncryptionKeyFromGameDir(result.rootDir, result.rpgMakerKey16, &keyErr)) {
+            if (hasEncrypted) {
                 result.warnings.append(
-                    QStringLiteral("No dumped textures found under BepInEx/Translation/*/Texture/; enable XUAT texture dumping or pick a custom folder."));
+                    QStringLiteral("Encrypted RPG Maker images found, but encryptionKey could not be read: %1").arg(keyErr));
             }
-            break;
         }
-        case engine::EngineKind::RenPy: {
-            ScanCollector col{root, rootCanon, profile.kind, false, false, webpOk, {}, result};
-            col.scanDirectory(root.filePath(QStringLiteral("game/images")), cancelFlag);
-            col.scanDirectory(root.filePath(QStringLiteral("game/gui")), cancelFlag);
-            if (result.items.isEmpty() && !result.cancelled) {
-                const QDir gameSub(root.filePath(QStringLiteral("game")));
-                if (gameSub.exists() && !gameSub.entryList({QStringLiteral("*.rpa")}, QDir::Files).isEmpty()) {
-                    result.warnings.append(
-                        QStringLiteral("Only .rpa archives detected in game/; loose images under game/images/ or game/gui/ are required."));
-                }
+    } else if (scannerKey == QLatin1String("unity")) {
+        ScanCollector col{root, rootCanon, profile.kind, false, false, webpOk, {}, result};
+        const QDir trDir(root.filePath(QStringLiteral("BepInEx/Translation")));
+        if (trDir.exists()) {
+            QStringList langDirs = trDir.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+            std::sort(langDirs.begin(), langDirs.end(), [](const QString &a, const QString &b) {
+                const int pa = unityLangPriority(a);
+                const int pb = unityLangPriority(b);
+                if (pa != pb)
+                    return pa < pb;
+                return a.compare(b, Qt::CaseInsensitive) < 0;
+            });
+            for (const QString &lang : langDirs) {
+                col.scanDirectory(trDir.filePath(lang + QStringLiteral("/Texture")), cancelFlag);
+                if (cancelFlag.load())
+                    break;
             }
-            break;
         }
-        case engine::EngineKind::Tyrano: {
-            ScanCollector col{root, rootCanon, profile.kind, false, false, webpOk, {}, result};
-            col.scanDirectory(root.filePath(QStringLiteral("data/bgimage")), cancelFlag);
-            col.scanDirectory(root.filePath(QStringLiteral("data/fgimage")), cancelFlag);
-            col.scanDirectory(root.filePath(QStringLiteral("data/image")), cancelFlag);
-            break;
+        if (result.items.isEmpty() && !result.cancelled) {
+            result.warnings.append(
+                QStringLiteral("No dumped textures found under BepInEx/Translation/*/Texture/; enable XUAT texture dumping or pick a custom folder."));
         }
-        case engine::EngineKind::WolfRpg: {
-            ScanCollector col{root, rootCanon, profile.kind, false, true, webpOk, {}, result};
-            const QDir dataDir(root.filePath(QStringLiteral("Data")));
-            if (dataDir.exists()) {
-                QStringList picDirs = dataDir.entryList({QStringLiteral("Picture*")}, QDir::Dirs | QDir::NoDotAndDotDot);
-                std::sort(picDirs.begin(), picDirs.end(), [](const QString &a, const QString &b) {
-                    return a.compare(b, Qt::CaseInsensitive) < 0;
-                });
-                for (const QString &pd : picDirs) {
-                    col.scanDirectory(dataDir.filePath(pd), cancelFlag);
-                    if (cancelFlag.load())
-                        break;
-                }
+    } else if (scannerKey == QLatin1String("renpy")) {
+        ScanCollector col{root, rootCanon, profile.kind, false, false, webpOk, {}, result};
+        col.scanDirectory(root.filePath(QStringLiteral("game/images")), cancelFlag);
+        col.scanDirectory(root.filePath(QStringLiteral("game/gui")), cancelFlag);
+        if (result.items.isEmpty() && !result.cancelled) {
+            const QDir gameSub(root.filePath(QStringLiteral("game")));
+            if (gameSub.exists() && !gameSub.entryList({QStringLiteral("*.rpa")}, QDir::Files).isEmpty()) {
+                result.warnings.append(
+                    QStringLiteral("Only .rpa archives detected in game/; loose images under game/images/ or game/gui/ are required."));
             }
-            col.scanDirectory(root.filePath(QStringLiteral("Picture")), cancelFlag);
-            if (result.items.isEmpty() && !result.cancelled) {
-                const bool hasWolfArchive = !root.entryList({QStringLiteral("*.wolf")}, QDir::Files).isEmpty()
-                                            || (dataDir.exists() && !dataDir.entryList({QStringLiteral("*.wolf")}, QDir::Files).isEmpty());
-                if (hasWolfArchive) {
-                    result.warnings.append(
-                        QStringLiteral("Only packed .wolf archives found; loose images under Data/Picture*/ are required."));
-                }
+        }
+    } else if (scannerKey == QLatin1String("tyrano")) {
+        ScanCollector col{root, rootCanon, profile.kind, false, false, webpOk, {}, result};
+        col.scanDirectory(root.filePath(QStringLiteral("data/bgimage")), cancelFlag);
+        col.scanDirectory(root.filePath(QStringLiteral("data/fgimage")), cancelFlag);
+        col.scanDirectory(root.filePath(QStringLiteral("data/image")), cancelFlag);
+    } else if (scannerKey == QLatin1String("wolf-rpg")) {
+        ScanCollector col{root, rootCanon, profile.kind, false, true, webpOk, {}, result};
+        const QDir dataDir(root.filePath(QStringLiteral("Data")));
+        if (dataDir.exists()) {
+            QStringList picDirs = dataDir.entryList({QStringLiteral("Picture*")}, QDir::Dirs | QDir::NoDotAndDotDot);
+            std::sort(picDirs.begin(), picDirs.end(), [](const QString &a, const QString &b) {
+                return a.compare(b, Qt::CaseInsensitive) < 0;
+            });
+            for (const QString &pd : picDirs) {
+                col.scanDirectory(dataDir.filePath(pd), cancelFlag);
+                if (cancelFlag.load())
+                    break;
             }
-            break;
         }
-        default: {
-            ScanCollector col{root, rootCanon, profile.kind, false, true, webpOk, {}, result};
-            col.scanDirectory(result.rootDir, cancelFlag);
-            break;
+        col.scanDirectory(root.filePath(QStringLiteral("Picture")), cancelFlag);
+        if (result.items.isEmpty() && !result.cancelled) {
+            const bool hasWolfArchive = !root.entryList({QStringLiteral("*.wolf")}, QDir::Files).isEmpty()
+                                        || (dataDir.exists() && !dataDir.entryList({QStringLiteral("*.wolf")}, QDir::Files).isEmpty());
+            if (hasWolfArchive) {
+                result.warnings.append(
+                    QStringLiteral("Only packed .wolf archives found; loose images under Data/Picture*/ are required."));
+            }
         }
-        }
+    } else {
+        ScanCollector col{root, rootCanon, profile.kind, false, true, webpOk, {}, result};
+        col.scanDirectory(result.rootDir, cancelFlag);
     }
 
     if (result.skippedUnsupportedFormatCount > 0) {
@@ -361,15 +350,15 @@ ImageScanResult GameImageScanner::scan(const engine::EngineProfile &profile,
                 .arg(result.skippedUnsupportedFormatCount));
     }
 
-    std::sort(result.items.begin(), result.items.end(), [kind = result.engineKind](const ScannedImageItem &a, const ScannedImageItem &b) {
+    std::sort(result.items.begin(), result.items.end(), [scannerKey](const ScannedImageItem &a, const ScannedImageItem &b) {
         if (a.likelyLogo != b.likelyLogo)
             return !a.likelyLogo && b.likelyLogo;
-        if (kind == engine::EngineKind::RpgMakerMv || kind == engine::EngineKind::RpgMakerMz) {
+        if (scannerKey == QLatin1String("rpgmaker-mv-mz")) {
             const int pa = rpgMakerSubdirPriority(a.relPath.toLower());
             const int pb = rpgMakerSubdirPriority(b.relPath.toLower());
             if (pa != pb)
                 return pa < pb;
-        } else if (kind == engine::EngineKind::UnityMono || kind == engine::EngineKind::UnityIl2Cpp) {
+        } else if (scannerKey == QLatin1String("unity")) {
             auto langOf = [](const QString &rel) -> QString {
                 const QStringList parts = rel.split(QLatin1Char('/'), Qt::SkipEmptyParts);
                 // BepInEx/Translation/<lang>/Texture/...

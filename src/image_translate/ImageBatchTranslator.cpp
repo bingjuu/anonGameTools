@@ -1,12 +1,12 @@
-#include "ImageBatchTranslator.h"
-#include "ImageBatchTranslatorInternal.h"
+#include "image_translate/ImageBatchTranslator.h"
+#include "detail/ImageBatchTranslatorInternal.h"
 
 #include "image_translate/ImageTextRenderer.h"
+#include "net/HttpTransport.h"
 
 #include <QDir>
 #include <QFile>
 #include <QMetaObject>
-#include <QNetworkAccessManager>
 #include <QScopeGuard>
 #include <QSet>
 #include <QThread>
@@ -65,6 +65,7 @@ void ImageBatchTranslator::loadCheckpointOnly(const QString &gameDir, const QStr
 
 ImageJobRecord ImageBatchTranslator::recordFor(const QString &relPath) const
 {
+    m_recordForLookups.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lk(m_stateMutex);
     const auto it = m_records.find(toUtf8Std(relPath));
     if (it != m_records.end())
@@ -298,75 +299,25 @@ void ImageBatchTranslator::startBatch(const ImageScanResult &scan,
         m_keyCursor = 0;
     }
 
-    loadCheckpointNdjson(nextNdjson);
-
-    QSet<QString> forceSet;
-    for (const QString &r : forceRelPaths)
-        forceSet.insert(r);
-
-    const int backendKey = static_cast<int>(ocrOpts.preferredBackend);
-    QVector<ScannedImageItem> pendingItems;
-    QHash<QString, QString> precomputedShaByRel;
-    int doneInit = 0;
-    int skippedLogoInit = 0;
-
-    {
-        std::lock_guard<std::mutex> lk(m_stateMutex);
-        for (const ScannedImageItem &item : scan.items) {
-            const std::string key = toUtf8Std(item.relPath);
-            if (forceSet.contains(item.relPath)) {
-                m_records.erase(key);
-                pendingItems.append(item);
-                continue;
-            }
-            const auto it = m_records.find(key);
-            if (it != m_records.end()) {
-                const ImageJobRecord &rec = it->second;
-                const bool skipLogoCompatible = (rec.skipLogos == ocrOpts.applyLogoFilter)
-                                                || (rec.status == ImageJobStatus::Translated && !rec.skipLogos && ocrOpts.applyLogoFilter);
-                const bool metaMatch = (rec.fileSize == item.fileSize
-                                        && rec.mtimeMs == item.mtimeMs
-                                        && rec.backend == backendKey
-                                        && skipLogoCompatible);
-                if (metaMatch && rec.status != ImageJobStatus::Pending && rec.status != ImageJobStatus::Failed) {
-                    const QString currentSha = !rec.sourceSha256.isEmpty() ? fileSha256Hex(item.absPath) : QString();
-                    if (!currentSha.isEmpty())
-                        precomputedShaByRel.insert(item.relPath, currentSha);
-                    bool contentMatch = !rec.sourceSha256.isEmpty() && (currentSha == rec.sourceSha256);
-                    if (contentMatch && rec.status == ImageJobStatus::Translated) {
-                        contentMatch = isSafeStagedFile(m_stagedDir, rec.stagedPngPath);
-                    }
-                    if (contentMatch) {
-                        ++doneInit;
-                        if (rec.status == ImageJobStatus::SkippedLogo)
-                            ++skippedLogoInit;
-                        continue;
-                    }
-                }
-                m_records.erase(it);
-            }
-            pendingItems.append(item);
-        }
-    }
-
     m_cancelRequested.store(false);
     m_pauseRequested.store(false);
     m_paused.store(false);
     m_totalCount.store(int(scan.items.size()));
-    m_doneCount.store(doneInit);
-    m_skippedLogoCount.store(skippedLogoInit);
+    m_doneCount.store(0);
+    m_skippedLogoCount.store(0);
     m_failedCount.store(0);
 
-    if (pendingItems.isEmpty()) {
+    if (scan.items.isEmpty()) {
         m_running.store(false);
         emitProgressNow();
         QMetaObject::invokeMethod(this, [this]() {
+            emit checkpointSynced();
             emit batchFinished(true, QString());
         }, Qt::QueuedConnection);
         return;
     }
 
-    launchBatchWorker(pendingItems, precomputedShaByRel);
+    launchBatchWorkerWithCheckpoint(scan, forceRelPaths, nextNdjson);
 }
 
 void ImageBatchTranslator::retryFailed()
@@ -406,6 +357,106 @@ void ImageBatchTranslator::emitProgressNow()
     }, Qt::QueuedConnection);
 }
 
+void ImageBatchTranslator::launchBatchWorkerWithCheckpoint(const ImageScanResult &scan,
+                                                           const QStringList &forceRelPaths,
+                                                           const QString &nextNdjson)
+{
+    m_running.store(true);
+    emitProgressNow();
+
+    QThread *t = QThread::create([this, scan, forceRelPaths, nextNdjson]() {
+        loadCheckpointNdjson(nextNdjson);
+
+        QSet<QString> forceSet;
+        for (const QString &r : forceRelPaths)
+            forceSet.insert(r);
+
+        ImageOcrOptions ocrOpts;
+        QString stagedRoot;
+        {
+            std::lock_guard<std::mutex> lk(m_stateMutex);
+            ocrOpts = m_batchOcrOpts;
+            stagedRoot = m_stagedDir;
+        }
+        const int backendKey = static_cast<int>(ocrOpts.preferredBackend);
+        QVector<ScannedImageItem> pendingItems;
+        QVector<QPair<ScannedImageItem, ImageJobRecord>> shaCheckItems;
+        QHash<QString, QString> precomputedShaByRel;
+        int doneInit = 0;
+        int skippedLogoInit = 0;
+
+        // Fast in-memory pass: immediately evict forced or metadata-mismatched checkpoint records
+        // even if cancel/pause arrives before SHA-256 content verification runs.
+        {
+            std::lock_guard<std::mutex> lk(m_stateMutex);
+            for (const ScannedImageItem &item : scan.items) {
+                const std::string key = toUtf8Std(item.relPath);
+                if (forceSet.contains(item.relPath)) {
+                    m_records.erase(key);
+                    pendingItems.append(item);
+                    continue;
+                }
+                const auto it = m_records.find(key);
+                if (it != m_records.end()) {
+                    const ImageJobRecord &rec = it->second;
+                    const bool skipLogoCompatible = (rec.skipLogos == ocrOpts.applyLogoFilter)
+                                                    || (rec.status == ImageJobStatus::Translated && !rec.skipLogos && ocrOpts.applyLogoFilter);
+                    const bool metaMatch = (rec.fileSize == item.fileSize
+                                            && rec.mtimeMs == item.mtimeMs
+                                            && rec.backend == backendKey
+                                            && skipLogoCompatible);
+                    if (metaMatch && rec.status != ImageJobStatus::Pending && rec.status != ImageJobStatus::Failed) {
+                        shaCheckItems.append({item, rec});
+                        continue;
+                    }
+                    m_records.erase(it);
+                }
+                pendingItems.append(item);
+            }
+        }
+
+        for (const auto &pair : shaCheckItems) {
+            if (m_cancelRequested.load() || m_pauseRequested.load())
+                break;
+
+            const ScannedImageItem &item = pair.first;
+            const ImageJobRecord &rec = pair.second;
+            const QString currentSha = !rec.sourceSha256.isEmpty() ? fileSha256Hex(item.absPath) : QString();
+            if (!currentSha.isEmpty())
+                precomputedShaByRel.insert(item.relPath, currentSha);
+            bool contentMatch = !rec.sourceSha256.isEmpty() && (currentSha == rec.sourceSha256);
+            if (contentMatch && rec.status == ImageJobStatus::Translated) {
+                contentMatch = isSafeStagedFile(stagedRoot, rec.stagedPngPath);
+            }
+            if (contentMatch) {
+                ++doneInit;
+                if (rec.status == ImageJobStatus::SkippedLogo)
+                    ++skippedLogoInit;
+                continue;
+            }
+            {
+                std::lock_guard<std::mutex> lk(m_stateMutex);
+                m_records.erase(toUtf8Std(item.relPath));
+            }
+            pendingItems.append(item);
+        }
+
+        m_doneCount.store(doneInit);
+        m_skippedLogoCount.store(skippedLogoInit);
+        QMetaObject::invokeMethod(this, [this]() {
+            emit checkpointSynced();
+        }, Qt::QueuedConnection);
+        emitProgressNow();
+
+        runBatchWorkerItems(pendingItems, precomputedShaByRel);
+    });
+    {
+        std::lock_guard<std::mutex> lk(m_workerMutex);
+        m_batchThread = t;
+        m_batchThread->start();
+    }
+}
+
 void ImageBatchTranslator::launchBatchWorker(const QVector<ScannedImageItem> &pendingItems,
                                              const QHash<QString, QString> &precomputedShaByRel)
 {
@@ -413,6 +464,18 @@ void ImageBatchTranslator::launchBatchWorker(const QVector<ScannedImageItem> &pe
     emitProgressNow();
 
     QThread *t = QThread::create([this, pendingItems, precomputedShaByRel]() {
+        runBatchWorkerItems(pendingItems, precomputedShaByRel);
+    });
+    {
+        std::lock_guard<std::mutex> lk(m_workerMutex);
+        m_batchThread = t;
+        m_batchThread->start();
+    }
+}
+
+void ImageBatchTranslator::runBatchWorkerItems(const QVector<ScannedImageItem> &pendingItems,
+                                               const QHash<QString, QString> &precomputedShaByRel)
+{
         const QByteArray key16 = m_batchScan.rpgMakerKey16;
         const ImageOcrOptions ocrOpts = m_batchOcrOpts;
         const AppConfig cfg = m_batchCfg;
@@ -426,11 +489,11 @@ void ImageBatchTranslator::launchBatchWorker(const QVector<ScannedImageItem> &pe
             ndjsonOutPath = m_ndjsonPath;
         }
 
-        // Reuse a single worker-thread QNetworkAccessManager (Keep-Alive) and open NDJSON file across the batch.
-        QNetworkAccessManager batchNam;
+        // Reuse a single worker-thread WorkerHttpSlot (Keep-Alive) and open NDJSON file across the batch.
+        agt::net::WorkerHttpSlot batchSlot;
         QFile ndjsonFile;
         bool ndjsonNeedsLeadingNewline = false;
-        if (!ndjsonOutPath.isEmpty()) {
+        if (!pendingItems.isEmpty() && !m_cancelRequested.load() && !m_pauseRequested.load() && !ndjsonOutPath.isEmpty()) {
             std::lock_guard<std::mutex> lk(m_ndjsonMutex);
             if (prepareNdjsonAppend(ndjsonOutPath, ndjsonNeedsLeadingNewline)) {
                 ndjsonFile.setFileName(ndjsonOutPath);
@@ -450,7 +513,7 @@ void ImageBatchTranslator::launchBatchWorker(const QVector<ScannedImageItem> &pe
             if (m_cancelRequested.load() || m_pauseRequested.load())
                 break;
 
-            ImageSingleResult res = processItemInternal(item, key16, ocrOpts, cfg, preDict, m_cancelRequested, {}, &batchNam);
+            ImageSingleResult res = processItemInternal(item, key16, ocrOpts, cfg, preDict, m_cancelRequested, {}, &batchSlot);
             if (m_cancelRequested.load() || m_pauseRequested.load())
                 break;
 
@@ -537,12 +600,6 @@ void ImageBatchTranslator::launchBatchWorker(const QVector<ScannedImageItem> &pe
         QMetaObject::invokeMethod(this, [this, ok, err]() {
             emit batchFinished(ok, err);
         }, Qt::QueuedConnection);
-    });
-    {
-        std::lock_guard<std::mutex> lk(m_workerMutex);
-        m_batchThread = t;
-        m_batchThread->start();
-    }
 }
 
 } // namespace imgtr

@@ -1,4 +1,4 @@
-#include "ImageLogoFilter.h"
+#include "image_translate/ImageLogoFilter.h"
 
 #include <QFileInfo>
 #include <QStringList>

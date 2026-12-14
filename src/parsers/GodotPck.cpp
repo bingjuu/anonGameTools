@@ -1,10 +1,10 @@
-#include "GodotPck.h"
+#include "parsers/GodotPck.h"
+#include "foundation/SafeFs.h"
 
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include <QSaveFile>
 
 #include <algorithm>
 #include <cstring>
@@ -68,7 +68,7 @@ uint32_t pad4Len(uint32_t n)
     return (n + 3u) & ~3u;
 }
 
-bool writeAll(QIODevice &dev, const char *data, qint64 len)
+bool writeAll(agt::fs::AtomicTempFile &dev, const char *data, qint64 len)
 {
     qint64 written = 0;
     while (written < len) {
@@ -79,7 +79,7 @@ bool writeAll(QIODevice &dev, const char *data, qint64 len)
     return true;
 }
 
-bool writeZeros(QIODevice &dev, uint64_t count)
+bool writeZeros(agt::fs::AtomicTempFile &dev, uint64_t count)
 {
     static const char kZeroBuf[4096] = {};
     while (count > 0) {
@@ -90,7 +90,7 @@ bool writeZeros(QIODevice &dev, uint64_t count)
     return true;
 }
 
-bool streamCopy(QFile &src, uint64_t srcOffset, uint64_t byteCount, QIODevice &dst, const std::atomic<bool> &cancelFlag, bool *cancelledOut = nullptr)
+bool streamCopy(QFile &src, uint64_t srcOffset, uint64_t byteCount, agt::fs::AtomicTempFile &dst, const std::atomic<bool> &cancelFlag, bool *cancelledOut = nullptr)
 {
     if (byteCount == 0) return true;
     if (!src.seek(qint64(srcOffset))) return false;
@@ -471,8 +471,8 @@ PckStatus GodotPck::rebuildWithReplacements(const QString &srcPckPath,
         return PckStatus::IoError;
     }
 
-    QSaveFile out(destPckPath);
-    if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    agt::fs::AtomicTempFile out(destPckPath);
+    if (!out.open()) {
         if (errorOut) *errorOut = QStringLiteral("Failed to open destination PCK: %1").arg(out.errorString());
         return PckStatus::IoError;
     }
@@ -702,7 +702,7 @@ PckStatus GodotPck::rebuildWithReplacements(const QString &srcPckPath,
         }
     }
 
-    // Close source file BEFORE QSaveFile::commit() so in-place rename succeeds on Windows!
+    // Close source file BEFORE AtomicTempFile::commit() so in-place rename succeeds on Windows!
     srcFile.close();
 
     if (!out.commit()) {

@@ -1,5 +1,5 @@
-#include "ImageBatchTranslator.h"
-#include "ImageBatchTranslatorInternal.h"
+#include "image_translate/ImageBatchTranslator.h"
+#include "detail/ImageBatchTranslatorInternal.h"
 
 #include "image_translate/ImageLogoFilter.h"
 #include "image_translate/ImageOcrEngine.h"
@@ -31,7 +31,7 @@ ImageSingleResult ImageBatchTranslator::processItemInternal(const ScannedImageIt
                                                             const std::shared_ptr<const MToolDictionary> &preDict,
                                                             const std::atomic<bool> &cancelFlag,
                                                             const InpaintOptions &inpaintOpts,
-                                                            QNetworkAccessManager *sharedNam)
+                                                            agt::net::WorkerHttpSlot *sharedSlot)
 {
     ImageSingleResult res;
 
@@ -113,7 +113,7 @@ ImageSingleResult ImageBatchTranslator::processItemInternal(const ScannedImageIt
 
     if (!toTranslate.isEmpty()) {
         std::unordered_map<std::string, std::string> trMap;
-        if (!translateTextsBatch(toTranslate, cfg, preDict, trMap, cancelFlag, &err, sharedNam)) {
+        if (!translateTextsBatch(toTranslate, cfg, preDict, trMap, cancelFlag, &err, sharedSlot)) {
             res.status = ImageJobStatus::Failed;
             res.error = err;
             res.detail = err;

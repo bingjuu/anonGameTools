@@ -4,8 +4,8 @@
 #include <QString>
 #include <QVector>
 #include <atomic>
-#include "ImageInpainter.h"
-#include "ImageTranslateTypes.h"
+#include "image_translate/ImageInpainter.h"
+#include "image_translate/ImageTranslateTypes.h"
 
 namespace imgtr {
 

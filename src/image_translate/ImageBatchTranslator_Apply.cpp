@@ -1,13 +1,13 @@
-#include "ImageBatchTranslator.h"
-#include "ImageBatchTranslatorInternal.h"
+#include "image_translate/ImageBatchTranslator.h"
+#include "detail/ImageBatchTranslatorInternal.h"
 
-#include "Deployment.h"
+#include "foundation/BackupStore.h"
 #include "image_translate/RpgMakerCrypto.h"
 
 #include <QDir>
+#include "foundation/SafeFs.h"
 #include <QFile>
 #include <QFileInfo>
-#include <QSaveFile>
 #include <QScopeGuard>
 
 namespace imgtr {
@@ -65,14 +65,13 @@ bool ImageBatchTranslator::saveStagedPng(const QString &stagedRoot,
         return false;
     }
 
-    QSaveFile sf(outPath);
-    if (!sf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        if (errorOut) *errorOut = sf.errorString();
+    agt::fs::AtomicTempFile sf(outPath);
+    if (!sf.open(errorOut)) {
         return false;
     }
-    if (!image.save(&sf, "PNG") || !sf.commit()) {
+    if (!image.save(sf.device(), "PNG") || !sf.commit(errorOut)) {
         sf.cancelWriting();
-        if (errorOut) *errorOut = sf.errorString();
+        if (errorOut && errorOut->isEmpty()) *errorOut = sf.errorString();
         return false;
     }
     return true;
@@ -149,12 +148,12 @@ bool ImageBatchTranslator::applyStagedToGame(const QString &gameDir,
     if (pending.isEmpty())
         return true;
 
-    if (!deployment::backupPaths(gameDir, targetPaths, errorOut))
+    if (!agt::backup::backupPaths(gameDir, targetPaths, errorOut))
         return false;
 
     int applied = 0;
     const auto finalizeGuard = qScopeGuard([&]() {
-        deployment::finishRestorePoint(gameDir,
+        agt::backup::finishRestorePoint(gameDir,
                                        QStringLiteral("图片翻译写回"),
                                        QStringLiteral("Image translation apply"));
         if (appliedCountOut)
@@ -209,28 +208,20 @@ bool ImageBatchTranslator::applyStagedToGame(const QString &gameDir,
                 if (errorOut) *errorOut = QStringLiteral("Failed to decode staged PNG for %1").arg(pw.item.relPath);
                 return false;
             }
-            QSaveFile sf(pw.item.absPath);
-            if (!sf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-                if (errorOut) *errorOut = sf.errorString();
+            agt::fs::AtomicTempFile sf(pw.item.absPath);
+            if (!sf.open(errorOut)) {
                 return false;
             }
-            if (!img.save(&sf, fmt, quality) || !sf.commit()) {
+            if (!img.save(sf.device(), fmt, quality) || !sf.commit(errorOut)) {
                 sf.cancelWriting();
-                if (errorOut) *errorOut = sf.errorString();
+                if (errorOut && errorOut->isEmpty()) *errorOut = sf.errorString();
                 return false;
             }
             ++applied;
             continue;
         }
 
-        QSaveFile sf(pw.item.absPath);
-        if (!sf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-            if (errorOut) *errorOut = sf.errorString();
-            return false;
-        }
-        if (sf.write(outBytes) != outBytes.size() || !sf.commit()) {
-            sf.cancelWriting();
-            if (errorOut) *errorOut = sf.errorString();
+        if (!agt::fs::writeAtomic(pw.item.absPath, outBytes, errorOut)) {
             return false;
         }
         ++applied;

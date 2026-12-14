@@ -1,6 +1,6 @@
-#include "ImageOcrEngineInternal.h"
+#include "detail/ImageOcrEngineInternal.h"
 
-#include "OrtDynamicLoader.h"
+#include "image_translate/OrtDynamicLoader.h"
 
 #include <QFile>
 #include <QFileInfo>

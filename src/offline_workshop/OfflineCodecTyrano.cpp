@@ -1,8 +1,8 @@
 // Copyright 2026 anonGameTools contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "OfflineCodecHelpers.h"
-#include "Deployment.h"
+#include "detail/OfflineCodecHelpers.h"
+#include "foundation/BackupStore.h"
 #include <QDir>
 #include <QDirIterator>
 #include <QElapsedTimer>
@@ -361,15 +361,19 @@ public:
     }
     bool canHandle(const engine::EngineProfile &profile) const override
     {
-        if (profile.kind == engine::EngineKind::Tyrano) return true;
-        if (profile.kind == engine::EngineKind::Electron) {
+        const auto *desc = agt::detect::findEngineDescriptor(profile.kind);
+        if (!desc || !desc->offlineCodecKey || QLatin1String(desc->offlineCodecKey) != codecId()) {
+            return false;
+        }
+        if (QLatin1String(desc->gameDataKey) == QLatin1String("electron-asar")) {
             const QString asarPath = QDir(profile.gameDir).filePath(QStringLiteral("resources/app.asar"));
             if (QFileInfo::exists(asarPath)) {
                 QVector<AsarKsEntry> entries;
                 return readAsarKsDirectory(asarPath, entries);
             }
+            return false;
         }
-        return false;
+        return true;
     }
 
     bool extract(const engine::EngineProfile &profile,
@@ -482,21 +486,21 @@ public:
         if (pendingWrites.isEmpty()) return true;
 
         QString err;
-        if (!deployment::backupPaths(profile.gameDir, touchedPaths, &err)) {
+        if (!agt::backup::backupPaths(profile.gameDir, touchedPaths, &err)) {
             outReport.error = err;
             if (errorOut) *errorOut = err;
             return false;
         }
         for (const auto &w : pendingWrites) {
             if (!writeAtomicBytes(w.first, w.second, &err)) {
-                deployment::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回"), QStringLiteral("Offline translation apply"));
+                agt::backup::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回"), QStringLiteral("Offline translation apply"));
                 outReport.error = err;
                 if (errorOut) *errorOut = err;
                 return false;
             }
             ++outReport.filesModified;
         }
-        deployment::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回"), QStringLiteral("Offline translation apply"));
+        agt::backup::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回"), QStringLiteral("Offline translation apply"));
         return true;
     }
 };

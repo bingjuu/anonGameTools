@@ -1,4 +1,4 @@
-#include "RpgMakerCrypto.h"
+#include "image_translate/RpgMakerCrypto.h"
 
 #include <QBuffer>
 #include <QDir>

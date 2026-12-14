@@ -1,7 +1,7 @@
 // Copyright 2026 anonGameTools contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "RubyMarshalInternal.h"
+#include "detail/RubyMarshalInternal.h"
 
 #include <cmath>
 #include <cstdlib>

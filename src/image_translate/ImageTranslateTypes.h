@@ -5,7 +5,7 @@
 #include <QString>
 #include <QVector>
 #include <cstdint>
-#include "ConfigManager.h"
+#include "foundation/ConfigManager.h"
 
 namespace imgtr {
 

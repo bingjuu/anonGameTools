@@ -1,23 +1,19 @@
-#include "ImageOcrEngineInternal.h"
+#include "detail/ImageOcrEngineInternal.h"
 
-#include "LlmApi.h"
-#include "LocalModelServer.h"
-#include "TranslationServer.h"
+#include "llm/LlmApi.h"
+#include "llm/EndpointPolicy.h"
+#include "net/BackendSlotPool.h"
+#include "net/HttpTransport.h"
+#include "net/ResiliencePolicy.h"
 
 #include <QBuffer>
-#include <QCoreApplication>
-#include <QEventLoop>
+#include <QDateTime>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QNetworkAccessManager>
 #include <QNetworkReply>
-#include <QNetworkRequest>
 #include <QRegularExpression>
-#include <QThread>
-#include <QTimer>
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <memory>
 
@@ -135,29 +131,32 @@ bool ocr_detail::recognizeVlm(const QImage &srcImage,
     llm::ApiFormat format = llm::ApiFormat::Chat;
     QString baseUrl;
     QString modelName;
-    QString apiKey;
+    QStringList apiKeys;
+    const bool isBuiltInLocal = (backend == OcrBackendKind::LocalVlm);
 
-    if (backend == OcrBackendKind::LocalVlm) {
+    if (isBuiltInLocal) {
         format = llm::ApiFormat::Chat;
         baseUrl = opts.localVlmBaseUrl.trimmed();
         if (baseUrl.isEmpty())
-            baseUrl = QStringLiteral("http://127.0.0.1:%1").arg(LocalModelServer::defaultVlmPort(opts.llmConfig));
+            baseUrl = QStringLiteral("http://127.0.0.1:%1").arg(agt::llm_policy::defaultVlmPort(opts.llmConfig));
         modelName = opts.localVlmModelAlias.trimmed();
         if (modelName.isEmpty())
             modelName = QStringLiteral("paddleocr-vl-1.5");
-        apiKey = opts.localVlmApiKey.trimmed();
+        const QString lk = opts.localVlmApiKey.trimmed();
+        if (!lk.isEmpty()) apiKeys.append(lk);
     } else {
         format = llm::formatFromKey(opts.llmConfig.api_format);
         baseUrl = opts.llmConfig.api_address.trimmed();
         modelName = opts.llmConfig.model_name.trimmed();
-        const QStringList keys = opts.llmConfig.api_key.split(QLatin1Char(','), Qt::SkipEmptyParts);
-        if (!keys.isEmpty())
-            apiKey = keys.first().trimmed();
+        for (const QString &part : opts.llmConfig.api_key.split(QLatin1Char(','), Qt::SkipEmptyParts)) {
+            const QString trimmed = part.trimmed();
+            if (!trimmed.isEmpty()) apiKeys.append(trimmed);
+        }
         if (baseUrl.isEmpty()) {
             out.error = QStringLiteral("Cloud VLM API address is empty");
             return false;
         }
-        if (apiKey.isEmpty() && !TranslationServer::isLoopbackUrl(baseUrl)) {
+        if (apiKeys.isEmpty() && !agt::llm_policy::isLoopbackHostUrl(baseUrl)) {
             out.error = QStringLiteral("Cloud VLM API key is empty");
             return false;
         }
@@ -177,64 +176,142 @@ bool ocr_detail::recognizeVlm(const QImage &srcImage,
         format, modelName, vlmOcrSystemPrompt(), messages, {}, 0.1, false);
     const QByteArray payload = QJsonDocument(body).toJson(QJsonDocument::Compact);
 
-    // Request-scoped QNetworkAccessManager on the worker thread (AGENTS.md Rule 6: reply destroyed before manager).
-    QNetworkAccessManager http;
-    QNetworkRequest req(llm::endpointUrl(format, baseUrl, modelName, false));
-    llm::applyAuth(format, req, apiKey);
-    const int timeoutMs = opts.llmConfig.timeout_ms > 0 ? opts.llmConfig.timeout_ms : 60000;
-    req.setTransferTimeout(std::chrono::milliseconds(timeoutMs));
+    const QUrl targetUrl = llm::endpointUrl(format, baseUrl, modelName, false);
+    const bool isLoopback = isBuiltInLocal || agt::net::HttpTransport::isLoopbackUrl(baseUrl);
+    const QString epHealthKey = agt::net::EndpointHealthGuard::endpointKeyFromUrl(targetUrl);
+    const QString slotKey = agt::net::BackendSlotPool::makeEndpointKey(baseUrl, modelName);
 
-    const std::unique_ptr<QNetworkReply> reply(http.post(req, payload));
-    QEventLoop loop;
-    QTimer cancelWatch;
-    cancelWatch.setInterval(25);
-    bool cancelled = false;
-    QObject::connect(reply.get(), &QNetworkReply::finished, &loop, &QEventLoop::quit);
-    QObject::connect(&cancelWatch, &QTimer::timeout, &loop, [&]() {
-        if (cancelFlag.load()) {
-            cancelled = true;
-            reply->abort();
-        }
-    });
-    cancelWatch.start();
-    if (!reply->isFinished()) {
-        const auto *app = QCoreApplication::instance();
-        const bool onGuiThread = app && (QThread::currentThread() == app->thread());
-        loop.exec(onGuiThread ? QEventLoop::ExcludeUserInputEvents : QEventLoop::AllEvents);
-    }
-    cancelWatch.stop();
-
-    if (cancelled || cancelFlag.load()) {
+    const int totalSlots = isBuiltInLocal
+        ? std::clamp(opts.llmConfig.max_concurrency, 2, 16)
+        : std::clamp(opts.llmConfig.max_concurrency, 2, 32);
+    auto slotPermit = agt::net::BackendSlotPool::globalInstance().acquire(
+        slotKey, agt::net::Lane::BatchOffline, totalSlots, /*reservedInteractive=*/1, &cancelFlag);
+    if (!slotPermit) {
         out.error = QStringLiteral("Cancelled");
         return false;
     }
 
-    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-    const QByteArray respBytes = reply->readAll();
-    if (reply->error() != QNetworkReply::NoError || (status != 0 && (status < 200 || status >= 300))) {
-        if (llm::isVisionUnsupported(status, respBytes)) {
-            out.error = QStringLiteral("Selected model rejected image input (HTTP %1: vision unsupported).").arg(status);
-        } else {
-            out.error = QStringLiteral("VLM OCR HTTP %1: %2")
-                            .arg(status)
-                            .arg(reply->errorString());
+    const int timeoutMs = std::clamp(opts.llmConfig.timeout_ms > 0 ? opts.llmConfig.timeout_ms : 60000, 1000, 120000);
+    const int maxRetries = std::clamp(opts.llmConfig.max_retries, 0, 3);
+    agt::net::BackoffConfig bcfg;
+    bcfg.baseDelayMs = 400;
+    bcfg.maxDelayMs = 15000;
+    bcfg.maxRetries = maxRetries;
+    bcfg.totalBudgetMs = static_cast<qint64>(timeoutMs) * static_cast<qint64>(maxRetries + 1) + 15000;
+    agt::net::BackoffEngine backoff(bcfg);
+
+    int keyOffset = 0;
+    const int maxKeySwitches = std::max(0, int(apiKeys.size()) - 1);
+
+    // Worker-scoped HttpTransport slot (AGENTS.md Rule 6: reply destroyed before slot/manager).
+    agt::net::WorkerHttpSlot httpSlot;
+
+    for (;;) {
+        if (cancelFlag.load()) {
+            out.error = QStringLiteral("Cancelled");
+            return false;
         }
-        return false;
-    }
+        const qint64 remainBudget = backoff.remainingBudgetMs();
+        if (bcfg.totalBudgetMs > 0 && remainBudget <= 0) {
+            out.error = QStringLiteral("VLM OCR request budget exhausted");
+            return false;
+        }
+        const QString activeKey = apiKeys.isEmpty() ? QString() : apiKeys.at(keyOffset % apiKeys.size());
+        const bool hasMoreKeys = (keyOffset < maxKeySwitches);
 
-    const llm::Result parsed = llm::parse(format, respBytes);
-    if (!parsed.ok) {
-        out.error = QStringLiteral("VLM OCR returned unrecognized response envelope");
-        return false;
-    }
+        agt::net::HttpTransport::RequestSpec spec;
+        spec.url = targetUrl;
+        spec.body = payload;
+        spec.apiFormat = format;
+        spec.apiKey = activeKey;
+        spec.timeoutMs = (bcfg.totalBudgetMs > 0)
+            ? static_cast<int>(std::min<qint64>(timeoutMs, std::max<qint64>(100, remainBudget)))
+            : timeoutMs;
+        spec.idleGraceMs = 2000;
+        spec.streamSse = false;
+        spec.forceNoProxy = isLoopback;
+        spec.proxyConfig = &opts.llmConfig;
 
-    if (!ImageOcrEngine::parseVlmOcrJson(parsed.text, srcImage.size(), out.blocks)) {
-        out.error = QStringLiteral("Malformed VLM OCR JSON output");
-        return false;
-    }
+        const agt::net::HttpTransport::Response resp =
+            agt::net::HttpTransport::executeSyncPost(&httpSlot, spec, &cancelFlag);
 
-    out.ok = true;
-    return true;
+        if (resp.cancelled || cancelFlag.load()) {
+            out.error = QStringLiteral("Cancelled");
+            return false;
+        }
+
+        bool parseOk = false;
+        if (!resp.timedOut && resp.qtNetError == int(QNetworkReply::NoError)
+            && resp.httpStatus >= 200 && resp.httpStatus < 300) {
+            const llm::Result parsed = llm::parse(format, resp.body);
+            if (!parsed.ok) {
+                out.error = QStringLiteral("VLM OCR returned unrecognized response envelope");
+            } else if (!ImageOcrEngine::parseVlmOcrJson(parsed.text, srcImage.size(), out.blocks)) {
+                out.error = QStringLiteral("Malformed VLM OCR JSON output");
+            } else {
+                parseOk = true;
+            }
+        } else {
+            if (llm::isVisionUnsupported(resp.httpStatus, resp.body)) {
+                out.error = QStringLiteral("Selected model rejected image input (HTTP %1: vision unsupported).").arg(resp.httpStatus);
+                return false;
+            }
+            out.error = resp.timedOut
+                ? QStringLiteral("VLM OCR request timed out")
+                : QStringLiteral("VLM OCR HTTP %1: %2").arg(resp.httpStatus).arg(resp.errorString);
+        }
+
+        const agt::net::AttemptOutcome outcome = agt::net::classifyHttpOutcome(
+            resp.httpStatus,
+            resp.qtNetError,
+            resp.timedOut,
+            parseOk,
+            isBuiltInLocal,
+            isLoopback,
+            hasMoreKeys,
+            resp.retryAfterHeader,
+            QDateTime::currentMSecsSinceEpoch(),
+            resp.cancelled,
+            false);
+
+        if (outcome.decision == agt::net::RetryDecision::Succeed) {
+            agt::net::EndpointHealthGuard::globalInstance().recordSuccess(epHealthKey);
+            out.ok = true;
+            return true;
+        }
+        if (outcome.decision == agt::net::RetryDecision::SwitchKey && hasMoreKeys) {
+            if (bcfg.totalBudgetMs > 0 && backoff.remainingBudgetMs() <= 0) {
+                out.error = QStringLiteral("VLM OCR request budget exhausted");
+                return false;
+            }
+            ++keyOffset;
+            continue;
+        }
+        if (outcome.decision == agt::net::RetryDecision::Stop) {
+            return false;
+        }
+
+        const bool isTransportTransient =
+            (outcome.kind == agt::net::HttpFailureKind::TransientHttp
+             || outcome.kind == agt::net::HttpFailureKind::Timeout
+             || outcome.kind == agt::net::HttpFailureKind::NetworkReset);
+        if (isTransportTransient) {
+            auto &health = agt::net::EndpointHealthGuard::globalInstance();
+            health.recordTransientFailure(epHealthKey);
+            if (health.shouldShortCircuitExtraRetries(epHealthKey)) {
+                return false;
+            }
+        }
+
+        const qint64 delayMs = backoff.nextDelayMs(outcome.recommendedDelayMs);
+        if (delayMs < 0) {
+            return false;
+        }
+        if (!agt::net::BackoffEngine::sleepInterruptible(delayMs, cancelFlag)) {
+            out.error = QStringLiteral("Cancelled");
+            return false;
+        }
+    }
 }
 
 bool ImageOcrEngine::parseVlmOcrJson(const QString &rawText,

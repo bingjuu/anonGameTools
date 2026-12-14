@@ -1,8 +1,8 @@
 // Copyright 2026 anonGameTools contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "OfflineCodecHelpers.h"
-#include "Deployment.h"
+#include "detail/OfflineCodecHelpers.h"
+#include "foundation/BackupStore.h"
 #include <QDir>
 #include <QDirIterator>
 #include <QElapsedTimer>
@@ -324,7 +324,7 @@ public:
     }
     bool canHandle(const engine::EngineProfile &profile) const override
     {
-        return profile.kind == engine::EngineKind::PixelGameMakerMv
+        return matchesOfflineCodec(profile, codecId())
                && QFileInfo::exists(QDir(profile.gameDir).filePath(QStringLiteral("Resources/data/project.json")));
     }
 
@@ -386,7 +386,7 @@ public:
         if (replaced == 0) return true;
 
         const QString projPath = QDir(profile.gameDir).filePath(relPath);
-        if (!deployment::backupPaths(profile.gameDir, {projPath}, &err)) {
+        if (!agt::backup::backupPaths(profile.gameDir, {projPath}, &err)) {
             outReport.error = err;
             if (errorOut) *errorOut = err;
             return false;
@@ -398,13 +398,13 @@ public:
             outBytes = pgmmv_crypto::encryptEncPayload(outBytes, baseKey);
         }
         if (!writeAtomicBytes(projPath, outBytes, &err)) {
-            deployment::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回"), QStringLiteral("Offline translation apply"));
+            agt::backup::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回"), QStringLiteral("Offline translation apply"));
             outReport.error = err;
             if (errorOut) *errorOut = err;
             return false;
         }
 
-        deployment::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回"), QStringLiteral("Offline translation apply"));
+        agt::backup::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回"), QStringLiteral("Offline translation apply"));
         outReport.filesModified = 1;
         outReport.entriesReplaced = replaced;
         return true;

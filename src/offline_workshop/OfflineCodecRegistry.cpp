@@ -1,7 +1,7 @@
 // Copyright 2026 anonGameTools contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "OfflineCodecHelpers.h"
+#include "detail/OfflineCodecHelpers.h"
 
 namespace workshop {
 

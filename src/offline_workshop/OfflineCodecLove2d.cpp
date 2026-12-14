@@ -1,9 +1,9 @@
 // Copyright 2026 anonGameTools contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "OfflineCodecHelpers.h"
-#include "Deployment.h"
-#include "OfflineSimpleZip.h"
+#include "detail/OfflineCodecHelpers.h"
+#include "foundation/BackupStore.h"
+#include "foundation/ArchiveUtil.h"
 #include <QDir>
 #include <QDirIterator>
 #include <QElapsedTimer>
@@ -146,7 +146,7 @@ public:
     }
     bool canHandle(const engine::EngineProfile &profile) const override
     {
-        return profile.kind == engine::EngineKind::LoveLua && !profile.gameDir.isEmpty();
+        return matchesOfflineCodec(profile, codecId()) && !profile.gameDir.isEmpty();
     }
 
     bool extract(const engine::EngineProfile &profile,
@@ -190,12 +190,12 @@ public:
         // 2. Standalone .love ZIP archive
         const QString lovePath = findStandaloneLoveZip(profile.gameDir);
         if (!lovePath.isEmpty()) {
-            SimpleZipArchive zip;
-            if (zip.open(lovePath)) {
+            agt::archive::ZipReader zip;
+            if (zip.openFile(lovePath)) {
                 out.supportsDirectApply = true;
                 for (const auto &e : zip.entries()) {
                     if (cancelFlag.load()) return false;
-                    if (!isLoveTargetRelPath(e.name)) continue;
+                    if (e.isDirectory || !isLoveTargetRelPath(e.name)) continue;
                     QByteArray raw;
                     if (!zip.readEntry(e, raw)) continue;
                     int rep = 0, skip = 0;
@@ -230,11 +230,11 @@ public:
             if (!exes.contains(full)) exes.append(full);
         }
         for (const QString &exe : exes) {
-            SimpleZipArchive zip;
-            if (!zip.open(exe)) continue;
+            agt::archive::ZipReader zip;
+            if (!zip.openFile(exe)) continue;
             for (const auto &e : zip.entries()) {
                 if (cancelFlag.load()) return false;
-                if (!isLoveTargetRelPath(e.name)) continue;
+                if (e.isDirectory || !isLoveTargetRelPath(e.name)) continue;
                 QByteArray raw;
                 if (!zip.readEntry(e, raw)) continue;
                 int rep = 0, skip = 0;
@@ -304,21 +304,21 @@ public:
             if (pending.isEmpty()) return true;
 
             QString err;
-            if (!deployment::backupPaths(profile.gameDir, touched, &err)) {
+            if (!agt::backup::backupPaths(profile.gameDir, touched, &err)) {
                 outReport.error = err;
                 if (errorOut) *errorOut = err;
                 return false;
             }
             for (const auto &w : pending) {
                 if (!writeAtomicBytes(w.first, w.second, &err)) {
-                    deployment::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回 (LÖVE)"), QStringLiteral("Offline translation apply (LÖVE)"));
+                    agt::backup::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回 (LÖVE)"), QStringLiteral("Offline translation apply (LÖVE)"));
                     outReport.error = err;
                     if (errorOut) *errorOut = err;
                     return false;
                 }
                 ++outReport.filesModified;
             }
-            deployment::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回 (LÖVE)"), QStringLiteral("Offline translation apply (LÖVE)"));
+            agt::backup::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回 (LÖVE)"), QStringLiteral("Offline translation apply (LÖVE)"));
             return true;
         }
 
@@ -330,55 +330,58 @@ public:
             return false;
         }
 
-        SimpleZipArchive zip;
-        if (!zip.open(lovePath)) {
-            outReport.error = QStringLiteral("Failed opening .love archive");
-            if (errorOut) *errorOut = outReport.error;
-            return false;
-        }
         QHash<QString, QByteArray> replacements;
-        for (const auto &e : zip.entries()) {
-            if (cancelFlag.load()) {
-                outReport.error = QStringLiteral("Cancelled");
+        {
+            agt::archive::ZipReader zip;
+            QString openErr;
+            if (!zip.openFile(lovePath, &openErr)) {
+                outReport.error = openErr.isEmpty() ? QStringLiteral("Failed opening .love archive") : openErr;
                 if (errorOut) *errorOut = outReport.error;
                 return false;
             }
-            if (!isLoveTargetRelPath(e.name)) continue;
-            QByteArray raw;
-            if (!zip.readEntry(e, raw)) continue;
-            int rep = 0, skip = 0;
-            QByteArray mutated;
-            if (e.name.endsWith(QStringLiteral(".json"), Qt::CaseInsensitive)) {
-                bool hadBom = false;
-                const QByteArray clean = stripUtf8Bom(raw, &hadBom);
-                OJson doc = OJson::parse(clean.constData(), clean.constData() + clean.size(), nullptr, false);
-                if (!doc.is_discarded()) {
-                    processGodotJsonNode(doc, QStringLiteral("json"), e.name, nullptr, &dict, rep, skip);
-                    if (rep > 0) {
-                        if (hadBom) mutated.append("\xEF\xBB\xBF", 3);
-                        const std::string dumped = doc.dump(2);
-                        mutated.append(dumped.data(), int(dumped.size()));
-                    }
+            for (const auto &e : zip.entries()) {
+                if (cancelFlag.load()) {
+                    outReport.error = QStringLiteral("Cancelled");
+                    if (errorOut) *errorOut = outReport.error;
+                    return false;
                 }
-            } else {
-                processLoveLuaFile(raw, e.name, nullptr, &dict, &mutated, rep, skip);
+                if (e.isDirectory || !isLoveTargetRelPath(e.name)) continue;
+                QByteArray raw;
+                if (!zip.readEntry(e, raw)) continue;
+                int rep = 0, skip = 0;
+                QByteArray mutated;
+                if (e.name.endsWith(QStringLiteral(".json"), Qt::CaseInsensitive)) {
+                    bool hadBom = false;
+                    const QByteArray clean = stripUtf8Bom(raw, &hadBom);
+                    OJson doc = OJson::parse(clean.constData(), clean.constData() + clean.size(), nullptr, false);
+                    if (!doc.is_discarded()) {
+                        processGodotJsonNode(doc, QStringLiteral("json"), e.name, nullptr, &dict, rep, skip);
+                        if (rep > 0) {
+                            if (hadBom) mutated.append("\xEF\xBB\xBF", 3);
+                            const std::string dumped = doc.dump(2);
+                            mutated.append(dumped.data(), int(dumped.size()));
+                        }
+                    }
+                } else {
+                    processLoveLuaFile(raw, e.name, nullptr, &dict, &mutated, rep, skip);
+                }
+                outReport.entriesSkipped += skip;
+                if (rep > 0 && !mutated.isEmpty()) {
+                    replacements.insert(e.name, std::move(mutated));
+                    outReport.entriesReplaced += rep;
+                }
             }
-            outReport.entriesSkipped += skip;
-            if (rep > 0 && !mutated.isEmpty()) {
-                replacements.insert(e.name, std::move(mutated));
-                outReport.entriesReplaced += rep;
-            }
-        }
+        } // Close ZipReader handle on lovePath BEFORE backup & atomic rebuild
         if (replacements.isEmpty()) return true;
 
         QString err;
-        if (!deployment::backupPaths(profile.gameDir, {lovePath}, &err)) {
+        if (!agt::backup::backupPaths(profile.gameDir, {lovePath}, &err)) {
             outReport.error = err;
             if (errorOut) *errorOut = err;
             return false;
         }
-        const bool ok = zip.rebuildWithReplacements(lovePath, replacements, &err);
-        deployment::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回 (LÖVE)"), QStringLiteral("Offline translation apply (LÖVE)"));
+        const bool ok = agt::archive::rebuildWithReplacements(lovePath, replacements, &err);
+        agt::backup::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回 (LÖVE)"), QStringLiteral("Offline translation apply (LÖVE)"));
         if (!ok) {
             outReport.error = err;
             if (errorOut) *errorOut = err;

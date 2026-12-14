@@ -1,14 +1,14 @@
 // Copyright 2026 anonGameTools contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "OfflineCodecHelpers.h"
+#include "detail/OfflineCodecHelpers.h"
+#include "foundation/SafeFs.h"
 
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
 #include <QRegularExpression>
-#include <QSaveFile>
 
 namespace workshop {
 namespace detail {
@@ -48,26 +48,7 @@ bool readAllBytes(const QString &path, QByteArray &out, QString *errOut)
 
 bool writeAtomicBytes(const QString &path, const QByteArray &bytes, QString *errOut)
 {
-    const QFileInfo fi(path);
-    if (!QDir().mkpath(fi.absolutePath())) {
-        if (errOut) *errOut = QStringLiteral("Failed to create directory: %1").arg(fi.absolutePath());
-        return false;
-    }
-    QSaveFile sf(path);
-    if (!sf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        if (errOut) *errOut = QStringLiteral("Failed to open %1 for write: %2").arg(path, sf.errorString());
-        return false;
-    }
-    if (!bytes.isEmpty() && sf.write(bytes) != bytes.size()) {
-        sf.cancelWriting();
-        if (errOut) *errOut = QStringLiteral("Short write to %1: %2").arg(path, sf.errorString());
-        return false;
-    }
-    if (!sf.commit()) {
-        if (errOut) *errOut = QStringLiteral("Failed to commit %1: %2").arg(path, sf.errorString());
-        return false;
-    }
-    return true;
+    return agt::fs::writeAtomic(path, bytes, errOut);
 }
 
 QByteArray stripUtf8Bom(const QByteArray &raw, bool *hadBom)

@@ -1,7 +1,7 @@
-#include "ImageOcrEngine.h"
-#include "ImageOcrEngineInternal.h"
+#include "image_translate/ImageOcrEngine.h"
+#include "detail/ImageOcrEngineInternal.h"
 
-#include "ImageLogoFilter.h"
+#include "image_translate/ImageLogoFilter.h"
 
 #include <QElapsedTimer>
 #include <algorithm>

@@ -1,10 +1,16 @@
-#include "OfflineBatchTranslator.h"
+#include "offline_workshop/OfflineBatchTranslator.h"
 
-#include "GlossaryStore.h"
-#include "LlmApi.h"
-#include "TranslationServer.h"
+#include "foundation/SafeFs.h"
+#include "llm/GlossaryStore.h"
+#include "llm/LlmApi.h"
+#include "llm/BatchPromptCodec.h"
+#include "llm/EndpointPolicy.h"
 #include "json.hpp"
+#include "net/BackendSlotPool.h"
+#include "net/HttpTransport.h"
+#include "net/ResiliencePolicy.h"
 
+#include <QDateTime>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QEventLoop>
@@ -12,15 +18,9 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QMetaObject>
-#include <QNetworkAccessManager>
-#include <QNetworkProxy>
 #include <QNetworkReply>
-#include <QNetworkRequest>
-#include <QRandomGenerator>
-#include <QSaveFile>
 #include <QStandardPaths>
 #include <QThread>
-#include <QTimer>
 
 #include <algorithm>
 #include <chrono>
@@ -290,13 +290,16 @@ void OfflineBatchTranslator::stopWorkers()
     m_running.store(false);
 }
 
-QString OfflineBatchTranslator::takeApiKey()
+QStringList OfflineBatchTranslator::snapshotKeyRing(int &startCursorOut)
 {
     std::lock_guard<std::mutex> lk(m_keyMutex);
-    if (m_keyRing.isEmpty()) return {};
-    const QString k = m_keyRing[m_keyCursor % m_keyRing.size()];
+    if (m_keyRing.isEmpty()) {
+        startCursorOut = 0;
+        return {};
+    }
+    startCursorOut = m_keyCursor % m_keyRing.size();
     ++m_keyCursor;
-    return k;
+    return m_keyRing;
 }
 
 void OfflineBatchTranslator::sleepInterruptibleMs(int ms)
@@ -324,22 +327,28 @@ void OfflineBatchTranslator::emitProgressNow()
 bool OfflineBatchTranslator::requestBatchFromLlm(const QStringList &batch,
                                                  const AppConfig &cfg,
                                                  QStringList &outTranslations,
-                                                 QString *errorOut)
+                                                 QString *errorOut,
+                                                 int maxRetriesOverride)
 {
-    const auto ep = TranslationServer::effectiveEndpoint(cfg);
-    QString key;
+    const auto ep = agt::llm_policy::effectiveEndpoint(cfg);
+    const bool isLoopback = ep.isBuiltInLocal || agt::net::HttpTransport::isLoopbackUrl(ep.apiAddress);
+
+    QStringList keys;
+    int keyCursor = 0;
     if (ep.isBuiltInLocal) {
         std::function<QString()> provider;
         {
             std::lock_guard<std::mutex> lk(m_keyMutex);
             provider = m_localApiKeyProvider;
         }
-        if (provider)
-            key = provider().trimmed();
+        if (provider) {
+            const QString lk = provider().trimmed();
+            if (!lk.isEmpty()) keys.append(lk);
+        }
     } else {
-        key = takeApiKey();
+        keys = snapshotKeyRing(keyCursor);
     }
-    if (key.isEmpty() && !ep.allowEmptyKey) {
+    if (keys.isEmpty() && !ep.allowEmptyKey) {
         if (errorOut) *errorOut = QStringLiteral("No API key configured");
         return false;
     }
@@ -352,7 +361,7 @@ bool OfflineBatchTranslator::requestBatchFromLlm(const QStringList &batch,
 
     QString system;
     const QString glossaryBlock = cfg.enable_glossary ? glossarystore::promptTermsFor(batchPayload) : QString();
-    const QJsonArray messages = TranslationServer::buildMessages(cfg, batchPayload, {}, glossaryBlock, &system);
+    const QJsonArray messages = agt::llm_batch::buildTranslationMessages(cfg, batchPayload, {}, glossaryBlock, &system);
     QJsonObject body = llm::buildBody(ep.format, ep.modelName, system, messages, {}, cfg.temperature, cfg.stream_enabled);
     if ((ep.format == llm::ApiFormat::Chat || ep.format == llm::ApiFormat::Responses)
         && (ep.isBuiltInLocal || ep.modelName.contains(QStringLiteral("galtransl"), Qt::CaseInsensitive)
@@ -361,88 +370,143 @@ bool OfflineBatchTranslator::requestBatchFromLlm(const QStringList &batch,
     }
     const QByteArray bodyBytes = QJsonDocument(body).toJson(QJsonDocument::Compact);
 
-    const int maxRetries = std::clamp(cfg.max_retries, 0, 8);
+    const QUrl targetUrl = llm::endpointUrl(ep.format, ep.apiAddress, ep.modelName, cfg.stream_enabled);
+    const QString epHealthKey = agt::net::EndpointHealthGuard::endpointKeyFromUrl(targetUrl);
+    const QString slotKey = agt::net::BackendSlotPool::makeEndpointKey(ep.apiAddress, ep.modelName);
+
+    const auto stopPred = [this]() -> bool {
+        return m_cancelRequested.load(std::memory_order_acquire)
+            || m_pauseRequested.load(std::memory_order_acquire);
+    };
+
+    // Coordinate shared backend permits (reserving at least 1 interactive slot on shared/local backends)
+    const int totalSlots = ep.isBuiltInLocal
+        ? std::clamp(cfg.max_concurrency, 2, 16)
+        : std::clamp(cfg.max_concurrency, 2, 32);
+    auto slotPermit = agt::net::BackendSlotPool::globalInstance().acquire(
+        slotKey, agt::net::Lane::BatchOffline, totalSlots, /*reservedInteractive=*/1,
+        &m_cancelRequested, stopPred);
+    if (!slotPermit) {
+        if (errorOut) *errorOut = QStringLiteral("Cancelled");
+        return false;
+    }
+
+    const int maxRetries = (maxRetriesOverride >= 0) ? maxRetriesOverride : std::clamp(cfg.max_retries, 0, 8);
     const int timeoutMs = std::clamp(cfg.timeout_ms, 1000, 120000);
+
+    agt::net::BackoffConfig bcfg;
+    bcfg.baseDelayMs = 500;
+    bcfg.maxDelayMs = 30000;
+    bcfg.maxRetries = maxRetries;
+    bcfg.totalBudgetMs = static_cast<qint64>(timeoutMs) * static_cast<qint64>(maxRetries + 1) + 30000;
+    agt::net::BackoffEngine backoff(bcfg);
+
+    int keyOffset = 0;
+    const int maxKeySwitches = std::max(0, int(keys.size()) - 1);
     QString lastErr;
 
-    for (int attempt = 0; attempt <= maxRetries; ++attempt) {
-        if (m_cancelRequested.load() || m_pauseRequested.load()) {
+    // Strict Rule 6: worker-scoped HttpTransport slot (honors configured AppConfig proxy
+    // for remote endpoints; forces NoProxy only on loopback).
+    agt::net::WorkerHttpSlot httpSlot;
+
+    for (;;) {
+        if (stopPred()) {
+            if (errorOut) *errorOut = QStringLiteral("Cancelled");
+            return false;
+        }
+        const qint64 remainBudget = backoff.remainingBudgetMs();
+        if (bcfg.totalBudgetMs > 0 && remainBudget <= 0) {
+            lastErr = QStringLiteral("Request budget exhausted");
+            break;
+        }
+
+        const QString activeKey = keys.isEmpty()
+            ? QString()
+            : keys.at((keyCursor + keyOffset) % keys.size());
+        const bool hasMoreKeys = (keyOffset < maxKeySwitches);
+
+        agt::net::HttpTransport::RequestSpec spec;
+        spec.url = targetUrl;
+        spec.body = bodyBytes;
+        spec.apiFormat = ep.format;
+        spec.apiKey = activeKey;
+        spec.timeoutMs = (bcfg.totalBudgetMs > 0)
+            ? static_cast<int>(std::min<qint64>(timeoutMs, std::max<qint64>(100, remainBudget)))
+            : timeoutMs;
+        spec.idleGraceMs = 2000;
+        spec.streamSse = cfg.stream_enabled;
+        spec.forceNoProxy = ep.isBuiltInLocal || isLoopback;
+        spec.proxyConfig = &cfg;
+
+        const agt::net::HttpTransport::Response resp =
+            agt::net::HttpTransport::executeSyncPost(&httpSlot, spec, &m_cancelRequested, stopPred);
+
+        if (resp.cancelled || stopPred()) {
             if (errorOut) *errorOut = QStringLiteral("Cancelled");
             return false;
         }
 
-        // Strict Rule 6: request-scoped stack QNetworkAccessManager with NoProxy
-        llm::SseAccumulator stream(ep.format);
-        QNetworkAccessManager http;
-        http.setProxy(QNetworkProxy::NoProxy);
-
-        QNetworkRequest request(llm::endpointUrl(ep.format, ep.apiAddress, ep.modelName, cfg.stream_enabled));
-        llm::applyAuth(ep.format, request, key);
-        request.setTransferTimeout(std::chrono::milliseconds(timeoutMs));
-
-        const std::unique_ptr<QNetworkReply> reply(http.post(request, bodyBytes));
-        QObject::connect(reply.get(), &QNetworkReply::metaDataChanged, [&stream, r = reply.get()]() {
-            stream.setEventStream(r->header(QNetworkRequest::ContentTypeHeader).toString()
-                                      .contains(QStringLiteral("text/event-stream"), Qt::CaseInsensitive));
-        });
-
-        QElapsedTimer idle;
-        idle.start();
-        bool timedOut = false;
-        QEventLoop loop;
-        QTimer watchdog;
-        watchdog.setInterval(20);
-        QObject::connect(reply.get(), &QNetworkReply::readyRead, [&]() {
-            stream.feed(reply->readAll());
-            idle.restart();
-        });
-        QObject::connect(reply.get(), &QNetworkReply::finished, &loop, &QEventLoop::quit);
-        QObject::connect(&watchdog, &QTimer::timeout, [&]() {
-            if (m_cancelRequested.load() || m_pauseRequested.load()) {
-                reply->abort();
-                http.clearAccessCache();
-                http.clearConnectionCache();
-            } else if (idle.elapsed() > timeoutMs + 2000) {
-                timedOut = true;
-                reply->abort();
+        bool parseOk = false;
+        if (!resp.timedOut && resp.qtNetError == int(QNetworkReply::NoError)
+            && resp.httpStatus >= 200 && resp.httpStatus < 300) {
+            const llm::Result parsed = llm::parse(ep.format, resp.body);
+            if (parsed.ok && agt::llm_batch::parseTranslationBatch(parsed, int(batch.size()), &outTranslations)) {
+                parseOk = true;
+            } else {
+                lastErr = QStringLiteral("Invalid batch JSON response");
             }
-        });
-        watchdog.start();
-        if (!reply->isFinished()) {
-            loop.exec();
-        }
-        watchdog.stop();
-
-        if (m_cancelRequested.load() || m_pauseRequested.load()) {
-            if (errorOut) *errorOut = QStringLiteral("Cancelled");
-            return false;
-        }
-
-        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        const bool transientHttp = (status == 429 || (status >= 500 && status <= 599));
-        if (!timedOut && reply->error() == QNetworkReply::NoError && status >= 200 && status < 300) {
-            stream.feed(reply->readAll());
-            const llm::Result parsed = llm::parse(ep.format, stream.finish());
-            if (parsed.ok && TranslationServer::parseBatch(parsed, int(batch.size()), &outTranslations)) {
-                return true;
-            }
-            lastErr = QStringLiteral("Invalid batch JSON response");
         } else {
-            lastErr = timedOut
+            lastErr = resp.timedOut
                 ? QStringLiteral("Request timed out")
-                : QStringLiteral("HTTP %1: %2").arg(status).arg(reply->errorString());
-            // Non-retryable 4xx (except 429 / 408) fails immediately
-            if (!timedOut && status >= 400 && status < 500 && status != 429 && status != 408) {
+                : QStringLiteral("HTTP %1: %2").arg(resp.httpStatus).arg(resp.errorString);
+        }
+
+        const agt::net::AttemptOutcome outcome = agt::net::classifyHttpOutcome(
+            resp.httpStatus,
+            resp.qtNetError,
+            resp.timedOut,
+            parseOk,
+            ep.isBuiltInLocal,
+            isLoopback,
+            hasMoreKeys,
+            resp.retryAfterHeader,
+            QDateTime::currentMSecsSinceEpoch(),
+            resp.cancelled,
+            false);
+
+        if (outcome.decision == agt::net::RetryDecision::Succeed) {
+            agt::net::EndpointHealthGuard::globalInstance().recordSuccess(epHealthKey);
+            return true;
+        }
+        if (outcome.decision == agt::net::RetryDecision::SwitchKey && hasMoreKeys) {
+            if (bcfg.totalBudgetMs > 0 && backoff.remainingBudgetMs() <= 0) {
+                lastErr = QStringLiteral("Request budget exhausted");
                 break;
             }
-            Q_UNUSED(transientHttp);
+            ++keyOffset;
+            continue;
+        }
+        if (outcome.decision == agt::net::RetryDecision::Stop) {
+            break;
         }
 
-        if (attempt < maxRetries) {
-            const int jitter = int(QRandomGenerator::global()->bounded(251));
-            const int delayMs = 500 * (1 << std::min(attempt, 5)) + jitter;
-            sleepInterruptibleMs(delayMs);
+        const bool isTransportTransient =
+            (outcome.kind == agt::net::HttpFailureKind::TransientHttp
+             || outcome.kind == agt::net::HttpFailureKind::Timeout
+             || outcome.kind == agt::net::HttpFailureKind::NetworkReset);
+        if (isTransportTransient) {
+            auto &health = agt::net::EndpointHealthGuard::globalInstance();
+            health.recordTransientFailure(epHealthKey);
+            if (health.shouldShortCircuitExtraRetries(epHealthKey)) {
+                break;
+            }
         }
+
+        const qint64 delayMs = backoff.nextDelayMs(outcome.recommendedDelayMs);
+        if (delayMs < 0) {
+            break;
+        }
+        sleepInterruptibleMs(static_cast<int>(std::min<qint64>(delayMs, 60000)));
     }
 
     if (errorOut) *errorOut = lastErr;
@@ -496,10 +560,10 @@ void OfflineBatchTranslator::launchWorkerPool(const QStringList &pendingItems)
                         }
                         QString finalTr = translated[i];
                         if (!ControlTokenGuard::tokensPreserved(batch[i], finalTr)) {
-                            // 1-shot single-item retry on corrupted control tokens
+                            // 1-shot single-item retry on corrupted control tokens (maxRetriesOverride=0 prevents nested retry amplification)
                             QStringList singleRetry;
                             QString retryErr;
-                            const bool retryOk = requestBatchFromLlm({batch[i]}, m_cfg, singleRetry, &retryErr);
+                            const bool retryOk = requestBatchFromLlm({batch[i]}, m_cfg, singleRetry, &retryErr, 0);
                             if (m_cancelRequested.load() || m_pauseRequested.load()) {
                                 interruptedMidBatch = true;
                                 break;
@@ -612,15 +676,8 @@ bool OfflineBatchTranslator::exportManualTransJson(const QString &destPath,
         if (errorOut) *errorOut = QStringLiteral("Failed to create export directory");
         return false;
     }
-    QSaveFile sf(destPath);
-    if (!sf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        if (errorOut) *errorOut = sf.errorString();
-        return false;
-    }
     const std::string dumped = root.dump(2);
-    if (sf.write(dumped.data(), qint64(dumped.size())) != qint64(dumped.size()) || !sf.commit()) {
-        sf.cancelWriting();
-        if (errorOut) *errorOut = sf.errorString();
+    if (!agt::fs::writeAtomic(destPath, QByteArray(dumped.data(), qsizetype(dumped.size())), errorOut)) {
         return false;
     }
     if (countOut) *countOut = count;

@@ -15,15 +15,16 @@
 #include <string>
 #include <unordered_map>
 
-#include "ConfigManager.h"
-#include "EngineDetector.h"
-#include "MToolTranslationStore.h"
+#include "foundation/ConfigManager.h"
+#include "detect/EngineDetector.h"
+#include "mtool/MToolTranslationStore.h"
 #include "image_translate/GameImageScanner.h"
 #include "image_translate/ImageInpainter.h"
 #include "image_translate/ImageTranslateTypes.h"
 
-class QNetworkAccessManager;
+namespace agt::net { struct WorkerHttpSlot; }
 class QThread;
+class TestComplexityScalingWave5;
 
 namespace imgtr {
 
@@ -64,6 +65,7 @@ struct ImageSingleResult {
 class ImageBatchTranslator : public QObject
 {
     Q_OBJECT
+    friend class ::TestComplexityScalingWave5;
 
 public:
     explicit ImageBatchTranslator(QObject *parent = nullptr);
@@ -118,6 +120,8 @@ public:
                            int *appliedCountOut = nullptr) const;
 
     ImageJobRecord recordFor(const QString &relPath) const;
+    uint64_t recordForLookupsForTest() const { return m_recordForLookups.load(std::memory_order_relaxed); }
+    void resetRecordForLookupsForTest() { m_recordForLookups.store(0, std::memory_order_relaxed); }
     QString progressFilePath() const;
     int totalCount() const { return m_totalCount.load(); }
     int doneCount() const { return m_doneCount.load(); }
@@ -126,6 +130,7 @@ public:
 
 signals:
     void scanFinished(bool ok, const QString &error);
+    void checkpointSynced();
     void imageUpdated(const QString &relPath, imgtr::ImageJobStatus status);
     void progressChanged(int done, int total, int skippedLogo, int failed);
     void warningAdded(const QString &warning);
@@ -138,6 +143,11 @@ private:
     bool appendRecordToNdjsonLocked(const ImageJobRecord &rec);
     void launchBatchWorker(const QVector<ScannedImageItem> &pendingItems,
                            const QHash<QString, QString> &precomputedShaByRel = {});
+    void launchBatchWorkerWithCheckpoint(const ImageScanResult &scan,
+                                         const QStringList &forceRelPaths,
+                                         const QString &nextNdjson);
+    void runBatchWorkerItems(const QVector<ScannedImageItem> &pendingItems,
+                             const QHash<QString, QString> &precomputedShaByRel);
     void emitProgressNow();
     bool saveStagedPng(const QString &stagedRoot,
                        const ScannedImageItem &item,
@@ -154,7 +164,7 @@ private:
                                             const std::shared_ptr<const MToolDictionary> &preDict,
                                             const std::atomic<bool> &cancelFlag,
                                             const InpaintOptions &inpaintOpts = {},
-                                            QNetworkAccessManager *sharedNam = nullptr);
+                                            agt::net::WorkerHttpSlot *sharedSlot = nullptr);
 
     bool translateTextsBatch(const QStringList &uniqueTexts,
                              const AppConfig &cfg,
@@ -162,7 +172,7 @@ private:
                              std::unordered_map<std::string, std::string> &outMap,
                              const std::atomic<bool> &cancelFlag,
                              QString *errorOut,
-                             QNetworkAccessManager *sharedNam = nullptr);
+                             agt::net::WorkerHttpSlot *sharedSlot = nullptr);
 
     QString m_gameDir;
     QString m_progressDirOverride;
@@ -205,6 +215,7 @@ private:
     std::atomic<int> m_doneCount{0};
     std::atomic<int> m_skippedLogoCount{0};
     std::atomic<int> m_failedCount{0};
+    mutable std::atomic<uint64_t> m_recordForLookups{0};
 };
 
 } // namespace imgtr

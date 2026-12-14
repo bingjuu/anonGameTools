@@ -5,8 +5,9 @@
 #include <QDir>
 #include <QLocale>
 #include <cstring>
-#include "Deployment.h"
-#include "MainWindow.h"
+#include "deployment/Deployment.h"
+#include "app_ui/MainWindow.h"
+#include "bridges/BuiltinBridges.h"
 #include "image_translate/ImageTextRenderer.h"
 
 int main(int argCount, char **args)
@@ -24,6 +25,7 @@ int main(int argCount, char **args)
         return 0;
     }
 
+    agt::bridges::registerBuiltinBridges();
     imgtr::ImageTextRenderer::warmupFonts();
 
     MainWindow window;

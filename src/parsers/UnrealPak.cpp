@@ -1,13 +1,13 @@
 // Copyright 2026 anonGameTools contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "UnrealPakLocresInternal.h"
+#include "detail/UnrealPakLocresInternal.h"
+#include "foundation/SafeFs.h"
 
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include <QSaveFile>
 #include <QtEndian>
 
 #include <algorithm>
@@ -677,8 +677,8 @@ bool writePatchPakV8(const QString &destPakPath,
         return false;
     }
 
-    QSaveFile sf(destPakPath);
-    if (!sf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    agt::fs::AtomicTempFile sf(destPakPath);
+    if (!sf.open()) {
         if (errorOut) *errorOut = QStringLiteral("Cannot open %1 for writing: %2").arg(destPakPath, sf.errorString());
         return false;
     }

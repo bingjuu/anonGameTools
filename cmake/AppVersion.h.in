@@ -1,0 +1,4 @@
+#pragma once
+
+// Generated from root VERSION by CMake; do not edit manually.
+inline const char *const kAppVersion = "@AGT_VERSION_STRING@";

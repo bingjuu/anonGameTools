@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ImageTranslateTypes.h"
+#include "image_translate/ImageTranslateTypes.h"
 
 namespace imgtr {
 

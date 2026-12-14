@@ -1,8 +1,8 @@
 #pragma once
 
-#include "ConfigManager.h"
-#include "IOfflineTextCodec.h"
-#include "MToolTranslationStore.h"
+#include "foundation/ConfigManager.h"
+#include "offline_workshop/IOfflineTextCodec.h"
+#include "mtool/MToolTranslationStore.h"
 
 #include <QObject>
 #include <QString>
@@ -67,8 +67,9 @@ private:
     bool requestBatchFromLlm(const QStringList &batch,
                              const AppConfig &cfg,
                              QStringList &outTranslations,
-                             QString *errorOut);
-    QString takeApiKey();
+                             QString *errorOut,
+                             int maxRetriesOverride = -1);
+    QStringList snapshotKeyRing(int &startCursorOut);
     void sleepInterruptibleMs(int ms);
     void emitProgressNow();
 

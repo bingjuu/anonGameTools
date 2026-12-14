@@ -1,11 +1,27 @@
 # CMake / Visual Studio build trees and IDE state, at any depth
 **/build/
 **/build-*/
+/build-ninja/
 **/Release/
 **/Debug/
 **/x64/
 **/.vs/
 **/*.user
+
+# Local agent / dev scratch & runtime artifacts (root-anchored so bridge/vendor/ stays tracked)
+/.superpowers/
+/logs/
+/run_log.txt
+/shutdown-diagnostics.log*
+/backups/
+/config.ini
+/models/
+/vendor/
+*.log
+*.bak
+*.partial
+**/__pycache__/
+*.pyc
 
 # msbuild/dotnet intermediates (machine-local)
 obj/

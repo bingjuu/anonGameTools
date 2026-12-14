@@ -1,0 +1,408 @@
+# Layer 1 & Layer 2: Headless domain static libraries (ZERO Qt6::Widgets)
+
+# ---------------------------------------------------------------------------
+# Layer 1
+# ---------------------------------------------------------------------------
+
+add_library(agt_bridge_spi STATIC
+    src/bridge_spi/BridgeTypes.h
+    src/bridge_spi/UnityValue.h
+    src/bridge_spi/BridgeCapabilities.h
+    src/bridge_spi/BridgeRpcEnvelope.h
+    src/bridge_spi/BridgeRpcEnvelope.cpp
+    src/bridge_spi/IGameBridge.h
+    src/bridge_spi/IGameBridge.cpp
+    src/bridge_spi/BridgeRegistry.h
+    src/bridge_spi/BridgeRegistry.cpp
+    src/bridge_spi/PendingMountRegistry.h
+    src/bridge_spi/PendingMountRegistry.cpp
+)
+target_include_directories(agt_bridge_spi
+    PUBLIC
+        "${CMAKE_SOURCE_DIR}/src"
+)
+target_link_libraries(agt_bridge_spi
+    PUBLIC
+        agt_foundation
+        agt_engine_detect
+        Qt6::Core
+)
+
+add_library(agt_llm_core STATIC
+    src/llm/ApiUrl.h
+    src/llm/LlmApi.h
+    src/llm/LlmApi.cpp
+    src/llm/ILlmProtocolAdapter.h
+    src/llm/LlmAdapterRegistry.h
+    src/llm/LlmAdapterRegistry.cpp
+    src/llm/ModelCapabilityTable.h
+    src/llm/ModelCapabilityTable.cpp
+    src/llm/ToolDisplayMeta.h
+    src/llm/ToolDisplayMeta.cpp
+    src/llm/detail/LlmAdapterCommon.h
+    src/llm/detail/LlmChatAdapter.h
+    src/llm/detail/LlmChatAdapter.cpp
+    src/llm/detail/LlmResponsesAdapter.h
+    src/llm/detail/LlmResponsesAdapter.cpp
+    src/llm/detail/LlmAnthropicAdapter.h
+    src/llm/detail/LlmAnthropicAdapter.cpp
+    src/llm/detail/LlmGeminiAdapter.h
+    src/llm/detail/LlmGeminiAdapter.cpp
+    src/llm/GlossarySeeds.h
+    src/llm/GlossaryStore.h
+    src/llm/GlossaryStore.cpp
+    src/llm/EndpointPolicy.h
+    src/llm/EndpointPolicy.cpp
+    src/llm/BatchPromptCodec.h
+    src/llm/BatchPromptCodec.cpp
+)
+target_include_directories(agt_llm_core
+    PUBLIC
+        "${CMAKE_SOURCE_DIR}/src"
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/src/llm/detail"
+        "${CMAKE_SOURCE_DIR}/third_party/nlohmann"
+)
+target_link_libraries(agt_llm_core
+    PUBLIC
+        agt_foundation
+        Qt6::Core
+        Qt6::Network
+)
+
+add_library(agt_net_runtime STATIC
+    src/net/ResiliencePolicy.h
+    src/net/ResiliencePolicy.cpp
+    src/net/HttpTransport.h
+    src/net/HttpTransport.cpp
+    src/net/BackendSlotPool.h
+    src/net/BackendSlotPool.cpp
+    src/net/FairScheduler.h
+    src/net/FairScheduler.cpp
+    src/net/LocalWebSocketClient.h
+    src/net/LocalWebSocketClient.cpp
+)
+target_include_directories(agt_net_runtime
+    PUBLIC
+        "${CMAKE_SOURCE_DIR}/src"
+)
+target_link_libraries(agt_net_runtime
+    PUBLIC
+        agt_foundation
+        agt_llm_core
+        Qt6::Core
+        Qt6::Network
+)
+
+add_library(agt_engine_detect STATIC
+    src/detect/UnityVersionProbe.h
+    src/detect/UnityVersionProbe.cpp
+    src/detect/EngineDetector.h
+    src/detect/EngineDetector.cpp
+    src/detect/EngineDescriptor.h
+    src/detect/EngineDescriptor.cpp
+)
+target_include_directories(agt_engine_detect
+    PUBLIC
+        "${CMAKE_SOURCE_DIR}/src"
+)
+target_link_libraries(agt_engine_detect
+    PUBLIC
+        agt_foundation
+        Qt6::Core
+    PRIVATE
+        $<$<BOOL:${WIN32}>:version>
+)
+
+add_library(agt_mtool_store STATIC
+    src/mtool/MToolTranslationStore.h
+    src/mtool/detail/MToolTranslationStoreInternal.h
+    src/mtool/MToolTranslationStore.cpp
+    src/mtool/MToolTranslationStore_Export.cpp
+)
+target_include_directories(agt_mtool_store
+    PUBLIC
+        "${CMAKE_SOURCE_DIR}/src"
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/src/mtool/detail"
+        "${CMAKE_SOURCE_DIR}/third_party/nlohmann"
+)
+target_link_libraries(agt_mtool_store
+    PUBLIC
+        agt_foundation
+        Qt6::Core
+    PRIVATE
+        Qt6::Concurrent
+)
+
+add_library(agt_memory_cheat STATIC
+    src/memory/ProcessTypes.h
+    src/memory/MemoryCheatEngine.h
+    src/memory/detail/MemoryCheatEngineInternal.h
+    src/memory/MemoryCheatEngine.cpp
+    src/memory/MemoryCheatEngine_Process.cpp
+    src/memory/MemoryCheatEngine_Scan.cpp
+    src/memory/MemoryCheatEngine_Locate.cpp
+    src/memory/MemoryCheatEngine_Freeze.cpp
+    src/memory/MemoryCheatEngine_Aob.cpp
+    src/memory/MemoryCodePatcher.h
+    src/memory/detail/MemoryCodePatcherInternal.h
+    src/memory/MemoryCodePatcher.cpp
+    src/memory/MemoryCodePatcher_Watch.cpp
+)
+target_include_directories(agt_memory_cheat
+    PUBLIC
+        "${CMAKE_SOURCE_DIR}/src"
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/src/memory/detail"
+)
+target_link_libraries(agt_memory_cheat
+    PUBLIC
+        agt_foundation
+        agt_engine_detect
+        Qt6::Core
+    PRIVATE
+        zydis_amalgamated
+        asmjit_static
+        asmtk_static
+        $<$<BOOL:${WIN32}>:psapi>
+        $<$<BOOL:${WIN32}>:user32>
+)
+
+# ---------------------------------------------------------------------------
+# Layer 2
+# ---------------------------------------------------------------------------
+
+add_library(agt_deployment STATIC
+    src/deployment/Deployment.h
+    src/deployment/detail/DeploymentInternal.h
+    src/deployment/Deployment.cpp
+    src/deployment/Deployment_Archive.cpp
+    src/deployment/Deployment_Backup.cpp
+    src/deployment/Deployment_BepInEx.cpp
+    src/deployment/Deployment_Xuat.cpp
+)
+target_include_directories(agt_deployment
+    PUBLIC
+        "${CMAKE_SOURCE_DIR}/src"
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/src/deployment/detail"
+)
+target_link_libraries(agt_deployment
+    PUBLIC
+        agt_foundation
+        agt_engine_detect
+        agt_net_runtime
+        Qt6::Core
+    PRIVATE
+        Qt6::Network
+        $<$<BOOL:${WIN32}>:advapi32>
+        $<$<BOOL:${WIN32}>:gdi32>
+        $<$<BOOL:${WIN32}>:shell32>
+        $<$<BOOL:${WIN32}>:user32>
+)
+
+add_library(agt_translation_proxy STATIC
+    src/translation/TranslationServer.h
+    src/translation/detail/TranslationServerInternal.h
+    src/translation/TranslationServer.cpp
+    src/translation/TranslationServer_Model.cpp
+)
+target_include_directories(agt_translation_proxy
+    PUBLIC
+        "${CMAKE_SOURCE_DIR}/src"
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/src/translation/detail"
+        "${CMAKE_SOURCE_DIR}/third_party/httplib"
+        "${CMAKE_SOURCE_DIR}/third_party/nlohmann"
+)
+target_link_libraries(agt_translation_proxy
+    PUBLIC
+        agt_foundation
+        agt_net_runtime
+        agt_llm_core
+        agt_mtool_store
+        Qt6::Core
+    PRIVATE
+        Qt6::Network
+        $<$<BOOL:${WIN32}>:ws2_32>
+)
+
+add_library(agt_local_model STATIC
+    src/local_model/LocalModelServer.h
+    src/local_model/detail/LocalModelServerInternal.h
+    src/local_model/LocalModelServer.cpp
+    src/local_model/LocalModelServer_Download.cpp
+    src/local_model/LocalModelServer_Process.cpp
+)
+target_include_directories(agt_local_model
+    PUBLIC
+        "${CMAKE_SOURCE_DIR}/src"
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/src/local_model/detail"
+)
+target_link_libraries(agt_local_model
+    PUBLIC
+        agt_foundation
+        agt_net_runtime
+        agt_llm_core
+        Qt6::Core
+        Qt6::Network
+    PRIVATE
+        $<$<BOOL:${WIN32}>:ws2_32>
+        $<$<BOOL:${WIN32}>:iphlpapi>
+)
+
+add_library(agt_bridges STATIC
+    "${WEB_BRIDGE_RUNTIME_HEADER}"
+    "${NWJS_PLUGIN_SHELL_HEADER}"
+    "${RENPY_BRIDGE_RPY_HEADER}"
+    "${RGSS_HOOK_RB_HEADER}"
+    "${UE4SS_TRANSLATE_LUA_HEADER}"
+    src/bridges/BuiltinBridges.h
+    src/bridges/BuiltinBridges.cpp
+    src/bridges/unity/detail/CheatBridgeClient.h
+    src/bridges/unity/CheatBridgeClient.cpp
+    src/bridges/unity/detail/UnityGameBridge.h
+    src/bridges/unity/detail/UnityGameBridge.cpp
+    src/bridges/web/detail/WebCdpBridge.h
+    src/bridges/web/detail/WebCdpBridgeInternal.h
+    src/bridges/web/WebCdpBridge.cpp
+    src/bridges/web/WebCdpBridge_Transport.cpp
+    src/bridges/web/detail/WebCdpGameBridge.h
+    src/bridges/web/detail/WebCdpGameBridge.cpp
+    src/bridges/nwjs/detail/NwjsPluginBridge.h
+    src/bridges/nwjs/detail/NwjsPluginBridgeInternal.h
+    src/bridges/nwjs/NwjsPluginBridge.cpp
+    src/bridges/nwjs/NwjsPluginBridge_Mount.cpp
+    src/bridges/renpy/detail/RenPyBridge.h
+    src/bridges/renpy/RenPyBridge.cpp
+    src/bridges/renpy/detail/RenPyGameBridge.h
+    src/bridges/renpy/detail/RenPyGameBridge.cpp
+    src/bridges/rgss/detail/RgssLiveBridge.h
+    src/bridges/rgss/RgssLiveBridge.cpp
+    src/bridges/rgss/detail/RgssGameBridge.h
+    src/bridges/rgss/detail/RgssGameBridge.cpp
+    src/bridges/rgss/rgss_bridge_shared.h
+    src/bridges/ue4ss/detail/Ue4ssLiveBridge.h
+    src/bridges/ue4ss/detail/Ue4ssLiveBridgeInternal.h
+    src/bridges/ue4ss/Ue4ssLiveBridge.cpp
+    src/bridges/ue4ss/Ue4ssLiveBridge_IpcPump.cpp
+    src/bridges/ue4ss/detail/Ue4ssGameBridge.h
+    src/bridges/ue4ss/detail/Ue4ssGameBridge.cpp
+    src/bridges/native_text/detail/NativeTextBridge.h
+    src/bridges/native_text/NativeTextBridge.cpp
+    src/bridges/native_text/detail/NativeTextGameBridge.h
+    src/bridges/native_text/detail/NativeTextGameBridge.cpp
+    src/bridges/native_text/native_text_shared.h
+    src/bridges/speedhack/detail/NativeSpeedhack.h
+    src/bridges/speedhack/NativeSpeedhack.cpp
+    src/bridges/speedhack/detail/NativeSpeedhackBridge.h
+    src/bridges/speedhack/detail/NativeSpeedhackBridge.cpp
+)
+target_include_directories(agt_bridges
+    PUBLIC
+        "${CMAKE_SOURCE_DIR}/src"
+    PRIVATE
+        "${CMAKE_CURRENT_BINARY_DIR}/generated"
+        "${CMAKE_SOURCE_DIR}/third_party/nlohmann"
+        "${CMAKE_SOURCE_DIR}/src/bridges/unity/detail"
+        "${CMAKE_SOURCE_DIR}/src/bridges/web/detail"
+        "${CMAKE_SOURCE_DIR}/src/bridges/nwjs/detail"
+        "${CMAKE_SOURCE_DIR}/src/bridges/renpy/detail"
+        "${CMAKE_SOURCE_DIR}/src/bridges/rgss/detail"
+        "${CMAKE_SOURCE_DIR}/src/bridges/ue4ss/detail"
+        "${CMAKE_SOURCE_DIR}/src/bridges/native_text/detail"
+        "${CMAKE_SOURCE_DIR}/src/bridges/speedhack/detail"
+)
+target_link_libraries(agt_bridges
+    PUBLIC
+        agt_foundation
+        agt_net_runtime
+        agt_bridge_spi
+        agt_engine_detect
+        Qt6::Core
+        Qt6::Network
+    PRIVATE
+        Qt6::Concurrent
+)
+
+add_library(agt_offline_image STATIC
+    src/offline_workshop/IOfflineTextCodec.h
+    src/offline_workshop/OfflineCodecs.h
+    src/offline_workshop/detail/OfflineCodecHelpers.h
+    src/offline_workshop/OfflineCodecHelpers.cpp
+    src/offline_workshop/OfflineCodecMvMz.cpp
+    src/offline_workshop/OfflineCodecRgss.cpp
+    src/offline_workshop/OfflineCodecTwine.cpp
+    src/offline_workshop/OfflineCodecTyrano.cpp
+    src/offline_workshop/OfflineCodecWolf.cpp
+    src/offline_workshop/OfflineCodecPgmmv.cpp
+    src/offline_workshop/OfflineCodecUnreal.cpp
+    src/offline_workshop/OfflineCodecGodotGameMaker.cpp
+    src/offline_workshop/OfflineCodecJavaArtemis.cpp
+    src/offline_workshop/OfflineCodecLove2d.cpp
+    src/offline_workshop/OfflineCodecRegistry.cpp
+    src/offline_workshop/OfflineBatchTranslator.h
+    src/offline_workshop/OfflineBatchTranslator.cpp
+    src/image_translate/ImageTranslateTypes.h
+    src/image_translate/OrtDynamicLoader.h
+    src/image_translate/OrtDynamicLoader.cpp
+    src/image_translate/ImageLogoFilter.h
+    src/image_translate/ImageLogoFilter.cpp
+    src/image_translate/ImageOcrEngine.h
+    src/image_translate/detail/ImageOcrEngineInternal.h
+    src/image_translate/ImageOcrEngine.cpp
+    src/image_translate/ImageOcrEngine_WinRt.cpp
+    src/image_translate/ImageOcrEngine_Onnx.cpp
+    src/image_translate/ImageOcrEngine_Vlm.cpp
+    src/image_translate/ImageInpainter.h
+    src/image_translate/detail/ImageInpainterInternal.h
+    src/image_translate/ImageInpainter.cpp
+    src/image_translate/ImageInpainter_Lama.cpp
+    src/image_translate/ImageInpainter_Style.cpp
+    src/image_translate/ImageTextRenderer.h
+    src/image_translate/ImageTextRenderer.cpp
+    src/image_translate/RpgMakerCrypto.h
+    src/image_translate/RpgMakerCrypto.cpp
+    src/image_translate/GameImageScanner.h
+    src/image_translate/GameImageScanner.cpp
+    src/image_translate/ImageBatchTranslator.h
+    src/image_translate/detail/ImageBatchTranslatorInternal.h
+    src/image_translate/ImageBatchTranslator.cpp
+    src/image_translate/ImageBatchTranslator_Llm.cpp
+    src/image_translate/ImageBatchTranslator_Single.cpp
+    src/image_translate/ImageBatchTranslator_Apply.cpp
+    src/gamedata/GameDataIndex.h
+    src/gamedata/detail/GameDataIndexInternal.h
+    src/gamedata/GameDataIndex.cpp
+    src/gamedata/GameDataIndex_RpgMaker.cpp
+    src/gamedata/GameDataIndex_RubyWolf.cpp
+    src/gamedata/GameDataIndex_WebTxt.cpp
+    src/gamedata/GameDataIndex_Query.cpp
+    src/gamedata/GameHostInspector.h
+    src/gamedata/GameHostInspector.cpp
+)
+target_include_directories(agt_offline_image
+    PUBLIC
+        "${CMAKE_SOURCE_DIR}/src"
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/third_party/nlohmann"
+)
+target_link_libraries(agt_offline_image
+    PUBLIC
+        agt_foundation
+        agt_parsers
+        agt_net_runtime
+        agt_llm_core
+        agt_engine_detect
+        agt_mtool_store
+        Qt6::Core
+        Qt6::Gui
+    PRIVATE
+        Qt6::Network
+        Qt6::Concurrent
+        $<$<BOOL:${WIN32}>:runtimeobject>
+        $<$<BOOL:${WIN32}>:ole32>
+        $<$<BOOL:${WIN32}>:advapi32>
+)

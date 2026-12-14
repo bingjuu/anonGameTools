@@ -1,4 +1,4 @@
-#include "RgssArchive.h"
+#include "parsers/RgssArchive.h"
 
 #include <QFile>
 #include <cstring>

@@ -18,9 +18,9 @@
 
 ## 下载
 
-到 [Releases](https://github.com/bingjuu/anonGameTools/releases) 下载，两种包内容相同，选一个就好：
+到 [Latest Releases](https://github.com/bingjuu/anonGameTools/releases/latest) 下载，两种包内容相同，选一个就好：
 
-| | 便携版 `anonGameTools-windows-x64-v1.2.0.zip` | 安装版 `anonGameTools-Setup-1.2.0.exe` |
+| | 便携版 `anonGameTools-windows-x64-v<版本>.zip` | 安装版 `anonGameTools-Setup-<版本>.exe` |
 |---|---|---|
 | 怎么用 | 解压到任意可写目录，运行 `anonGameTools.exe` | 双击安装，不需要管理员，默认装到 `%LOCALAPPDATA%\Programs\anonGameTools` |
 | 适合 | 想放 U 盘、想自己挑目录、不想留注册表项 | 想要开始菜单入口，在「应用和功能」里卸载 |
@@ -132,11 +132,11 @@
 <details>
 <summary>展开构建步骤</summary>
 
-需要 Visual Studio 2022 或更新版本（MSVC x64，带 C# 编译器 csc）、Qt 6.12（msvc2022_64）、CMake 3.16+；IL2CPP 版插件另需 .NET SDK。
+需要 Visual Studio 2022 或更新版本（MSVC x64，带 C# 编译器 csc）、Qt 6.12.1（msvc2022_64）、CMake 3.21+；IL2CPP 版插件另需 .NET SDK。版本号由仓库根目录 `VERSION`（当前 `1.4.0`）单一驱动，图标位于 `src/resources/unityTools.ico`。
 
 ```powershell
 cmake -S . -B build -A x64 `
-  -DQt6_DIR="<Qt>/6.12.0/msvc2022_64/lib/cmake/Qt6" `
+  -DQt6_DIR="<Qt>/6.12.1/msvc2022_64/lib/cmake/Qt6" `
   -DGAME_MANAGED="<某个 Mono 游戏>/<游戏名>_Data/Managed" `
   -DIL2CPP_INTEROP="<已注入过的 IL2CPP 游戏>/BepInEx/interop"
 cmake --build build --config Release
@@ -161,7 +161,7 @@ anonGameTools 的想法来自 [Moil's XUnity-LLMTranslateGUI](https://github.com
 - [UniversalUnityDemosaics](https://github.com/ManlyMarco/UniversalUnityDemosaics)（ManlyMarco）、[UnityDemosaic](https://github.com/Eikanya/UnityDemosaic)（Eikanya）：去马赛克
 - [RuntimeUnityEditor](https://github.com/ManlyMarco/RuntimeUnityEditor)（ManlyMarco）：游戏内调试与编辑器
 
-程序本身用到了 [Qt](https://www.qt.io)、[cpp-httplib](https://github.com/yhirose/cpp-httplib)、[nlohmann/json](https://github.com/nlohmann/json)、[SimpleJSON](https://github.com/Bunny83/SimpleJSON)，以及 [Maple Mono](https://github.com/subframe7536/maple-font) 字体。
+程序本身用到了 [Qt](https://www.qt.io)、[cpp-httplib](https://github.com/yhirose/cpp-httplib)、[nlohmann/json](https://github.com/nlohmann/json)、[miniz](https://github.com/richgel999/miniz)、[Zydis](https://github.com/zyantific/zydis)、[AsmJit](https://github.com/asmjit/asmjit)、[MinHook](https://github.com/TsudaKageyu/minhook)、[SimpleJSON](https://github.com/Bunny83/SimpleJSON)，以及 [Maple Mono](https://github.com/subframe7536/maple-font) 字体。
 
 ## 友情链接
 

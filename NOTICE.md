@@ -7,19 +7,20 @@ This product includes the third-party software listed below. Full licence texts 
 
 ## In the release package
 
-- **Qt 6.12.0** — Copyright (C) The Qt Company Ltd. and other contributors, LGPL-3.0-only. Dynamically linked and unmodified; you may replace the Qt DLLs with your own build of Qt 6.12. Source: <https://download.qt.io/official_releases/qt/6.12/6.12.0/single/>. Shipped files and Qt's own third-party code: `THIRD-PARTY-NOTICES/Qt-Copyright.txt`, `Qt-LICENSE.txt`, `Qt-third-party.txt`.
+- **Qt 6.12.1** — Copyright (C) The Qt Company Ltd. and other contributors, LGPL-3.0-only. Dynamically linked and unmodified; you may replace the Qt DLLs with your own build of Qt 6.12. Source: <https://download.qt.io/official_releases/qt/6.12/6.12.1/single/>. Shipped files and Qt's own third-party code: `THIRD-PARTY-NOTICES/Qt-Copyright.txt`, `Qt-LICENSE.txt`, `Qt-third-party.txt`.
 - **Microsoft Visual C++ runtime** 14.x (`msvcp140*.dll`, `vcruntime140*.dll`) — Copyright (c) Microsoft Corporation; redistributed under the Visual Studio license terms.
 - **Maple Mono NF CN** 7.900 — Copyright 2022 The Maple Mono Project Authors, SIL OFL-1.1 ([`fonts/OFL.txt`](fonts/OFL.txt); `THIRD-PARTY-NOTICES/Maple-Mono-OFL.txt` in the package).
 
 ## Compiled into anonGameTools and its bridge plugins
 
 - **nlohmann/json** 3.12.0 — Copyright (c) 2013-2025 Niels Lohmann, MIT.
-- **cpp-httplib** 0.69.0 — Copyright (c) 2026 Yuji Hirose, MIT.
+- **cpp-httplib** 0.70.0 — Copyright (c) 2026 Yuji Hirose, MIT.
 - **SimpleJSON** — Copyright (c) 2012-2017 Markus Göbel (Bunny83), MIT.
-- **Zydis** 4.1.1 — Copyright (c) 2014-2024 Florian Bernd, Copyright (c) 2014-2024 Joel Höner, MIT ([`third_party/zydis/LICENSE`](third_party/zydis/LICENSE)).
+- **Zydis** 4.1.0 — Copyright (c) 2014-2024 Florian Bernd, Copyright (c) 2014-2024 Joel Höner, MIT ([`third_party/zydis/LICENSE`](third_party/zydis/LICENSE)).
 - **AsmJit** 1.21.0 — Copyright (c) 2008-2025 Petr Kobalicek, Zlib ([`third_party/asmjit/LICENSE.md`](third_party/asmjit/LICENSE.md)).
 - **AsmTK** — Copyright (c) 2016 Petr Kobalicek, Zlib ([`third_party/asmtk/LICENSE.md`](third_party/asmtk/LICENSE.md)).
-- **MinHook** (including HDE32/HDE64) — Copyright (C) 2009-2017 Tsuda Kageyu; portions Copyright (c) 2008-2009 Vyacheslav Patkov, BSD-2-Clause ([`third_party/minhook/LICENSE.txt`](third_party/minhook/LICENSE.txt)).
+- **MinHook** 1.3.4 (including HDE32/HDE64) — Copyright (C) 2009-2017 Tsuda Kageyu; portions Copyright (c) 2008-2009 Vyacheslav Patkov, BSD-2-Clause ([`third_party/minhook/LICENSE.txt`](third_party/minhook/LICENSE.txt)).
+- **miniz** 3.1.2 — Copyright 2013-2014 RAD Game Tools and Valve Software; Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC, MIT ([`third_party/miniz/LICENSE`](third_party/miniz/LICENSE)).
 
 ## Build references in this repository (`bridge/refs/`, not shipped)
 

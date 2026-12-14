@@ -1,8 +1,8 @@
 // Copyright 2026 anonGameTools contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "OfflineCodecHelpers.h"
-#include "Deployment.h"
+#include "detail/OfflineCodecHelpers.h"
+#include "foundation/BackupStore.h"
 #include "parsers/UnrealPakLocres.h"
 #include <QDir>
 #include <QDirIterator>
@@ -191,7 +191,7 @@ public:
     }
     bool canHandle(const engine::EngineProfile &profile) const override
     {
-        return profile.kind == engine::EngineKind::Unreal && !profile.gameDir.isEmpty();
+        return matchesOfflineCodec(profile, codecId()) && !profile.gameDir.isEmpty();
     }
 
     bool extract(const engine::EngineProfile &profile,
@@ -401,7 +401,7 @@ public:
             if (errorOut) *errorOut = err;
             return false;
         }
-        if (!deployment::backupPaths(backupRoot, touchedPaths, &err)) {
+        if (!agt::backup::backupPaths(backupRoot, touchedPaths, &err)) {
             outReport.error = err;
             if (errorOut) *errorOut = err;
             return false;
@@ -409,7 +409,7 @@ public:
 
         for (const auto &w : pendingLooseWrites) {
             if (!writeAtomicBytes(w.first, w.second, &err)) {
-                deployment::finishRestorePoint(backupRoot, QStringLiteral("离线翻译写回 (Unreal LocRes)"), QStringLiteral("Offline translation apply (Unreal LocRes)"));
+                agt::backup::finishRestorePoint(backupRoot, QStringLiteral("离线翻译写回 (Unreal LocRes)"), QStringLiteral("Offline translation apply (Unreal LocRes)"));
                 outReport.error = err;
                 if (errorOut) *errorOut = err;
                 return false;
@@ -420,7 +420,7 @@ public:
         for (auto it = pendingPaksByDir.cbegin(); it != pendingPaksByDir.cend(); ++it) {
             const QString patchPakPath = QDir::cleanPath(it.key() + QStringLiteral("/~mods/999_anonGameTools_P.pak"));
             if (!parsers::unreal::writePatchPakV8(patchPakPath, QStringLiteral("../../../"), it.value(), &err)) {
-                deployment::finishRestorePoint(backupRoot, QStringLiteral("离线翻译写回 (Unreal LocRes)"), QStringLiteral("Offline translation apply (Unreal LocRes)"));
+                agt::backup::finishRestorePoint(backupRoot, QStringLiteral("离线翻译写回 (Unreal LocRes)"), QStringLiteral("Offline translation apply (Unreal LocRes)"));
                 outReport.error = err;
                 if (errorOut) *errorOut = err;
                 return false;
@@ -428,7 +428,7 @@ public:
             ++outReport.filesModified;
         }
 
-        deployment::finishRestorePoint(backupRoot, QStringLiteral("离线翻译写回 (Unreal LocRes)"), QStringLiteral("Offline translation apply (Unreal LocRes)"));
+        agt::backup::finishRestorePoint(backupRoot, QStringLiteral("离线翻译写回 (Unreal LocRes)"), QStringLiteral("Offline translation apply (Unreal LocRes)"));
         return true;
     }
 };

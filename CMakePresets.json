@@ -1,0 +1,62 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 21,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "vs2026-x64-release",
+      "displayName": "VS 2026 x64 Release",
+      "description": "Default Visual Studio 18 2026 x64 multi-config build tree.",
+      "generator": "Visual Studio 18 2026",
+      "architecture": {
+        "value": "x64",
+        "strategy": "set"
+      },
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
+        "CMAKE_CONFIGURATION_TYPES": "Release;Debug"
+      }
+    },
+    {
+      "name": "ninja-clang-tidy",
+      "displayName": "Ninja x64 (compile_commands.json for clang-tidy)",
+      "description": "Single-config Ninja build emitting build-ninja/compile_commands.json for VS2026 LLVM clang-tidy.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-ninja",
+      "architecture": {
+        "value": "x64",
+        "strategy": "external"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "CMAKE_C_COMPILER": "cl",
+        "CMAKE_CXX_COMPILER": "cl"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "vs2026-x64-release",
+      "configurePreset": "vs2026-x64-release",
+      "configuration": "Release"
+    },
+    {
+      "name": "ninja-clang-tidy",
+      "configurePreset": "ninja-clang-tidy"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "vs2026-x64-release",
+      "configurePreset": "vs2026-x64-release",
+      "configuration": "Release",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}

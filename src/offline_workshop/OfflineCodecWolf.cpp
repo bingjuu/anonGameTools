@@ -1,8 +1,8 @@
 // Copyright 2026 anonGameTools contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "OfflineCodecHelpers.h"
-#include "Deployment.h"
+#include "detail/OfflineCodecHelpers.h"
+#include "foundation/BackupStore.h"
 #include "parsers/DxArchive.h"
 #include "parsers/WolfDatParser.h"
 #include <QDir>
@@ -82,7 +82,7 @@ public:
     }
     bool canHandle(const engine::EngineProfile &profile) const override
     {
-        return profile.kind == engine::EngineKind::WolfRpg
+        return matchesOfflineCodec(profile, codecId())
                && detectWolfLayout(profile.gameDir).mode != WolfLayout::Mode::None;
     }
 
@@ -272,21 +272,21 @@ public:
             if (pendingWrites.isEmpty()) return true;
 
             QString err;
-            if (!deployment::backupPaths(profile.gameDir, touchedPaths, &err)) {
+            if (!agt::backup::backupPaths(profile.gameDir, touchedPaths, &err)) {
                 outReport.error = err;
                 if (errorOut) *errorOut = err;
                 return false;
             }
             for (const auto &w : pendingWrites) {
                 if (!writeAtomicBytes(w.first, w.second, &err)) {
-                    deployment::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回"), QStringLiteral("Offline translation apply"));
+                    agt::backup::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回"), QStringLiteral("Offline translation apply"));
                     outReport.error = err;
                     if (errorOut) *errorOut = err;
                     return false;
                 }
                 ++outReport.filesModified;
             }
-            deployment::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回"), QStringLiteral("Offline translation apply"));
+            agt::backup::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回"), QStringLiteral("Offline translation apply"));
             return true;
         }
 
@@ -389,7 +389,7 @@ public:
         }
 
         QString err;
-        if (!deployment::backupPaths(profile.gameDir, backupList, &err)) {
+        if (!agt::backup::backupPaths(profile.gameDir, backupList, &err)) {
             outReport.error = err;
             if (errorOut) *errorOut = err;
             return false;
@@ -398,7 +398,7 @@ public:
         for (const auto &job : jobs) {
             const auto st = job.archive.extractAll(job.destDir, cancelFlag, &err);
             if (st != parsers::dxarchive::DxArchiveStatus::Ok) {
-                deployment::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回"), QStringLiteral("Offline translation apply"));
+                agt::backup::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回"), QStringLiteral("Offline translation apply"));
                 outReport.error = err.isEmpty() ? QStringLiteral("Failed to unpack .wolf archive") : err;
                 if (errorOut) *errorOut = outReport.error;
                 return false;
@@ -419,7 +419,7 @@ public:
         }
         for (const QString &fp : unpackedTargets) {
             if (cancelFlag.load()) {
-                deployment::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回"), QStringLiteral("Offline translation apply"));
+                agt::backup::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回"), QStringLiteral("Offline translation apply"));
                 outReport.error = QStringLiteral("Cancelled");
                 if (errorOut) *errorOut = outReport.error;
                 return false;
@@ -428,7 +428,7 @@ public:
             int rep = 0;
             if (rewriteOneFile(fp, root.relativeFilePath(fp), rewritten, rep)) {
                 if (!writeAtomicBytes(fp, rewritten, &err)) {
-                    deployment::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回"), QStringLiteral("Offline translation apply"));
+                    agt::backup::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回"), QStringLiteral("Offline translation apply"));
                     outReport.error = err;
                     if (errorOut) *errorOut = err;
                     return false;
@@ -443,14 +443,14 @@ public:
             const QFileDevice::Permissions perms = QFile::permissions(job.wolfPath);
             QFile::setPermissions(job.wolfPath, perms | QFileDevice::WriteOwner | QFileDevice::WriteUser);
             if (!QFile::remove(job.wolfPath)) {
-                deployment::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回"), QStringLiteral("Offline translation apply"));
+                agt::backup::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回"), QStringLiteral("Offline translation apply"));
                 outReport.error = QStringLiteral("Failed to remove original archive after unpack: %1").arg(job.wolfPath);
                 if (errorOut) *errorOut = outReport.error;
                 return false;
             }
         }
 
-        deployment::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回"), QStringLiteral("Offline translation apply"));
+        agt::backup::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回"), QStringLiteral("Offline translation apply"));
         return true;
     }
 };

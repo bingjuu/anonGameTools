@@ -1,17 +1,14 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
-using System.Runtime.InteropServices;
-using Il2CppInterop.Runtime;
 using Il2CppInterop.Runtime.InteropTypes;
-using Il2CppInterop.Runtime.Runtime;
 
 namespace UnityTools
 {
-    // Single owner for all native IL2CPP C API metadata inspection and data read/write.
-    // Uses only stable Il2CppInterop.Runtime.IL2CPP P/Invokes present identically in 1.4.6.0 and 1.5.3.0.
+    // Single facade for all native IL2CPP C API metadata inspection and data read/write.
+    // Delegates runtime P/Invoke metadata queries to Il2CppMetadataReader and direct memory/collection I/O to Il2CppNativeCollections.
     // Makes zero direct calls into [Il2Cppmscorlib] and never triggers dormant .cctor initializers.
-    public static unsafe partial class Il2CppNativeRuntime
+    public static unsafe class Il2CppNativeRuntime
     {
         public const int FieldAttributeStatic = 0x0010;
         public const int FieldAttributeInitOnly = 0x0020;
@@ -60,15 +57,6 @@ namespace UnityTools
             public int EnumUnderlyingTypeEnum;
         }
 
-        private static readonly Dictionary<IntPtr, string> NativeFullNames = new Dictionary<IntPtr, string>();
-        private static readonly Dictionary<IntPtr, string> NativeShortNames = new Dictionary<IntPtr, string>();
-        private static readonly Dictionary<IntPtr, string> ImageNamesCache = new Dictionary<IntPtr, string>();
-        private static readonly Dictionary<IntPtr, bool> GameClassCache = new Dictionary<IntPtr, bool>();
-        private static readonly Dictionary<IntPtr, NativeFieldDesc[]> DeclaredFieldsCache = new Dictionary<IntPtr, NativeFieldDesc[]>();
-        private static readonly Dictionary<IntPtr, int> EnumBaseTypeCache = new Dictionary<IntPtr, int>();
-        private static Dictionary<string, IntPtr> nativeClassesByFullName;
-        private static bool nativeClassIndexAttempted;
-
         // ------------------------------------------------------------------
         // Pure-C# layout / naming / primitive helpers (offline unit-testable)
         // ------------------------------------------------------------------
@@ -82,8 +70,6 @@ namespace UnityTools
             return typeEnum;
         }
 
-        // For SZARRAY / ARRAY fields, il2cpp_type_get_class_or_element_class returns the *element* class
-        // (e.g. MyEnum or MyStruct), NOT the array class. Never classify array fields as enum or valuetype.
         public static void ClassifyFieldType(
             int typeEnum,
             bool classIsEnum,
@@ -320,8 +306,6 @@ namespace UnityTools
             return hashCodeField != null && keyField != null && valueField != null;
         }
 
-        // Mono mscorlib uses int hashCode (free slot: hashCode < 0).
-        // CoreCLR (.NET 5+/CoreLib) uses uint hashCode + int next (free slot: next < -1, StartOfFreeList = -3).
         public static bool IsDictionaryEntryActive(int hashCodeTypeEnum, int hashCodeSigned, int nextVal)
         {
             if (hashCodeTypeEnum == IL2CPP_TYPE_U4)
@@ -427,9 +411,35 @@ namespace UnityTools
                 return true;
             }
             if (value == null) return false;
-            // Write payload before flipping hasValue to true so readers never observe partial state
             if (!TryWritePrimitiveAtAddress(IntPtr.Add(ptr, valOff), eff, value)) return false;
             return TryWritePrimitiveAtAddress(IntPtr.Add(ptr, hasOff), IL2CPP_TYPE_BOOLEAN, true);
         }
+
+        // ------------------------------------------------------------------
+        // Facade forwarding to Il2CppMetadataReader & Il2CppNativeCollections
+        // ------------------------------------------------------------------
+
+        public static IntPtr GetObjectClass(IntPtr objPtr) { return Il2CppMetadataReader.GetObjectClass(objPtr); }
+        public static string GetClassName(IntPtr klass, bool fullName) { return Il2CppMetadataReader.GetClassName(klass, fullName); }
+        public static string GetObjectTypeName(Il2CppObjectBase obj, bool fullName) { return Il2CppMetadataReader.GetObjectTypeName(obj, fullName); }
+        public static bool IsGameClass(IntPtr klass) { return Il2CppMetadataReader.IsGameClass(klass); }
+        public static bool IsGameObject(Il2CppObjectBase obj) { return Il2CppMetadataReader.IsGameObject(obj); }
+        public static bool IsClassInitialized(IntPtr klass) { return Il2CppMetadataReader.IsClassInitialized(klass); }
+        public static IntPtr FindNativeClass(Type type) { return Il2CppMetadataReader.FindNativeClass(type); }
+        public static bool IsStaticClassReady(Type type) { return Il2CppMetadataReader.IsStaticClassReady(type); }
+        public static NativeFieldDesc[] GetFields(IntPtr klass, bool includeBase, bool staticOnly) { return Il2CppMetadataReader.GetFields(klass, includeBase, staticOnly); }
+        public static bool TryFindField(IntPtr klass, string name, bool staticOnly, out NativeFieldDesc field) { return Il2CppMetadataReader.TryFindField(klass, name, staticOnly, out field); }
+        public static bool TryFindFieldByPtr(NativeFieldDesc[] fields, IntPtr fieldPtr, bool staticOnly, out NativeFieldDesc field) { return Il2CppMetadataReader.TryFindFieldByPtr(fields, fieldPtr, staticOnly, out field); }
+        public static bool TryFindFieldByPtr(IntPtr klass, IntPtr fieldPtr, bool staticOnly, out NativeFieldDesc field) { return Il2CppMetadataReader.TryFindFieldByPtr(klass, fieldPtr, staticOnly, out field); }
+
+        public static bool TryReadNativeNullable(IntPtr structOrBoxedPtr, IntPtr nullableKlass, bool isBoxedObject, out bool hasValue, out object value) { return Il2CppNativeCollections.TryReadNativeNullable(structOrBoxedPtr, nullableKlass, isBoxedObject, out hasValue, out value); }
+        public static bool TryWriteNativeNullable(IntPtr structOrBoxedPtr, IntPtr nullableKlass, bool isBoxedObject, bool hasValue, object value) { return Il2CppNativeCollections.TryWriteNativeNullable(structOrBoxedPtr, nullableKlass, isBoxedObject, hasValue, value); }
+        public static bool TryUnwrapBoxedNullable(object value, out object innerValue, out Type innerType, out bool hasValue) { return Il2CppNativeCollections.TryUnwrapBoxedNullable(value, out innerValue, out innerType, out hasValue); }
+        public static bool TryReadField(IntPtr objPtr, NativeFieldDesc field, out object value) { return Il2CppNativeCollections.TryReadField(objPtr, field, out value); }
+        public static bool TryWriteField(IntPtr objPtr, NativeFieldDesc field, object value) { return Il2CppNativeCollections.TryWriteField(objPtr, field, value); }
+        public static bool TryReadNativeArray(IntPtr arrayPtr, out List<object> items, int maxItems) { return Il2CppNativeCollections.TryReadNativeArray(arrayPtr, out items, maxItems); }
+        public static bool TryReadNativeList(IntPtr listPtr, out List<object> items, int maxItems) { return Il2CppNativeCollections.TryReadNativeList(listPtr, out items, maxItems); }
+        public static bool TryGetNativeCollectionCount(IntPtr objPtr, out int count) { return Il2CppNativeCollections.TryGetNativeCollectionCount(objPtr, out count); }
+        public static bool TryReadNativeDictionary(IntPtr dictPtr, out List<KeyValuePair<object, object>> entries, int maxEntries) { return Il2CppNativeCollections.TryReadNativeDictionary(dictPtr, out entries, maxEntries); }
     }
 }

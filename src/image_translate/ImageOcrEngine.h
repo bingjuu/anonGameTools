@@ -3,7 +3,7 @@
 #include <QImage>
 #include <QStringList>
 #include <atomic>
-#include "ImageTranslateTypes.h"
+#include "image_translate/ImageTranslateTypes.h"
 
 namespace imgtr {
 

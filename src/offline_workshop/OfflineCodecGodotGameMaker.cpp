@@ -1,8 +1,8 @@
 // Copyright 2026 anonGameTools contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "OfflineCodecHelpers.h"
-#include "Deployment.h"
+#include "detail/OfflineCodecHelpers.h"
+#include "foundation/BackupStore.h"
 #include "parsers/GameMakerDataWin.h"
 #include "parsers/GodotPck.h"
 #include <QDir>
@@ -439,7 +439,7 @@ public:
     }
     bool canHandle(const engine::EngineProfile &profile) const override
     {
-        return profile.kind == engine::EngineKind::Godot && !profile.gameDir.isEmpty();
+        return matchesOfflineCodec(profile, codecId()) && !profile.gameDir.isEmpty();
     }
 
     bool extract(const engine::EngineProfile &profile,
@@ -600,13 +600,13 @@ public:
 
         if (replacements.isEmpty()) return true;
 
-        if (!deployment::backupPaths(profile.gameDir, {target.path}, &err)) {
+        if (!agt::backup::backupPaths(profile.gameDir, {target.path}, &err)) {
             outReport.error = err;
             if (errorOut) *errorOut = err;
             return false;
         }
         const auto rst = parsers::godot::GodotPck::rebuildWithReplacements(target.path, target.path, replacements, cancelFlag, &err);
-        deployment::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回 (Godot PCK)"), QStringLiteral("Offline translation apply (Godot PCK)"));
+        agt::backup::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回 (Godot PCK)"), QStringLiteral("Offline translation apply (Godot PCK)"));
         if (rst != parsers::godot::PckStatus::Ok) {
             outReport.error = err;
             if (errorOut) *errorOut = err;
@@ -638,7 +638,7 @@ public:
     }
     bool canHandle(const engine::EngineProfile &profile) const override
     {
-        return profile.kind == engine::EngineKind::GameMaker && !findGameMakerDataPath(profile.gameDir).isEmpty();
+        return matchesOfflineCodec(profile, codecId()) && !findGameMakerDataPath(profile.gameDir).isEmpty();
     }
 
     bool extract(const engine::EngineProfile &profile,
@@ -721,7 +721,7 @@ public:
 
         if (indexTranslations.isEmpty()) return true;
 
-        if (!deployment::backupPaths(profile.gameDir, {dataPath}, &err)) {
+        if (!agt::backup::backupPaths(profile.gameDir, {dataPath}, &err)) {
             outReport.error = err;
             if (errorOut) *errorOut = err;
             return false;
@@ -730,7 +730,7 @@ public:
         int replaced = 0;
         const bool ok = parsers::gamemaker::rewriteDataWinAppendTail(
             dataPath, dataPath, indexTranslations, &replaced, &st, &err);
-        deployment::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回 (GameMaker)"), QStringLiteral("Offline translation apply (GameMaker)"));
+        agt::backup::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回 (GameMaker)"), QStringLiteral("Offline translation apply (GameMaker)"));
         if (!ok) {
             outReport.error = err;
             if (errorOut) *errorOut = err;

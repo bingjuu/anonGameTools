@@ -1,0 +1,91 @@
+# Layer 3: Headless application orchestration & Agent core (ZERO Qt6::Widgets)
+
+add_library(agt_session_app STATIC
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/AppVersion.h"
+    src/session/GameSessionCoordinator.h
+    src/session/GameSessionCoordinator.cpp
+    src/session/SessionOrchestrator.h
+    src/session/SessionOrchestrator.cpp
+    src/session/SessionOrchestrator_Launch.cpp
+    src/session/StartupSweeper.h
+    src/session/StartupSweeper.cpp
+    src/session/UpdateChecker.h
+    src/session/UpdateChecker.cpp
+    src/session/UpdateApplyHelper.h
+    src/session/UpdateApplyHelper.cpp
+)
+target_include_directories(agt_session_app
+    PUBLIC
+        "${CMAKE_SOURCE_DIR}/src"
+    PRIVATE
+        "${CMAKE_CURRENT_BINARY_DIR}/generated"
+)
+target_link_libraries(agt_session_app
+    PUBLIC
+        agt_foundation
+        agt_net_runtime
+        agt_bridge_spi
+        agt_engine_detect
+        agt_translation_proxy
+        agt_local_model
+        agt_deployment
+        agt_offline_image
+        Qt6::Core
+        Qt6::Network
+    PRIVATE
+        Qt6::Concurrent
+)
+
+add_library(agt_agent_core STATIC
+    src/agent/AgentContext.h
+    src/agent/AgentContext.cpp
+    src/agent/GameWindowCapture.h
+    src/agent/GameWindowCapture.cpp
+    src/agent/ToolSpec.h
+    src/agent/ToolRegistry.h
+    src/agent/ToolRegistry.cpp
+    src/agent/IToolMiddleware.h
+    src/agent/AgentMiddlewares.cpp
+    src/agent/IAgentGameBackend.h
+    src/agent/AgentBackends.cpp
+    src/agent/detail/AgentBackendImpls.h
+    src/agent/detail/ToolSpecRegistration.h
+    src/agent/AgentToolSpecs_GameData.cpp
+    src/agent/AgentToolSpecs_Bridge.cpp
+    src/agent/AgentToolSpecs_App.cpp
+    src/agent/AgentToolSpecs_Memory.cpp
+    src/agent/UnityAgentController.h
+    src/agent/detail/UnityAgentControllerInternal.h
+    src/agent/UnityAgentController.cpp
+    src/agent/UnityAgentController_Prompts.cpp
+    src/agent/UnityAgentController_Streaming.cpp
+    src/agent/UnityAgentController_Tools.cpp
+    src/agent/UnityAgentController_MemoryTools.cpp
+    src/agent/UnityAgentController_AppTools.cpp
+    src/agent/UnityAgentController_WebBridge.cpp
+    src/agent/UnityAgentController_RenPyBridge.cpp
+)
+target_include_directories(agt_agent_core
+    PUBLIC
+        "${CMAKE_SOURCE_DIR}/src"
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/src/agent/detail"
+)
+target_link_libraries(agt_agent_core
+    PUBLIC
+        agt_foundation
+        agt_bridge_spi
+        agt_llm_core
+        agt_engine_detect
+        agt_memory_cheat
+        agt_net_runtime
+        Qt6::Core
+        Qt6::Gui
+        Qt6::Concurrent
+    PRIVATE
+        agt_deployment
+        agt_offline_image
+        Qt6::Network
+        $<$<BOOL:${WIN32}>:gdi32>
+        $<$<BOOL:${WIN32}>:user32>
+)

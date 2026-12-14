@@ -35,41 +35,34 @@ namespace UnityTools
         private static StatHost statHost;
         private static WorldHost worldHost;
         private static ProgressionHost progressionHost;
+        private static CommonRouteDeps commonRoutes;
         private static Material transparentMaterial;
-        private const int MaxUiTexts = 500;
-        private static bool _uiTextTypesResolved;
-        private static Type _tmpTextType;
-        private static Type _uiTextType;
-        private static PropertyInfo _tmpTextProp;
-        private static PropertyInfo _uiTextProp;
+        private static readonly Func<float> GetTimeScale = () => Time.timeScale;
+        private static readonly Func<float> GetFixedDelta = () => Time.fixedDeltaTime;
+        private static readonly Action<float, float> WriteTime = (ts, fd) => { Time.timeScale = ts; Time.fixedDeltaTime = fd; };
+        internal static readonly Action ApplySpeedAction = ApplySpeed;
+        internal static readonly Action TickDemosaicAction = () => SafeRendererDemosaic.Tick(Time.realtimeSinceStartup);
 
         internal static void ApplySpeed()
         {
-            var frame = Speed.Tick(Time.timeScale);
-            if (frame == null) return;
-            Time.timeScale = frame.Value.timeScale;
-            Time.fixedDeltaTime = frame.Value.fixedDelta;
+            BridgeFramePump.ApplySpeed(Speed, GetTimeScale, WriteTime);
         }
 
         private static JSONNode SpeedNode(JSONNode args)
         {
-            if (args["multiplier"] != null)
-            {
-                Speed.Set(args["multiplier"].AsFloat, Time.timeScale, Time.fixedDeltaTime);
-                ApplySpeed();
-            }
-            return Speed.ToJson(Time.timeScale);
+            return BridgeRouter.SpeedNode(Speed, args, GetTimeScale, GetFixedDelta, WriteTime);
         }
 
         internal static bool SessionActive { get { return host != null; } }
-        internal static bool HasPendingFrames { get { return protocol != null && protocol.HasPendingFrames; } }
+        internal static BridgeProtocol Protocol { get { return protocol; } }
 
         public override void Load()
         {
             NullableValue.NativeBoxedUnwrapper = Il2CppNativeRuntime.TryUnwrapBoxedNullable;
+            SceneLoadedShim.InstallSceneLoadedUnstripShim(typeof(SceneManager), Log.LogInfo, Log.LogWarning);
             if (TranslationState.HasXuat())
             {
-                FontFallback.ShouldAttach = () => TranslationState.HasXuat() && TranslationGate.IsOpen;
+                FontFallback.ShouldAttach = () => TranslationState.HasXuat() && (TranslationGate.IsOpen || TranslationSuppressor.AllowCachedApply);
                 FontFallback.Install(Log.LogInfo);
             }
             SafeRendererDemosaic.Install(Log.LogInfo);
@@ -77,6 +70,7 @@ namespace UnityTools
             var token = Environment.GetEnvironmentVariable("UNITYTOOLS_TOKEN");
             if (String.IsNullOrEmpty(session) || String.IsNullOrEmpty(token))
             {
+                TranslationState.ApplyStandaloneSuppressionIfConfigured(Paths.GameRootPath, Log.LogInfo, Log.LogWarning);
                 if (SafeRendererDemosaic.IsActive) AddComponent<BridgeDispatcher>();
                 Log.LogInfo("anonGameTools control inactive: game not launched by anonGameTools");
                 return;
@@ -85,8 +79,14 @@ namespace UnityTools
             // 失焦时 Unity 按 runInBackground=false 暂停 player loop，排队的桥接请求会一直等到超时
             Application.runInBackground = true;
             access = new Il2CppObjectAccess();
-            entries = new GameEntries { IsAlive = Il2CppObjectAccess.Alive, ResolveObject = access.ResolveForBridge, SameObject = Il2CppObjectAccess.Same, RegisterObject = access.RegisterForBridge, CaptureOutput = CaptureOutput };
+            entries = new GameEntries { IsAlive = Il2CppObjectAccess.Alive, ResolveObject = access.ResolveForBridge, SameObject = Il2CppObjectAccess.Same, RegisterObject = access.RegisterForBridge, CaptureOutput = BepInExLogCapture.CaptureOutput };
             access.ObjectObserved = entries.RegisterProvider;
+            commonRoutes = new CommonRouteDeps
+            {
+                Entries = entries,
+                SpeedNode = SpeedNode,
+                ResolveHookTarget = access.HookTarget
+            };
             protocol = new BridgeProtocol(session, token, System.Diagnostics.Process.GetCurrentProcess().Id,
                 "il2cpp", action => Queue.Enqueue(action), Route);
             protocol.FrameRoute = FrameRoute;
@@ -99,27 +99,15 @@ namespace UnityTools
             host = new HttpListenerHost(protocol.Handle, 0);
             host.Start();
             handshake = Environment.GetEnvironmentVariable("UNITYTOOLS_HANDSHAKE");
-            if (!String.IsNullOrEmpty(handshake))
-            {
-                var directory = Path.GetDirectoryName(handshake);
-                if (!String.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
-                var node = new JSONObject();
-                node["sessionId"] = session;
-                node["pid"] = System.Diagnostics.Process.GetCurrentProcess().Id;
-                node["runtime"] = "il2cpp";
-                node["port"] = host.Port;
-                node["protocolVersion"] = "1";
-                var temporary = handshake + ".tmp";
-                File.WriteAllText(temporary, node.ToString(), new UTF8Encoding(false));
-                File.Move(temporary, handshake, true);
-            }
-            FocusGuard.PatchGameHandlers(AppDomain.CurrentDomain.GetAssemblies(), typeof(MonoBehaviour), Log.LogWarning);
+            BridgeRouter.WriteHandshakeFile(handshake, session, System.Diagnostics.Process.GetCurrentProcess().Id,
+                "il2cpp", host.Port, "1", msg => Log.LogWarning(msg));
+            FocusGuard.PatchGameHandlers(AppDomain.CurrentDomain.GetAssemblies(), typeof(MonoBehaviour), Log.LogWarning, Log.LogInfo);
             Log.LogInfo("anonGameTools session bridge listening on loopback port " + host.Port);
             TranslationSuppressor.Log = Log.LogWarning;
             TranslationSuppressor.EnsurePatched(); // 启动即装开关补丁：默认关闭启动时首个翻译任务前就挡住
             Log.LogInfo("translation.control: " + TranslationSuppressor.ControlReason);
             DemosaicBridge.Log = Log.LogWarning;
-            DemosaicBridge.CaptureOutput = CaptureOutput;
+            DemosaicBridge.CaptureOutput = BepInExLogCapture.CaptureOutput;
             DemosaicBridge.FindConfig = guid => { // be.788：已加载插件按 GUID 在 IL2CPPChainloader.Instance.Plugins，实例是 BasePlugin
                 if (String.Equals(guid, SafeRendererDemosaic.PluginGuid, StringComparison.OrdinalIgnoreCase))
                     return SafeRendererDemosaic.Config;
@@ -127,6 +115,7 @@ namespace UnityTools
                 return IL2CPPChainloader.Instance.Plugins.TryGetValue(guid, out info) ? (info.Instance as BasePlugin)?.Config : null;
             };
             mosaicHost = BuildMosaicHost();
+            commonRoutes.MosaicHost = mosaicHost;
             statHost = BuildStatHost();
             statFinder.Clear();
             Freeze.IsAlive = Il2CppObjectAccess.Alive;
@@ -138,39 +127,18 @@ namespace UnityTools
             noclip.ClearAll(worldHost);
             teleport.ClearAll();
             worldHost = BuildWorldHost();
+            commonRoutes.WorldHost = worldHost;
             progressionHost = BuildProgressionHost();
-        }
-
-        // Ruling 31：命令调用期间临时挂 BepInEx 日志监听（Unity 日志也经 BepInEx 转发），返回期间的日志行
-        private sealed class CaptureListener : ILogListener
-        {
-            public readonly List<string> Lines = new List<string>();
-            public LogLevel LogLevelFilter => LogLevel.All;
-            public void LogEvent(object sender, LogEventArgs eventArgs) { lock (Lines) Lines.Add(Convert.ToString(eventArgs.Data)); }
-            public void Dispose() { }
-        }
-
-        private static string[] CaptureOutput(Action run)
-        {
-            var listener = new CaptureListener();
-            BepInEx.Logging.Logger.Listeners.Add(listener);
-            try { run(); }
-            finally { BepInEx.Logging.Logger.Listeners.Remove(listener); }
-            lock (listener.Lines) return listener.Lines.ToArray();
         }
 
         private static IEnumerable<JSONNode> FrameRoute(string path, JSONNode args)
         {
             if (path == "/objects/find") return access.FindFrames(args);
             if (path == "/objects/inspect") return access.InspectFrames(args);
-            if (path == "/types/search") return TypeSearch.SearchFrames(args);
             if (path == "/mosaic/candidates") return access.MosaicFrames();
-            if (path == "/mosaic/inspect") return MosaicInspector.InspectFrames(args, mosaicHost);
             if (path == "/values/search") return access.SearchValues(args);
-            if (path == "/stats/find") return statFinder.FindFrames(args, statHost);
-            if (path == "/world/inspect") return WorldInspector.InspectFrames(args, worldHost);
-            if (path == "/progression/inspect") return ProgressionInspector.InspectFrames(args, progressionHost);
-            return SingleFrame(Route(path, args));
+            return BridgeRouter.DispatchCommonFrameRoute(path, args, mosaicHost, statFinder, statHost, worldHost, progressionHost)
+                ?? BridgeRouter.SingleFrame(Route(path, args));
         }
 
         private static MosaicHost BuildMosaicHost()
@@ -238,121 +206,82 @@ namespace UnityTools
             };
         }
 
-        private static void EnsureUiTextTypes()
-        {
-            if (_uiTextTypesResolved) return;
-            _uiTextTypesResolved = true;
-            try { _tmpTextType = Type.GetType("TMPro.TMP_Text, Unity.TextMeshPro"); } catch { }
-            try { _uiTextType = Type.GetType("UnityEngine.UI.Text, UnityEngine.UI"); } catch { }
-            if (_tmpTextType == null || _uiTextType == null)
-            {
-                foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
-                {
-                    if (_tmpTextType != null && _uiTextType != null) break;
-                    try
-                    {
-                        if (_tmpTextType == null) _tmpTextType = asm.GetType("TMPro.TMP_Text", false);
-                        if (_uiTextType == null) _uiTextType = asm.GetType("UnityEngine.UI.Text", false);
-                    }
-                    catch { }
-                }
-            }
-            if (_tmpTextType != null)
-            {
-                try { _tmpTextProp = _tmpTextType.GetProperty("text", BindingFlags.Instance | BindingFlags.Public); } catch { }
-            }
-            if (_uiTextType != null)
-            {
-                try { _uiTextProp = _uiTextType.GetProperty("text", BindingFlags.Instance | BindingFlags.Public); } catch { }
-            }
-        }
-
         private static IEnumerable<UiTextEntry> FindActiveUiTextsIl2Cpp()
         {
-            EnsureUiTextTypes();
-            var list = new List<UiTextEntry>();
-            CollectUiTextsIl2Cpp(_tmpTextType, "m_text", _tmpTextProp, list, MaxUiTexts);
-            CollectUiTextsIl2Cpp(_uiTextType, "m_Text", _uiTextProp, list, MaxUiTexts);
-            return list;
+            return UiTextCollector.CollectUiTexts(FindIl2CppUiObjects, ReadIl2CppUiMetadata, ReadIl2CppUiText);
         }
 
-        private static void CollectUiTextsIl2Cpp(Type textType, string nativeFieldName, PropertyInfo fallbackProp, List<UiTextEntry> list, int maxCount)
+        private static IEnumerable<object> FindIl2CppUiObjects(Type textType)
         {
-            if (textType == null || list.Count >= maxCount) return;
+            var nativeType = Il2CppType.From(textType, false);
+            if (object.ReferenceEquals(nativeType, null)) yield break;
+            var items = Resources.FindObjectsOfTypeAll(nativeType);
+            if (items == null) yield break;
+            for (int i = 0; i < items.Length; ++i)
+                yield return items[i];
+        }
+
+        private static bool ReadIl2CppUiMetadata(object rawItem, out object component, out string objectName, out string parentName, out object parentKey)
+        {
+            component = null;
+            objectName = "";
+            parentName = "";
+            parentKey = null;
+            var item = rawItem as UnityEngine.Object;
+            if (!Il2CppObjectAccess.Alive(item)) return false;
+            var comp = item.TryCast<Component>();
+            if (comp == null || !Il2CppObjectAccess.Alive(comp)) return false;
+            var go = comp.gameObject;
+            if (go == null || !Il2CppObjectAccess.Alive(go)) return false;
+            if (!go.activeInHierarchy || !go.scene.isLoaded) return false;
+            component = comp;
+            objectName = go.name ?? "";
             try
             {
-                var nativeType = Il2CppType.From(textType, false);
-                if (object.ReferenceEquals(nativeType, null)) return;
-                var items = Resources.FindObjectsOfTypeAll(nativeType);
-                if (items == null) return;
-                for (int i = 0; i < items.Length && list.Count < maxCount; ++i)
+                var tr = comp.transform;
+                var parent = tr != null ? tr.parent : null;
+                if (parent != null && Il2CppObjectAccess.Alive(parent))
                 {
-                    try
-                    {
-                        var item = items[i];
-                        if (!Il2CppObjectAccess.Alive(item)) continue;
-                        var comp = item.TryCast<Component>();
-                        if (comp == null || !Il2CppObjectAccess.Alive(comp)) continue;
-                        var go = comp.gameObject;
-                        if (go == null || !Il2CppObjectAccess.Alive(go)) continue;
-                        if (!go.activeInHierarchy || !go.scene.isLoaded) continue;
-
-                        string text = null;
-                        bool readNative = false;
-                        var ptr = comp.Pointer;
-                        if (ptr != IntPtr.Zero)
-                        {
-                            var klass = Il2CppNativeRuntime.GetObjectClass(ptr);
-                            Il2CppNativeRuntime.NativeFieldDesc field;
-                            object raw;
-                            if (klass != IntPtr.Zero
-                                && Il2CppNativeRuntime.TryFindField(klass, nativeFieldName, false, out field)
-                                && Il2CppNativeRuntime.TryReadField(ptr, field, out raw))
-                            {
-                                readNative = true;
-                                text = raw as string;
-                            }
-                        }
-                        if (!readNative && fallbackProp != null)
-                        {
-                            try
-                            {
-                                var projected = access.ProjectForBridge(comp);
-                                if (projected != null && textType.IsInstanceOfType(projected))
-                                    text = fallbackProp.GetValue(projected, null) as string;
-                            }
-                            catch { }
-                        }
-                        if (String.IsNullOrWhiteSpace(text)) continue;
-
-                        string parentName = "";
-                        object parentKey = null;
-                        try
-                        {
-                            var tr = comp.transform;
-                            var parent = tr != null ? tr.parent : null;
-                            if (parent != null && Il2CppObjectAccess.Alive(parent))
-                            {
-                                parentName = parent.name ?? "";
-                                if (!parent.WasCollected && parent.Pointer != IntPtr.Zero)
-                                    parentKey = parent.Pointer.ToInt64();
-                            }
-                        }
-                        catch { }
-
-                        list.Add(new UiTextEntry
-                        {
-                            Component = comp,
-                            ObjectName = go.name ?? "",
-                            ParentName = parentName,
-                            ParentKey = parentKey,
-                            Text = text
-                        });
-                    }
-                    catch { }
+                    parentName = parent.name ?? "";
+                    if (!parent.WasCollected && parent.Pointer != IntPtr.Zero)
+                        parentKey = parent.Pointer.ToInt64();
                 }
             }
             catch { }
+            return true;
+        }
+
+        private static string ReadIl2CppUiText(object compObj, Type textType, string nativeFieldName, PropertyInfo fallbackProp)
+        {
+            var comp = compObj as Component;
+            if (comp == null) return null;
+            string text = null;
+            bool readNative = false;
+            var ptr = comp.Pointer;
+            if (ptr != IntPtr.Zero)
+            {
+                var klass = Il2CppNativeRuntime.GetObjectClass(ptr);
+                Il2CppNativeRuntime.NativeFieldDesc field;
+                object raw;
+                if (klass != IntPtr.Zero
+                    && Il2CppNativeRuntime.TryFindField(klass, nativeFieldName, false, out field)
+                    && Il2CppNativeRuntime.TryReadField(ptr, field, out raw))
+                {
+                    readNative = true;
+                    text = raw as string;
+                }
+            }
+            if (!readNative && fallbackProp != null)
+            {
+                try
+                {
+                    var projected = access.ProjectForBridge(comp);
+                    if (projected != null && textType.IsInstanceOfType(projected))
+                        text = fallbackProp.GetValue(projected, null) as string;
+                }
+                catch { }
+            }
+            return text;
         }
 
         private static WorldHost BuildWorldHost()
@@ -528,11 +457,6 @@ namespace UnityTools
             return mat;
         }
 
-        private static IEnumerable<JSONNode> SingleFrame(JSONNode value)
-        {
-            yield return value;
-        }
-
         private static JSONNode Route(string path, JSONNode args)
         {
             if (path == "/capabilities")
@@ -543,62 +467,131 @@ namespace UnityTools
                 node["bridgeVersion"] = "1.0.0";
                 node["protocolVersion"] = "1";
                 foreach (var name in new[] {"objects", "members.read", "members.write", "methods.invoke"})
-                    node[name] = Capability("available", "Il2CppInterop generated projections; unsupported members reported individually");
-                node["types.search"] = Capability("available", "loaded interop assembly metadata only; no getters executed");
+                    node[name] = BridgeRouter.Capability("available", "Il2CppInterop generated projections; unsupported members reported individually");
+                node["types.search"] = BridgeRouter.Capability("available", "loaded interop assembly metadata only; no getters executed");
                 var providers = entries.ProviderRows();
                 var consoles = entries.DiscoverConsoles(AppDomain.CurrentDomain.GetAssemblies());
                 node["playDataProviders"] = providers;
                 node["gameConsoles"] = consoles;
-                node["playData"] = Capability(providers.Count > 0 ? "available" : "unavailable", "explicit observed provider; snapshot only");
-                node["gameConsole"] = Capability(consoles.Count > 0 ? "available" : "unavailable", "identified IngameDebugConsole / Quantum Console API only; output is logs captured during the call");
-                node["translation.control"] = Capability(TranslationSuppressor.EnsurePatched() ? "available" : "unavailable", TranslationSuppressor.ControlReason);
-                node["mosaic"] = Capability("available", "read-only name match on renderer/UI graphic materials and camera effects");
-                node["demosaic.actions"] = Capability(DemosaicBridge.ActionsAvailable ? "available" : "unavailable", DemosaicBridge.ActionsReason);
-                node["timeScale"] = Capability("available", "game speed multiplier re-applied every frame; game pause preserved");
-                node["values.search"] = Capability("available", "read-only scan of field-backed interop properties of live MonoBehaviours, ScriptableObjects and game statics, up to two levels deep; no getters");
-                node["methods.hook"] = Capability("available", "Harmony skip prefix and constant return value via Il2CppInterop detour; inlined or native callers may bypass it; cleared on session close");
-                node["cheats"] = Capability("available", "player/world inspection, value freeze, noclip, safe teleport, and constant-return-value method hooks; cleared on session close");
-                node["progression"] = Capability("available", "read-only progression/story/achievement/condition state, ScriptableObject and TextAsset inspection");
+                node["playData"] = BridgeRouter.Capability(providers.Count > 0 ? "available" : "unavailable", "explicit observed provider; snapshot only");
+                node["gameConsole"] = BridgeRouter.Capability(consoles.Count > 0 ? "available" : "unavailable", "identified IngameDebugConsole / Quantum Console API only; output is logs captured during the call");
+                node["translation.control"] = BridgeRouter.Capability(TranslationSuppressor.EnsurePatched() ? "available" : "unavailable", TranslationSuppressor.ControlReason);
+                node["mosaic"] = BridgeRouter.Capability("available", "read-only name match on renderer/UI graphic materials and camera effects");
+                node["demosaic.actions"] = BridgeRouter.Capability(DemosaicBridge.ActionsAvailable ? "available" : "unavailable", DemosaicBridge.ActionsReason);
+                node["timeScale"] = BridgeRouter.Capability("available", "game speed multiplier re-applied every frame; game pause preserved");
+                node["values.search"] = BridgeRouter.Capability("available", "read-only scan of field-backed interop properties of live MonoBehaviours, ScriptableObjects and game statics, up to two levels deep; no getters");
+                node["methods.hook"] = BridgeRouter.Capability("available", "Harmony skip prefix and constant return value via Il2CppInterop detour; inlined or native callers may bypass it; cleared on session close");
+                node["cheats"] = BridgeRouter.Capability("available", "player/world inspection, value freeze, noclip, safe teleport, and constant-return-value method hooks; cleared on session close");
+                node["progression"] = BridgeRouter.Capability("available", "read-only progression/story/achievement/condition state, ScriptableObject and TextAsset inspection");
                 return node;
             }
-            if (path == "/playdata") return entries.ReadPlayData(args);
-            if (path == "/cmd") return entries.SendCommand(args);
             if (path == "/objects/release" && args["all"].AsBool) { entries.Clear(); statFinder.Clear(); }
             if (path.StartsWith("/objects/", StringComparison.Ordinal)) return access.Execute(path.Substring(9), args);
-            if (path == "/types/search") return TypeSearch.Search(args);
-            if (path == "/translation/state") return TranslationState.Read();
-            if (path == "/translation/set") return TranslationState.Set(args);
-            if (path == "/time/scale") return SpeedNode(args);
-            if (path == "/hooks/set") return MethodHooks.Set(args, access.HookTarget);
-            if (path == "/hooks") return MethodHooks.List();
-            if (path == "/hooks/clear") return MethodHooks.Clear();
-            if (path == "/demosaic/config") return DemosaicBridge.Config(args);
-            if (path == "/demosaic/action") return DemosaicBridge.Action(args);
-            if (path == "/mosaic/apply") return LiveDemosaic.Apply(args, mosaicHost);
-            if (path == "/mosaic/revert") return LiveDemosaic.RevertRequest(args, mosaicHost);
-            if (path == "/cheats/apply") return CheatExecutor.Apply(args, worldHost);
-            return new JSONObject { ["state"] = "not-executed", ["error"] = "capability-unavailable" };
-        }
-
-        private static JSONNode Capability(string status, string reason)
-        {
-            return new JSONObject { ["status"] = status, ["reason"] = reason };
+            return BridgeRouter.DispatchCommonRoute(path, args, commonRoutes)
+                ?? BridgeRouter.Unavailable("capability-unavailable");
         }
 
         internal static void Stop()
         {
-            protocol?.Close();
-            host?.Stop();
+            BridgeRouter.RemoveHandshakeFile(handshake);
+            try { protocol?.Close(); } catch { }
+            try { host?.Stop(); } catch { }
             access?.Clear();
             entries?.Clear();
             statFinder.Clear();
-            try { if (!String.IsNullOrEmpty(handshake)) File.Delete(handshake); } catch { }
+        }
+    }
+
+    // 独立静态 helper（零 BasePlugin / UnityEngine 编译期强绑定），便于 Il2CppNativeRuntimeTests 直接单测 Harmony Finalizer 垫片
+    public static class SceneLoadedShim
+    {
+        private static readonly HashSet<MethodInfo> _shimmedMethods = new HashSet<MethodInfo>();
+        private static Action<string> _warnLog;
+
+        public static bool InstallSceneLoadedUnstripShim(Action<string> infoLog, Action<string> warnLog)
+        {
+            return InstallSceneLoadedUnstripShim(null, infoLog, warnLog);
+        }
+
+        public static bool InstallSceneLoadedUnstripShim(Type sceneManagerTypeOverride, Action<string> infoLog, Action<string> warnLog)
+        {
+            try
+            {
+                var smType = sceneManagerTypeOverride
+                    ?? FontFallback.FindType("UnityEngine.SceneManagement.SceneManager", "UnityEngine.CoreModule", "UnityEngine");
+                if (smType == null) return false;
+
+                const BindingFlags staticFlags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+                var addMethod = smType.GetMethod("add_sceneLoaded", staticFlags);
+                var prop = smType.GetProperty("sceneLoaded", staticFlags);
+                var getMethod = smType.GetMethod("get_sceneLoaded", staticFlags) ?? (prop != null ? prop.GetGetMethod(true) : null);
+                var setMethod = smType.GetMethod("set_sceneLoaded", staticFlags) ?? (prop != null ? prop.GetSetMethod(true) : null);
+                if (addMethod == null || getMethod == null || setMethod == null)
+                    return false;
+                if (addMethod.GetParameters().Length != 1 || setMethod.GetParameters().Length != 1)
+                    return false;
+
+                if (warnLog != null) _warnLog = warnLog;
+                lock (_shimmedMethods)
+                {
+                    if (_shimmedMethods.Contains(addMethod)) return true;
+                    var finalizer = new HarmonyLib.HarmonyMethod(
+                        typeof(SceneLoadedShim).GetMethod("SceneLoadedAddFinalizer", BindingFlags.Static | BindingFlags.NonPublic));
+                    var harmony = new HarmonyLib.Harmony("UnityTools.SceneLoadedUnstripShim");
+                    harmony.Patch(addMethod, finalizer: finalizer);
+                    _shimmedMethods.Add(addMethod);
+                }
+                if (infoLog != null) infoLog("sceneLoaded unstrip shim installed on " + smType.FullName);
+                return true;
+            }
+            catch (Exception error)
+            {
+                if (warnLog != null) warnLog("sceneLoaded unstrip shim install failed: " + (error.InnerException ?? error).Message);
+                return false;
+            }
+        }
+
+        private static Exception SceneLoadedAddFinalizer(Exception __exception, object __0, MethodBase __originalMethod)
+        {
+            if (!(__exception is NotSupportedException))
+                return __exception;
+            var smType = __originalMethod != null ? __originalMethod.DeclaringType : null;
+            if (TryFallbackSetSceneLoaded(smType, __0, _warnLog))
+                return null;
+            return __exception;
+        }
+
+        public static bool TryFallbackSetSceneLoaded(Type sceneManagerType, object addedHandler, Action<string> warnLog)
+        {
+            if (sceneManagerType == null || FontFallback.IsUnityNull(addedHandler)) return false;
+            try
+            {
+                const BindingFlags staticFlags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+                var prop = sceneManagerType.GetProperty("sceneLoaded", staticFlags);
+                var getMethod = sceneManagerType.GetMethod("get_sceneLoaded", staticFlags) ?? (prop != null ? prop.GetGetMethod(true) : null);
+                var setMethod = sceneManagerType.GetMethod("set_sceneLoaded", staticFlags) ?? (prop != null ? prop.GetSetMethod(true) : null);
+                if (getMethod == null || setMethod == null) return false;
+                var setParams = setMethod.GetParameters();
+                if (setParams.Length != 1) return false;
+                var handlerType = setParams[0].ParameterType;
+                if (!handlerType.IsInstanceOfType(addedHandler)) return false;
+
+                var current = getMethod.Invoke(null, null);
+                var combined = FontFallback.CombineSceneLoadedHandler(current, addedHandler, handlerType, warnLog);
+                if (combined == null) return false;
+                setMethod.Invoke(null, new[] { combined });
+                return true;
+            }
+            catch (Exception error)
+            {
+                if (warnLog != null) warnLog("sceneLoaded fallback combine failed: " + (error.InnerException ?? error).Message);
+                return false;
+            }
         }
     }
 
     public sealed class BridgeDispatcher : MonoBehaviour
     {
-        private static readonly Stopwatch FrameWatch = new Stopwatch();
         private static int _tickCount;
 
         public BridgeDispatcher(IntPtr handle) : base(handle) { }
@@ -606,24 +599,13 @@ namespace UnityTools
         {
             if ((_tickCount++ & 63) == 0 && UnityToolsBridgeIl2Cpp.SessionActive && !Application.runInBackground)
                 Application.runInBackground = true; // 游戏自己改回 false 时写回：失焦不暂停主线程（每 64 帧查一次）
-
-            bool hasQueue = !UnityToolsBridgeIl2Cpp.Queue.IsEmpty;
-            bool hasPending = UnityToolsBridgeIl2Cpp.HasPendingFrames;
-            bool speedActive = UnityToolsBridgeIl2Cpp.Speed.Active;
-            bool freezeActive = UnityToolsBridgeIl2Cpp.Freeze.Active;
-            bool demosaicActive = SafeRendererDemosaic.IsActive;
-            if (!hasQueue && !hasPending && !speedActive && !freezeActive && !demosaicActive) return;
-
-            if (hasQueue || hasPending)
-            {
-                FrameWatch.Restart();
-                Action action;
-                while (FrameWatch.ElapsedMilliseconds < 4 && UnityToolsBridgeIl2Cpp.Queue.TryDequeue(out action))
-                    action();
-            }
-            if (speedActive) UnityToolsBridgeIl2Cpp.ApplySpeed();
-            if (freezeActive) UnityToolsBridgeIl2Cpp.Freeze.Tick();
-            if (demosaicActive) SafeRendererDemosaic.Tick(Time.realtimeSinceStartup);
+            BridgeFramePump.PumpFrame(
+                UnityToolsBridgeIl2Cpp.Queue,
+                UnityToolsBridgeIl2Cpp.Protocol,
+                UnityToolsBridgeIl2Cpp.Speed,
+                UnityToolsBridgeIl2Cpp.Freeze,
+                UnityToolsBridgeIl2Cpp.ApplySpeedAction,
+                UnityToolsBridgeIl2Cpp.TickDemosaicAction);
         }
         private void OnApplicationQuit() { UnityToolsBridgeIl2Cpp.Stop(); }
     }

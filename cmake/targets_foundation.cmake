@@ -1,0 +1,77 @@
+# Layer 0: Foundation & binary archive/script parsers (ZERO Qt6::Widgets)
+
+add_library(agt_foundation STATIC
+    src/foundation/Result.h
+    src/foundation/BilingualText.h
+    src/foundation/AppPaths.h
+    src/foundation/AppPaths.cpp
+    src/foundation/BackupStore.h
+    src/foundation/BackupStore.cpp
+    src/foundation/SafeFs.h
+    src/foundation/SafeFs.cpp
+    src/foundation/IniDocument.h
+    src/foundation/IniDocument.cpp
+    src/foundation/ArchiveUtil.h
+    src/foundation/ArchiveUtil.cpp
+    src/foundation/ProcessSupervisor.h
+    src/foundation/ProcessSupervisor.cpp
+    src/foundation/DllInjector.h
+    src/foundation/DllInjector.cpp
+    src/foundation/ConfigManager.h
+    src/foundation/ConfigManager.cpp
+    src/foundation/LogManager.h
+    src/foundation/ShutdownDiagnostics.h
+)
+target_include_directories(agt_foundation
+    PUBLIC
+        "${CMAKE_SOURCE_DIR}/src"
+)
+target_link_libraries(agt_foundation
+    PUBLIC
+        Qt6::Core
+    PRIVATE
+        miniz_static
+        $<$<BOOL:${WIN32}>:version>
+        $<$<BOOL:${WIN32}>:shell32>
+        $<$<BOOL:${WIN32}>:advapi32>
+        $<$<BOOL:${WIN32}>:user32>
+)
+if(WIN32)
+    target_compile_definitions(agt_foundation PUBLIC _WIN32_WINNT=0x0A00)
+endif()
+
+add_library(agt_parsers STATIC
+    src/parsers/RubyMarshal.h
+    src/parsers/detail/RubyMarshalInternal.h
+    src/parsers/RubyMarshalReader.cpp
+    src/parsers/RubyMarshalWriter.cpp
+    src/parsers/RgssArchive.h
+    src/parsers/RgssArchive.cpp
+    src/parsers/WolfDatParser.h
+    src/parsers/detail/WolfDatInternal.h
+    src/parsers/WolfDatParser.cpp
+    src/parsers/WolfDatSpans.cpp
+    src/parsers/DxArchive.h
+    src/parsers/detail/DxArchiveInternal.h
+    src/parsers/DxArchiveCipher.cpp
+    src/parsers/DxArchive.cpp
+    src/parsers/UnrealPakLocres.h
+    src/parsers/detail/UnrealPakLocresInternal.h
+    src/parsers/UnrealPak.cpp
+    src/parsers/UnrealLocres.cpp
+    src/parsers/GodotPck.h
+    src/parsers/GodotPck.cpp
+    src/parsers/GameMakerDataWin.h
+    src/parsers/GameMakerDataWin.cpp
+)
+target_include_directories(agt_parsers
+    PUBLIC
+        "${CMAKE_SOURCE_DIR}/src"
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/src/parsers/detail"
+)
+target_link_libraries(agt_parsers
+    PUBLIC
+        agt_foundation
+        Qt6::Core
+)

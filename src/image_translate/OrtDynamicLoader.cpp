@@ -1,6 +1,6 @@
-#include "OrtDynamicLoader.h"
+#include "image_translate/OrtDynamicLoader.h"
 
-#include "Deployment.h"
+#include "foundation/AppPaths.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -116,7 +116,7 @@ QStringList candidateVendorSubdirs(const QString &vendorImageTranslateDir)
         baseDirs.append(QDir::cleanPath(appDir + QStringLiteral("/vendor/image-translate")));
         baseDirs.append(QDir::cleanPath(appDir));
     }
-    const QDir vDir = deployment::vendorDir();
+    const QDir vDir(agt::paths::vendorDir());
     if (vDir.exists())
         baseDirs.append(QDir::cleanPath(vDir.absoluteFilePath(QStringLiteral("image-translate"))));
     return baseDirs;

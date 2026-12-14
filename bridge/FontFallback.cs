@@ -1,43 +1,13 @@
 using System;
-using System.Collections;
 using System.Collections.Generic;
 using System.IO;
-using System.Reflection;
-using System.Runtime.InteropServices;
 
 namespace UnityTools
 {
-    // 通用纯反射 TMP 字体回退（Mono / IL2CPP 双运行时共用，零 TMPro / TextRenderingModule / Il2CppInterop 编译期引用）。
-    // Tier 1（Unity 6000+）：TMP_FontAsset.CreateFontAsset(string, ...) 直接从 TTF 建动态 SDF 字体；
-    // Tier 2（Unity 2019–2022）：new Font(path) 或 IL2CPP Internal_CreateFontFromPath icall / CreateDynamicFontFromOSFont → CreateFontAsset(Font, ...)；
-    // 双层去重挂载到 TMP_Settings.fallbackFontAssets + 全部存活 TMP_FontAsset.fallbackFontAssetTable，并在 SceneManager.sceneLoaded 持续补挂。
-    // 绝不向游戏抛出未捕获异常。
-    public static partial class FontFallback
+    // 通用纯反射 TMP 字体回退门面（Mono / IL2CPP 双运行时共用，零 TMPro / TextRenderingModule / Il2CppInterop 编译期引用）。
+    // 组合 FontPathResolver、FontReflectionOps 与 FontAssetFactory 完成路径解析、双阶梯字体资产创建与去重挂载。
+    public static class FontFallback
     {
-        private const BindingFlags StaticFlags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
-        private const BindingFlags InstanceFlags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
-        private const int HideFlagsDontUnloadUnusedAsset = 32;
-
-        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-        private delegate void InternalCreateFontFromPathDelegate(IntPtr self, IntPtr path);
-
-        private struct TypePair : IEquatable<TypePair>
-        {
-            public readonly Type Source;
-            public readonly Type Target;
-            public TypePair(Type source, Type target) { Source = source; Target = target; }
-            public bool Equals(TypePair other) { return Source == other.Source && Target == other.Target; }
-            public override bool Equals(object obj) { return obj is TypePair && Equals((TypePair)obj); }
-            public override int GetHashCode() { return ((Source != null ? Source.GetHashCode() : 0) * 397) ^ (Target != null ? Target.GetHashCode() : 0); }
-        }
-
-        private sealed class ListAccessors
-        {
-            public PropertyInfo CountProp;
-            public MethodInfo GetItem;
-            public MethodInfo AddMethod;
-        }
-
         public sealed class RuntimeEnv
         {
             public Type TmpFontAssetType;
@@ -65,13 +35,11 @@ namespace UnityTools
         private static bool _loggedNoTmp;
         private static bool _loggedDeferred;
         private static bool _loggedAttached;
-        private static readonly Dictionary<TypePair, MethodInfo> _castMethodCache = new Dictionary<TypePair, MethodInfo>();
-        private static readonly Dictionary<TypePair, ListAccessors> _listAccessCache = new Dictionary<TypePair, ListAccessors>();
 
         // 可选准入谓词（默认 null = 总是挂载，供桥接层按翻译是否启用延迟执行 FindObjectsOfTypeAll）
         public static Func<bool> ShouldAttach;
-        public static int CastCacheCount { get { return _castMethodCache.Count; } }
-        public static int ListCacheCount { get { return _listAccessCache.Count; } }
+        public static int CastCacheCount { get { return FontReflectionOps.CastCacheCount; } }
+        public static int ListCacheCount { get { return FontReflectionOps.ListCacheCount; } }
 
         public static void ResetForTests()
         {
@@ -85,8 +53,7 @@ namespace UnityTools
             _loggedNoTmp = false;
             _loggedDeferred = false;
             _loggedAttached = false;
-            _castMethodCache.Clear();
-            _listAccessCache.Clear();
+            FontReflectionOps.ResetCaches();
             ShouldAttach = null;
         }
 
@@ -103,19 +70,19 @@ namespace UnityTools
                 _installed = true;
                 _activeLog = log;
 
-                var gameRoot = ResolveGameRoot(gameRootOverride);
-                var configuredFont = ReadConfiguredOverrideFont(gameRoot);
-                var fontPath = ResolveFontPath(gameRoot, configuredFont, null);
+                var gameRoot = FontPathResolver.ResolveGameRoot(gameRootOverride);
+                var configuredFont = FontPathResolver.ReadConfiguredOverrideFont(gameRoot);
+                var fontPath = FontPathResolver.ResolveFontPath(gameRoot, configuredFont, null);
                 if (String.IsNullOrEmpty(fontPath))
                 {
-                    SafeLog(log, "font fallback: no font file found; skipped");
+                    FontReflectionOps.SafeLog(log, "font fallback: no font file found; skipped");
                     return;
                 }
 
-                var env = envOverride ?? DiscoverRuntimeEnv();
+                var env = envOverride ?? FontAssetFactory.DiscoverRuntimeEnv();
                 if (env == null)
                 {
-                    if (!_loggedNoTmp) { _loggedNoTmp = true; SafeLog(log, "font fallback: runtime env unavailable; skipped"); }
+                    if (!_loggedNoTmp) { _loggedNoTmp = true; FontReflectionOps.SafeLog(log, "font fallback: runtime env unavailable; skipped"); }
                     return;
                 }
 
@@ -135,7 +102,7 @@ namespace UnityTools
                     if (!_loggedNoTmp)
                     {
                         _loggedNoTmp = true;
-                        SafeLog(log, _sceneSubscribed
+                        FontReflectionOps.SafeLog(log, _sceneSubscribed
                             ? "font fallback: TMPro not loaded yet; will retry on sceneLoaded"
                             : "font fallback: TMPro not loaded; skipped");
                     }
@@ -146,41 +113,13 @@ namespace UnityTools
             }
             catch (Exception error)
             {
-                SafeLog(log, "font fallback: install failed: " + Unwrap(error).Message);
+                FontReflectionOps.SafeLog(log, "font fallback: install failed: " + FontReflectionOps.Unwrap(error).Message);
             }
         }
 
         public static string ResolveFontPath(string gameRoot, string configuredFontName = null, string osFontsDir = null)
         {
-            try
-            {
-                if (!String.IsNullOrEmpty(gameRoot))
-                {
-                    var bundled = Path.Combine(Path.Combine(gameRoot, "fonts"), "MapleMono-NF-CN-Regular.ttf");
-                    if (File.Exists(bundled)) return bundled;
-                }
-
-                var fontsDir = osFontsDir;
-                if (String.IsNullOrEmpty(fontsDir))
-                {
-                    try { fontsDir = Environment.GetFolderPath(Environment.SpecialFolder.Fonts); } catch { }
-                    if (String.IsNullOrEmpty(fontsDir)) fontsDir = @"C:\Windows\Fonts";
-                }
-
-                var custom = configuredFontName == null ? "" : configuredFontName.Trim();
-                if (custom.Length > 0)
-                {
-                    if (File.Exists(custom)) return custom;
-                    var matched = MatchFontInDirectory(fontsDir, custom);
-                    if (!String.IsNullOrEmpty(matched)) return matched;
-                }
-
-                return PickFallbackOsFont(fontsDir);
-            }
-            catch
-            {
-                return null;
-            }
+            return FontPathResolver.ResolveFontPath(gameRoot, configuredFontName, osFontsDir);
         }
 
         public static bool TryCreateAndAttach(RuntimeEnv env, string fontPath, Action<string> log, string configuredFontName = null)
@@ -189,43 +128,43 @@ namespace UnityTools
             {
                 if (env == null || env.TmpFontAssetType == null)
                 {
-                    if (!_loggedNoTmp) { _loggedNoTmp = true; SafeLog(log, "font fallback: TMPro not loaded; skipped"); }
+                    if (!_loggedNoTmp) { _loggedNoTmp = true; FontReflectionOps.SafeLog(log, "font fallback: TMPro not loaded; skipped"); }
                     return false;
                 }
                 if (String.IsNullOrEmpty(fontPath))
                 {
-                    SafeLog(log, "font fallback: empty font path; skipped");
+                    FontReflectionOps.SafeLog(log, "font fallback: empty font path; skipped");
                     return false;
                 }
 
-                var settingsInstance = GetTmpSettingsInstance(env.TmpSettingsType);
-                var liveFonts = FindLiveFontAssets(env);
+                var settingsInstance = FontReflectionOps.GetTmpSettingsInstance(env.TmpSettingsType);
+                var liveFonts = FontReflectionOps.FindLiveFontAssets(env);
 
                 // 纯 uGUI 游戏或首个 TMP 场景尚未加载：TMP_Settings.instance == null 且无存活 TMP_FontAsset，安全延后防 NRE
-                if (IsUnityNull(_fallbackAsset) && IsUnityNull(settingsInstance) && liveFonts.Count == 0)
+                if (FontReflectionOps.IsUnityNull(_fallbackAsset) && FontReflectionOps.IsUnityNull(settingsInstance) && liveFonts.Count == 0)
                 {
                     if (!_loggedDeferred)
                     {
                         _loggedDeferred = true;
-                        SafeLog(log, "font fallback: TMP_Settings.instance is null and no live TMP_FontAsset; deferring to sceneLoaded");
+                        FontReflectionOps.SafeLog(log, "font fallback: TMP_Settings.instance is null and no live TMP_FontAsset; deferring to sceneLoaded");
                     }
                     return false;
                 }
 
                 string tierUsed = "cached";
-                if (IsUnityNull(_fallbackAsset))
+                if (FontReflectionOps.IsUnityNull(_fallbackAsset))
                 {
-                    var created = CreateFallbackAsset(env, fontPath, configuredFontName, log, out tierUsed);
-                    if (IsUnityNull(created)) return false;
+                    var created = FontAssetFactory.CreateFallbackAsset(env, fontPath, configuredFontName, log, out tierUsed);
+                    if (FontReflectionOps.IsUnityNull(created)) return false;
                     _fallbackAsset = created;
-                    MarkPersistent(env, _fallbackAsset);
+                    FontReflectionOps.MarkPersistent(env, _fallbackAsset);
                 }
 
                 EnsureMaterialShader(_fallbackAsset, liveFonts, env.MaterialType, log);
 
                 var settingsAdded = false;
-                if (!IsUnityNull(settingsInstance))
-                    settingsAdded = AttachToTmpSettings(env.TmpSettingsType, settingsInstance, _fallbackAsset);
+                if (!FontReflectionOps.IsUnityNull(settingsInstance))
+                    settingsAdded = FontReflectionOps.AttachToTmpSettings(env.TmpSettingsType, settingsInstance, _fallbackAsset);
 
                 int attachedLive = 0;
                 for (int i = 0; i < liveFonts.Count; ++i)
@@ -236,15 +175,15 @@ namespace UnityTools
                 if (!_loggedAttached || settingsAdded || attachedLive > 0)
                 {
                     _loggedAttached = true;
-                    SafeLog(log, "font fallback: ready (" + Path.GetFileName(fontPath) + ", " + tierUsed
-                        + ", settings=" + (settingsAdded ? "added" : (IsUnityNull(settingsInstance) ? "null" : "present"))
+                    FontReflectionOps.SafeLog(log, "font fallback: ready (" + Path.GetFileName(fontPath) + ", " + tierUsed
+                        + ", settings=" + (settingsAdded ? "added" : (FontReflectionOps.IsUnityNull(settingsInstance) ? "null" : "present"))
                         + ", live=" + liveFonts.Count + ", attached=" + attachedLive + ")");
                 }
                 return true;
             }
             catch (Exception error)
             {
-                SafeLog(log, "font fallback: attach failed: " + Unwrap(error).Message);
+                FontReflectionOps.SafeLog(log, "font fallback: attach failed: " + FontReflectionOps.Unwrap(error).Message);
                 return false;
             }
         }
@@ -253,52 +192,52 @@ namespace UnityTools
         {
             try
             {
-                if (IsUnityNull(fallbackAsset)) return false;
-                var material = GetMemberValue(fallbackAsset, "material");
-                var shader = IsUnityNull(material) ? null : GetMemberValue(material, "shader");
-                if (!IsUnityNull(material) && !IsUnityNull(shader)) return true;
+                if (FontReflectionOps.IsUnityNull(fallbackAsset)) return false;
+                var material = FontReflectionOps.GetMemberValue(fallbackAsset, "material");
+                var shader = FontReflectionOps.IsUnityNull(material) ? null : FontReflectionOps.GetMemberValue(material, "shader");
+                if (!FontReflectionOps.IsUnityNull(material) && !FontReflectionOps.IsUnityNull(shader)) return true;
 
                 object donorShader = null;
                 if (liveFonts != null)
                 {
                     foreach (var candidate in liveFonts)
                     {
-                        if (IsUnityNull(candidate) || SameObject(candidate, fallbackAsset)) continue;
-                        var candMat = GetMemberValue(candidate, "material");
-                        if (IsUnityNull(candMat)) continue;
-                        var candShader = GetMemberValue(candMat, "shader");
-                        if (!IsUnityNull(candShader)) { donorShader = candShader; break; }
+                        if (FontReflectionOps.IsUnityNull(candidate) || FontReflectionOps.SameObject(candidate, fallbackAsset)) continue;
+                        var candMat = FontReflectionOps.GetMemberValue(candidate, "material");
+                        if (FontReflectionOps.IsUnityNull(candMat)) continue;
+                        var candShader = FontReflectionOps.GetMemberValue(candMat, "shader");
+                        if (!FontReflectionOps.IsUnityNull(candShader)) { donorShader = candShader; break; }
                     }
                 }
-                if (IsUnityNull(donorShader)) return false;
+                if (FontReflectionOps.IsUnityNull(donorShader)) return false;
 
-                if (IsUnityNull(material))
+                if (FontReflectionOps.IsUnityNull(material))
                 {
-                    var matType = materialType ?? GetMemberDeclaredType(fallbackAsset.GetType(), "material");
-                    material = ConstructMaterial(matType, donorShader);
-                    if (IsUnityNull(material)) return false;
-                    SetMemberValue(fallbackAsset, "material", material);
-                    SetDontUnloadUnusedAsset(material);
+                    var matType = materialType ?? FontReflectionOps.GetMemberDeclaredType(fallbackAsset.GetType(), "material");
+                    material = FontReflectionOps.ConstructMaterial(matType, donorShader);
+                    if (FontReflectionOps.IsUnityNull(material)) return false;
+                    FontReflectionOps.SetMemberValue(fallbackAsset, "material", material);
+                    FontReflectionOps.SetDontUnloadUnusedAsset(material);
                 }
                 else
                 {
-                    SetMemberValue(material, "shader", donorShader);
+                    FontReflectionOps.SetMemberValue(material, "shader", donorShader);
                 }
 
-                var atlasTex = GetAtlasTexture(fallbackAsset);
-                if (!IsUnityNull(atlasTex)) InvokeMaterialSetter(material, "SetTexture", "_MainTex", atlasTex);
+                var atlasTex = FontReflectionOps.GetAtlasTexture(fallbackAsset);
+                if (!FontReflectionOps.IsUnityNull(atlasTex)) FontReflectionOps.InvokeMaterialSetter(material, "SetTexture", "_MainTex", atlasTex);
 
-                var atlasWidth = GetIntMember(fallbackAsset, "atlasWidth", 1024);
-                var atlasHeight = GetIntMember(fallbackAsset, "atlasHeight", 1024);
-                var atlasPadding = GetIntMember(fallbackAsset, "atlasPadding", 9);
-                InvokeMaterialSetter(material, "SetFloat", "_TextureWidth", (float)atlasWidth);
-                InvokeMaterialSetter(material, "SetFloat", "_TextureHeight", (float)atlasHeight);
-                InvokeMaterialSetter(material, "SetFloat", "_GradientScale", (float)(atlasPadding + 1));
+                var atlasWidth = FontReflectionOps.GetIntMember(fallbackAsset, "atlasWidth", 1024);
+                var atlasHeight = FontReflectionOps.GetIntMember(fallbackAsset, "atlasHeight", 1024);
+                var atlasPadding = FontReflectionOps.GetIntMember(fallbackAsset, "atlasPadding", 9);
+                FontReflectionOps.InvokeMaterialSetter(material, "SetFloat", "_TextureWidth", (float)atlasWidth);
+                FontReflectionOps.InvokeMaterialSetter(material, "SetFloat", "_TextureHeight", (float)atlasHeight);
+                FontReflectionOps.InvokeMaterialSetter(material, "SetFloat", "_GradientScale", (float)(atlasPadding + 1));
                 return true;
             }
             catch (Exception error)
             {
-                SafeLog(log, "font fallback: shader borrow failed: " + Unwrap(error).Message);
+                FontReflectionOps.SafeLog(log, "font fallback: shader borrow failed: " + FontReflectionOps.Unwrap(error).Message);
                 return false;
             }
         }
@@ -307,32 +246,87 @@ namespace UnityTools
         {
             try
             {
-                if (IsUnityNull(targetFontAsset) || IsUnityNull(fallbackFontAsset)) return false;
-                if (SameObject(targetFontAsset, fallbackFontAsset)) return false;
+                if (FontReflectionOps.IsUnityNull(targetFontAsset) || FontReflectionOps.IsUnityNull(fallbackFontAsset)) return false;
+                if (FontReflectionOps.SameObject(targetFontAsset, fallbackFontAsset)) return false;
 
-                var table = GetMemberValue(targetFontAsset, "fallbackFontAssetTable")
-                    ?? GetMemberValue(targetFontAsset, "m_FallbackFontAssetTable");
+                var table = FontReflectionOps.GetMemberValue(targetFontAsset, "fallbackFontAssetTable")
+                    ?? FontReflectionOps.GetMemberValue(targetFontAsset, "m_FallbackFontAssetTable");
                 if (table == null)
                 {
-                    var memberType = GetMemberDeclaredType(targetFontAsset.GetType(), "fallbackFontAssetTable")
-                        ?? GetMemberDeclaredType(targetFontAsset.GetType(), "m_FallbackFontAssetTable");
+                    var memberType = FontReflectionOps.GetMemberDeclaredType(targetFontAsset.GetType(), "fallbackFontAssetTable")
+                        ?? FontReflectionOps.GetMemberDeclaredType(targetFontAsset.GetType(), "m_FallbackFontAssetTable");
                     if (memberType != null)
                     {
                         try { table = Activator.CreateInstance(memberType); } catch { }
                         if (table != null)
                         {
-                            if (!SetMemberValue(targetFontAsset, "fallbackFontAssetTable", table))
-                                SetMemberValue(targetFontAsset, "m_FallbackFontAssetTable", table);
+                            if (!FontReflectionOps.SetMemberValue(targetFontAsset, "fallbackFontAssetTable", table))
+                                FontReflectionOps.SetMemberValue(targetFontAsset, "m_FallbackFontAssetTable", table);
                         }
                     }
                 }
                 if (table == null) return false;
-                return ListAddUnique(table, fallbackFontAsset);
+                return FontReflectionOps.ListAddUnique(table, fallbackFontAsset);
             }
             catch
             {
                 return false;
             }
+        }
+
+        public static void EnsureAttachedNow()
+        {
+            if (!_installed || _activeEnv == null || String.IsNullOrEmpty(_activeFontPath)) return;
+            if (ShouldAttach != null && !ShouldAttach()) return;
+            try
+            {
+                if (!_sceneSubscribed) SubscribeSceneLoaded(_activeEnv, _activeLog);
+                if (_activeEnv.TmpFontAssetType == null || _activeEnv.TmpSettingsType == null || _activeEnv.UnityFontType == null)
+                {
+                    if (_activeEnv.RefreshMissingTypes != null) _activeEnv.RefreshMissingTypes(_activeEnv);
+                    else FontAssetFactory.RefreshRuntimeEnv(_activeEnv);
+                }
+                if (_activeEnv.TmpFontAssetType != null)
+                    TryCreateAndAttach(_activeEnv, _activeFontPath, _activeLog, _activeConfiguredFont);
+            }
+            catch (Exception error)
+            {
+                FontReflectionOps.SafeLog(_activeLog, "font fallback: deferred attach failed: " + FontReflectionOps.Unwrap(error).Message);
+            }
+        }
+
+        public static bool IsUnityNull(object obj) { return FontReflectionOps.IsUnityNull(obj); }
+        public static Type FindType(string fullName, params string[] assemblyHints) { return FontReflectionOps.FindType(fullName, assemblyHints); }
+        internal static IntPtr TryGetIl2CppPointer(object obj) { return FontReflectionOps.TryGetIl2CppPointer(obj); }
+        internal static bool VerifyCanRenderCjk(RuntimeEnv env, object fontAsset) { return FontAssetFactory.VerifyCanRenderCjk(env, fontAsset); }
+        internal static object CombineSceneLoadedHandler(object current, object added, Type handlerType, Action<string> log)
+        {
+            return FontAssetFactory.CombineSceneLoadedHandler(current, added, handlerType, log);
+        }
+
+        private static void SubscribeSceneLoaded(RuntimeEnv env, Action<string> log)
+        {
+            if (_sceneSubscribed) return;
+            var openHandler = typeof(FontFallback).GetMethod("OnSceneLoaded", FontReflectionOps.StaticFlags);
+            if (FontAssetFactory.SubscribeSceneLoaded(env, openHandler, log))
+                _sceneSubscribed = true;
+        }
+
+        private static void OnSceneLoaded<TScene, TMode>(TScene scene, TMode mode)
+        {
+            if (_activeEnv == null || String.IsNullOrEmpty(_activeFontPath)) return;
+            if (ShouldAttach != null && !ShouldAttach()) return;
+            if (_activeEnv.TmpFontAssetType == null || _activeEnv.TmpSettingsType == null || _activeEnv.UnityFontType == null)
+            {
+                try
+                {
+                    if (_activeEnv.RefreshMissingTypes != null) _activeEnv.RefreshMissingTypes(_activeEnv);
+                    else FontAssetFactory.RefreshRuntimeEnv(_activeEnv);
+                }
+                catch { }
+            }
+            if (_activeEnv.TmpFontAssetType != null)
+                TryCreateAndAttach(_activeEnv, _activeFontPath, _activeLog, _activeConfiguredFont);
         }
     }
 }

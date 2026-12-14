@@ -1,5 +1,5 @@
-#include "ImageInpainter.h"
-#include "ImageInpainterInternal.h"
+#include "image_translate/ImageInpainter.h"
+#include "detail/ImageInpainterInternal.h"
 
 #include <algorithm>
 #include <cmath>

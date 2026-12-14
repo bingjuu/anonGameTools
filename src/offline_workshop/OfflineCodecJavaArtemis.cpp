@@ -1,9 +1,9 @@
 // Copyright 2026 anonGameTools contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "OfflineCodecHelpers.h"
-#include "Deployment.h"
-#include "OfflineSimpleZip.h"
+#include "detail/OfflineCodecHelpers.h"
+#include "foundation/BackupStore.h"
+#include "foundation/ArchiveUtil.h"
 #include <QDir>
 #include <QDirIterator>
 #include <QElapsedTimer>
@@ -158,7 +158,7 @@ public:
     }
     bool canHandle(const engine::EngineProfile &profile) const override
     {
-        return profile.kind == engine::EngineKind::Java && !profile.gameDir.isEmpty();
+        return matchesOfflineCodec(profile, codecId()) && !profile.gameDir.isEmpty();
     }
 
     bool extract(const engine::EngineProfile &profile,
@@ -206,11 +206,12 @@ public:
         }
         for (const QString &jarPath : jars) {
             if (cancelFlag.load()) return false;
-            SimpleZipArchive zip;
-            if (!zip.open(jarPath)) continue;
+            agt::archive::ZipReader zip;
+            if (!zip.openFile(jarPath)) continue;
             const QString jarName = QFileInfo(jarPath).fileName();
             for (const auto &e : zip.entries()) {
                 if (cancelFlag.load()) return false;
+                if (e.isDirectory) continue;
                 const QString low = e.name.toLower();
                 if (!low.endsWith(QStringLiteral(".xml")) && !low.endsWith(QStringLiteral(".properties"))) continue;
                 QByteArray raw;
@@ -277,21 +278,21 @@ public:
         if (pending.isEmpty()) return true;
 
         QString err;
-        if (!deployment::backupPaths(profile.gameDir, touched, &err)) {
+        if (!agt::backup::backupPaths(profile.gameDir, touched, &err)) {
             outReport.error = err;
             if (errorOut) *errorOut = err;
             return false;
         }
         for (const auto &w : pending) {
             if (!writeAtomicBytes(w.first, w.second, &err)) {
-                deployment::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回 (Java XML)"), QStringLiteral("Offline translation apply (Java XML)"));
+                agt::backup::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回 (Java XML)"), QStringLiteral("Offline translation apply (Java XML)"));
                 outReport.error = err;
                 if (errorOut) *errorOut = err;
                 return false;
             }
             ++outReport.filesModified;
         }
-        deployment::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回 (Java XML)"), QStringLiteral("Offline translation apply (Java XML)"));
+        agt::backup::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回 (Java XML)"), QStringLiteral("Offline translation apply (Java XML)"));
         return true;
     }
 };
@@ -588,7 +589,7 @@ public:
     }
     bool canHandle(const engine::EngineProfile &profile) const override
     {
-        return profile.kind == engine::EngineKind::Artemis && !profile.gameDir.isEmpty();
+        return matchesOfflineCodec(profile, codecId()) && !profile.gameDir.isEmpty();
     }
 
     bool extract(const engine::EngineProfile &profile,
@@ -674,21 +675,21 @@ public:
         if (pending.isEmpty()) return true;
 
         QString err;
-        if (!deployment::backupPaths(profile.gameDir, touched, &err)) {
+        if (!agt::backup::backupPaths(profile.gameDir, touched, &err)) {
             outReport.error = err;
             if (errorOut) *errorOut = err;
             return false;
         }
         for (const auto &w : pending) {
             if (!writeAtomicBytes(w.first, w.second, &err)) {
-                deployment::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回 (Artemis)"), QStringLiteral("Offline translation apply (Artemis)"));
+                agt::backup::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回 (Artemis)"), QStringLiteral("Offline translation apply (Artemis)"));
                 outReport.error = err;
                 if (errorOut) *errorOut = err;
                 return false;
             }
             ++outReport.filesModified;
         }
-        deployment::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回 (Artemis)"), QStringLiteral("Offline translation apply (Artemis)"));
+        agt::backup::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回 (Artemis)"), QStringLiteral("Offline translation apply (Artemis)"));
         return true;
     }
 };

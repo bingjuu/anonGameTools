@@ -1,8 +1,8 @@
 // Copyright 2026 anonGameTools contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "OfflineCodecHelpers.h"
-#include "Deployment.h"
+#include "detail/OfflineCodecHelpers.h"
+#include "foundation/BackupStore.h"
 #include <QDir>
 #include <QDirIterator>
 #include <QElapsedTimer>
@@ -85,7 +85,7 @@ public:
     }
     bool canHandle(const engine::EngineProfile &profile) const override
     {
-        return (profile.kind == engine::EngineKind::RpgMakerMv || profile.kind == engine::EngineKind::RpgMakerMz)
+        return matchesOfflineCodec(profile, codecId())
                && !locateMvMzDataDir(profile.gameDir).isEmpty();
     }
 
@@ -185,7 +185,7 @@ public:
         }
 
         QString err;
-        if (!deployment::backupPaths(profile.gameDir, touchedPaths, &err)) {
+        if (!agt::backup::backupPaths(profile.gameDir, touchedPaths, &err)) {
             outReport.error = err;
             if (errorOut) *errorOut = err;
             return false;
@@ -193,7 +193,7 @@ public:
 
         for (const auto &w : pendingWrites) {
             if (!writeAtomicBytes(w.first, w.second, &err)) {
-                deployment::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回"), QStringLiteral("Offline translation apply"));
+                agt::backup::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回"), QStringLiteral("Offline translation apply"));
                 outReport.error = err;
                 if (errorOut) *errorOut = err;
                 return false;
@@ -201,7 +201,7 @@ public:
             ++outReport.filesModified;
         }
 
-        deployment::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回"), QStringLiteral("Offline translation apply"));
+        agt::backup::finishRestorePoint(profile.gameDir, QStringLiteral("离线翻译写回"), QStringLiteral("Offline translation apply"));
         return true;
     }
 

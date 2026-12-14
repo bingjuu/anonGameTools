@@ -1,6 +1,6 @@
-#include "ImageTextRenderer.h"
+#include "image_translate/ImageTextRenderer.h"
 
-#include "Deployment.h"
+#include "foundation/AppPaths.h"
 
 #include <QCoreApplication>
 #include <QFileInfo>
@@ -61,7 +61,7 @@ QStringList loadBundledFontAndQueryFamiliesOnGuiThread()
     if (!s_registered) {
         s_registered = true;
         if (!QFontDatabase::families().contains(QStringLiteral("Maple Mono NF CN"), Qt::CaseInsensitive)) {
-            QString fontPath = deployment::findToolFile(QStringLiteral("fonts/MapleMono-NF-CN-Regular.ttf"));
+            QString fontPath = agt::paths::findToolFile(QStringLiteral("fonts/MapleMono-NF-CN-Regular.ttf"));
             if (fontPath.isEmpty()) {
                 const QString appDir = QCoreApplication::applicationDirPath();
                 for (const QString &cand : {

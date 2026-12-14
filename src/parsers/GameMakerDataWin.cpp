@@ -1,9 +1,9 @@
-#include "GameMakerDataWin.h"
+#include "parsers/GameMakerDataWin.h"
+#include "foundation/SafeFs.h"
 
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include <QSaveFile>
 
 #include <algorithm>
 #include <cstring>
@@ -63,7 +63,7 @@ uint32_t peekU32LE(const QByteArray &buf, int off)
          | (uint32_t(uint8_t(buf[off + 3])) << 24);
 }
 
-bool writeAll(QIODevice &dev, const char *data, qint64 len)
+bool writeAll(agt::fs::AtomicTempFile &dev, const char *data, qint64 len)
 {
     qint64 written = 0;
     while (written < len) {
@@ -74,7 +74,7 @@ bool writeAll(QIODevice &dev, const char *data, qint64 len)
     return true;
 }
 
-bool streamCopyRange(QFile &src, uint64_t srcOffset, uint64_t byteCount, QIODevice &dst)
+bool streamCopyRange(QFile &src, uint64_t srcOffset, uint64_t byteCount, agt::fs::AtomicTempFile &dst)
 {
     if (byteCount == 0) return true;
     if (!src.seek(qint64(srcOffset))) return false;
@@ -445,8 +445,8 @@ bool rewriteDataWinAppendTail(const QString &srcPath,
 
     // 0 changes -> byte-exact atomic stream copy
     if (replacedCount == 0) {
-        QSaveFile out(destPath);
-        if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        agt::fs::AtomicTempFile out(destPath);
+        if (!out.open()) {
             if (errorOut) *errorOut = QStringLiteral("Failed opening %1: %2").arg(destPath, out.errorString());
             return finish(DataWinStatus::IoError);
         }
@@ -660,9 +660,9 @@ bool rewriteDataWinAppendTail(const QString &srcPath,
         postChunks.push_back(std::move(pc));
     }
 
-    // Write atomically via QSaveFile
-    QSaveFile out(destPath);
-    if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    // Write atomically via agt::fs::AtomicTempFile
+    agt::fs::AtomicTempFile out(destPath);
+    if (!out.open()) {
         if (errorOut) *errorOut = QStringLiteral("Failed opening %1: %2").arg(destPath, out.errorString());
         return finish(DataWinStatus::IoError);
     }
@@ -724,7 +724,7 @@ bool rewriteDataWinAppendTail(const QString &srcPath,
         }
     }
 
-    // Close source file BEFORE QSaveFile::commit() so in-place rename succeeds on Windows!
+    // Close source file BEFORE AtomicTempFile::commit() so in-place rename succeeds on Windows!
     f.close();
 
     if (!out.commit()) {

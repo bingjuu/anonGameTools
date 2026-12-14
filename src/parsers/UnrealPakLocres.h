@@ -73,7 +73,7 @@ struct PakPatchFile {
     QByteArray bytes;
 };
 
-// Writes an unencrypted PAK v8b archive atomically via QSaveFile (compatible across UE 4.27 - 5.8).
+// Writes an unencrypted PAK v8b archive atomically via agt::fs::AtomicTempFile (compatible across UE 4.27 - 5.8).
 bool writePatchPakV8(const QString &destPakPath,
                      const QString &mountPoint,
                      const QVector<PakPatchFile> &files,

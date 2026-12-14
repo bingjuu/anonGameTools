@@ -5,7 +5,7 @@
 #include <QStringList>
 #include <QVector>
 #include <atomic>
-#include "EngineDetector.h"
+#include "detect/EngineDetector.h"
 
 namespace imgtr {
 

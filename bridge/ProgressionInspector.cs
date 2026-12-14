@@ -1,8 +1,6 @@
 using System;
-using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Globalization;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using SimpleJSON;
@@ -31,7 +29,7 @@ namespace UnityTools
     }
 
     // 数据层进度 / 剧情 / 成就 / 条件表 / 脚本文本一步式只读检视器（POST /progression/inspect，4 ms 帧预算协作让出）
-    public static partial class ProgressionInspector
+    public static class ProgressionInspector
     {
         private sealed class ReferenceComparer : IEqualityComparer<object>
         {
@@ -50,39 +48,9 @@ namespace UnityTools
 
         private const int DefaultMaxDepth = 3;
         private const int DefaultLimit = 25;
-        private const int MaxDictEntries = 64;
-        private const int MaxListEntries = 32;
         private const int MaxFieldsPerObject = 40;
         private const int MaxNodesPerRoot = 180;
         private const int MaxTextPreviewChars = 1200;
-        private const int MaxStringFieldChars = 500;
-
-        private static readonly string[] ProgressionTokens =
-        {
-            "progress", "progression", "story", "scenario", "chapter", "quest", "mission", "task",
-            "event", "flag", "flags", "achieve", "achievement", "trophy", "ending", "route",
-            "gallery", "cg", "unlock", "unlocked", "clear", "cleared", "complete", "completed",
-            "stage", "phase", "save", "savedata", "playdata", "gamedata", "profile", "record",
-            "journal", "diary", "condition", "trigger", "affection", "favor", "bond", "relationship",
-            "romance", "trust", "heroine", "dialogue", "dialog", "variable", "vars", "memory",
-            "recollection", "milestone", "codex", "album", "collection",
-            "kaisou", "shinario", "furagu", "jisseki", "koukando", "shinko", "endingu", "ruuto"
-        };
-
-        private static readonly string[] ConditionFieldTokens =
-        {
-            "id", "title", "hint", "condition", "conditiondescription", "requirement", "requirements",
-            "description", "desc", "unlock", "unlockcondition", "trigger", "flag", "flagkey",
-            "threshold", "required", "chapter", "ending", "route", "reward", "objectives",
-            "steps", "criteria", "unlocked", "achieved", "completed", "cleared"
-        };
-
-        private static readonly string[] TextAssetHintTokens =
-        {
-            "story", "scenario", "chapter", "dialogue", "dialog", "script", "ending", "route",
-            "achieve", "achievement", "quest", "mission", "event", "flag", "condition", "hint",
-            "unlock", "gallery", "cg", "save", "config", "table", "master", "data", "yarn", "nani", "ink"
-        };
 
         public static IEnumerable<JSONNode> InspectFrames(JSONNode args, ProgressionHost host)
         {
@@ -90,9 +58,9 @@ namespace UnityTools
             if (args != null && !args.IsObject) throw new InvalidOperationException("arguments-must-be-object");
 
             var query = args == null ? "" : (args["query"].Value ?? "").Trim();
-            var queryTokens = SplitQueryTokens(query);
-            int maxDepth = args != null && args["maxDepth"] != null ? Clamp(args["maxDepth"].AsInt, 1, 5) : DefaultMaxDepth;
-            int limit = args != null && args["limit"] != null ? Clamp(args["limit"].AsInt, 1, 100) : DefaultLimit;
+            var queryTokens = ProgressionSnapshotReader.SplitQueryTokens(query);
+            int maxDepth = args != null && args["maxDepth"] != null ? ProgressionSnapshotReader.Clamp(args["maxDepth"].AsInt, 1, 5) : DefaultMaxDepth;
+            int limit = args != null && args["limit"] != null ? ProgressionSnapshotReader.Clamp(args["limit"].AsInt, 1, 100) : DefaultLimit;
             bool includeAssets = args == null || args["includeAssets"] == null || args["includeAssets"].AsBool;
             bool includePlayData = args == null || args["includePlayData"] == null || args["includePlayData"].AsBool;
             bool includeManagers = args == null || args["includeManagers"] == null || args["includeManagers"].AsBool;
@@ -144,7 +112,7 @@ namespace UnityTools
                     for (int i = 0; i < rows.Count && outRows.Count < limit; ++i)
                     {
                         var r = rows[i];
-                        if (queryTokens.Count > 0 && !JsonMatchesQuery(r, query, queryTokens)) continue;
+                        if (queryTokens.Count > 0 && !ProgressionSnapshotReader.JsonMatchesQuery(r, query, queryTokens)) continue;
                         outRows.Add(r);
                     }
                     if (queryTokens.Count > 0 && outRows.Count == 0) continue;
@@ -172,11 +140,11 @@ namespace UnityTools
                     }
                 }
 
-                var staticTypes = host.FindStaticTypes != null ? host.FindStaticTypes() : DefaultStaticTypes();
+                var staticTypes = host.FindStaticTypes != null ? host.FindStaticTypes() : ProgressionSnapshotReader.DefaultStaticTypes();
                 foreach (var type in staticTypes)
                 {
                     if (clock.ElapsedMilliseconds >= 4) { yield return null; clock = Stopwatch.StartNew(); }
-                    if (type == null || !ShouldScanStaticType(type, query, queryTokens, host)) continue;
+                    if (type == null || !ProgressionSnapshotReader.ShouldScanStaticType(type, query, queryTokens, host)) continue;
                     ScanProgressionRoot(type, true, "static-type", query, queryTokens, maxDepth, host, seen, stateCandidates);
                 }
             }
@@ -281,17 +249,20 @@ namespace UnityTools
             catch { return; }
 
             var type = isStatic ? (Type)target : target.GetType();
-            if (!IsGameType(type) || type.IsEnum) return;
+            if (!ProgressionSnapshotReader.IsGameType(type) || type.IsEnum) return;
             if (!seen.Add(target)) return;
 
             var typeName = type.Name ?? "";
-            var objName = isStatic ? typeName : (SafeNameOf(target, host) ?? typeName);
+            var objName = isStatic ? typeName : (ProgressionSnapshotReader.SafeNameOf(target, host) ?? typeName);
 
-            var members = GetFieldMembers(type, isStatic, host);
+            var members = ProgressionSnapshotReader.GetFieldMembers(type, isStatic, host);
             if (members.Count == 0) return;
 
-            bool typeMatchesProg = MatchesAnyToken(typeName, ProgressionTokens) || MatchesAnyToken(objName, ProgressionTokens);
-            bool typeMatchesQuery = queryTokens.Count > 0 && (TextMatchesQuery(typeName, query, queryTokens) || TextMatchesQuery(objName, query, queryTokens));
+            bool typeMatchesProg = ProgressionSnapshotReader.MatchesAnyToken(typeName, ProgressionSnapshotReader.ProgressionTokens)
+                || ProgressionSnapshotReader.MatchesAnyToken(objName, ProgressionSnapshotReader.ProgressionTokens);
+            bool typeMatchesQuery = queryTokens.Count > 0
+                && (ProgressionSnapshotReader.TextMatchesQuery(typeName, query, queryTokens)
+                    || ProgressionSnapshotReader.TextMatchesQuery(objName, query, queryTokens));
 
             var queryMembers = new List<MemberInfo>();
             var progMembers = new List<MemberInfo>();
@@ -305,10 +276,10 @@ namespace UnityTools
             for (int i = 0; i < members.Count; ++i)
             {
                 var m = members[i];
-                var cleanName = NormalizeMemberName(m.Name ?? "");
-                if (ShouldSkipMemberName(cleanName)) continue;
-                bool mProg = MatchesAnyToken(cleanName, ProgressionTokens);
-                bool mQuery = queryTokens.Count > 0 && TextMatchesQuery(cleanName, query, queryTokens);
+                var cleanName = ProgressionSnapshotReader.NormalizeMemberName(m.Name ?? "");
+                if (ProgressionSnapshotReader.ShouldSkipMemberName(cleanName)) continue;
+                bool mProg = ProgressionSnapshotReader.MatchesAnyToken(cleanName, ProgressionSnapshotReader.ProgressionTokens);
+                bool mQuery = queryTokens.Count > 0 && ProgressionSnapshotReader.TextMatchesQuery(cleanName, query, queryTokens);
                 if (mProg) score += 20;
                 if (mQuery) score += 35;
                 if (mQuery)
@@ -327,13 +298,11 @@ namespace UnityTools
                 }
             }
 
-            // 优先级排序：先 query 命中字段，再 progression 关键词字段，最后通用字段（防止大型 GameManager 前 40 个无关字段挤掉进度字段）
             var selectedMembers = new List<MemberInfo>(queryMembers.Count + progMembers.Count + genericMembers.Count);
             selectedMembers.AddRange(queryMembers);
             selectedMembers.AddRange(progMembers);
             selectedMembers.AddRange(genericMembers);
 
-            // 无进度信号且无查询命中时，跳过无关组件（避免噪声与不必要的字段读取）
             if (selectedMembers.Count == 0) return;
             if (!typeMatchesProg && !typeMatchesQuery && matchedKeys.Count == 0) return;
 
@@ -347,13 +316,13 @@ namespace UnityTools
             for (int i = 0; i < selectedMembers.Count && fieldsAdded < MaxFieldsPerObject && budget > 0; ++i)
             {
                 var m = selectedMembers[i];
-                var cleanName = NormalizeMemberName(m.Name ?? "");
+                var cleanName = ProgressionSnapshotReader.NormalizeMemberName(m.Name ?? "");
                 if (stateObj[cleanName] != null) continue;
                 object val;
-                try { val = ReadMember(m, owner); }
+                try { val = ProgressionSnapshotReader.ReadMember(m, owner); }
                 catch { continue; }
                 if (val == null) continue;
-                stateObj[cleanName] = ExpandValue(val, 1, maxDepth, host, visited, ref budget);
+                stateObj[cleanName] = ProgressionSnapshotReader.ExpandValue(val, 1, maxDepth, host, visited, ref budget);
                 ++fieldsAdded;
             }
 
@@ -361,7 +330,7 @@ namespace UnityTools
 
             if (queryTokens.Count > 0)
             {
-                bool contentMatched = typeMatchesQuery || JsonMatchesQuery(stateObj, query, queryTokens);
+                bool contentMatched = typeMatchesQuery || ProgressionSnapshotReader.JsonMatchesQuery(stateObj, query, queryTokens);
                 if (!contentMatched) return;
                 score += 40;
             }
@@ -398,28 +367,29 @@ namespace UnityTools
             catch { return; }
 
             var type = asset.GetType();
-            if (!IsGameType(type) || type.IsEnum) return;
+            if (!ProgressionSnapshotReader.IsGameType(type) || type.IsEnum) return;
             if (!seen.Add(asset)) return;
 
             var typeName = type.Name ?? "";
-            var assetName = SafeNameOf(asset, host) ?? typeName;
+            var assetName = ProgressionSnapshotReader.SafeNameOf(asset, host) ?? typeName;
 
-            var members = GetFieldMembers(type, false, host);
+            var members = ProgressionSnapshotReader.GetFieldMembers(type, false, host);
             if (members.Count == 0) return;
 
             int conditionFieldHits = 0;
-            bool hasProgressionType = MatchesAnyToken(typeName, ProgressionTokens) || MatchesAnyToken(assetName, ProgressionTokens);
-            bool nameMatchesQuery = queryTokens.Count > 0 && (TextMatchesQuery(typeName, query, queryTokens) || TextMatchesQuery(assetName, query, queryTokens));
+            bool hasProgressionType = ProgressionSnapshotReader.MatchesAnyToken(typeName, ProgressionSnapshotReader.ProgressionTokens)
+                || ProgressionSnapshotReader.MatchesAnyToken(assetName, ProgressionSnapshotReader.ProgressionTokens);
+            bool nameMatchesQuery = queryTokens.Count > 0
+                && (ProgressionSnapshotReader.TextMatchesQuery(typeName, query, queryTokens)
+                    || ProgressionSnapshotReader.TextMatchesQuery(assetName, query, queryTokens));
 
             for (int i = 0; i < members.Count; ++i)
             {
-                var clean = NormalizeMemberName(members[i].Name ?? "");
-                if (MatchesAnyToken(clean, ConditionFieldTokens)) ++conditionFieldHits;
+                var clean = ProgressionSnapshotReader.NormalizeMemberName(members[i].Name ?? "");
+                if (ProgressionSnapshotReader.MatchesAnyToken(clean, ProgressionSnapshotReader.ConditionFieldTokens)) ++conditionFieldHits;
             }
 
-            // 无 query 时只收看起来像条件/成就/剧情表的 ScriptableObject，跳过调色板/音频配置等无关资源
             if (queryTokens.Count == 0 && !hasProgressionType && conditionFieldHits < 2) return;
-            // 有 query 时，若既不像条件表又名字不沾边且没有字符串/容器字段可搜索，直接跳过
             if (queryTokens.Count > 0 && !hasProgressionType && !nameMatchesQuery && conditionFieldHits == 0) return;
 
             var fieldsObj = new JSONObject();
@@ -430,13 +400,13 @@ namespace UnityTools
             for (int i = 0; i < members.Count && added < MaxFieldsPerObject && budget > 0; ++i)
             {
                 var m = members[i];
-                var cleanName = NormalizeMemberName(m.Name ?? "");
-                if (ShouldSkipMemberName(cleanName) || fieldsObj[cleanName] != null) continue;
+                var cleanName = ProgressionSnapshotReader.NormalizeMemberName(m.Name ?? "");
+                if (ProgressionSnapshotReader.ShouldSkipMemberName(cleanName) || fieldsObj[cleanName] != null) continue;
                 object val;
-                try { val = ReadMember(m, asset); }
+                try { val = ProgressionSnapshotReader.ReadMember(m, asset); }
                 catch { continue; }
                 if (val == null) continue;
-                fieldsObj[cleanName] = ExpandValue(val, 1, maxDepth, host, visited, ref budget);
+                fieldsObj[cleanName] = ProgressionSnapshotReader.ExpandValue(val, 1, maxDepth, host, visited, ref budget);
                 ++added;
             }
 
@@ -445,7 +415,7 @@ namespace UnityTools
             int score = conditionFieldHits * 12 + (hasProgressionType ? 35 : 0);
             if (queryTokens.Count > 0)
             {
-                bool matched = nameMatchesQuery || JsonMatchesQuery(fieldsObj, query, queryTokens);
+                bool matched = nameMatchesQuery || ProgressionSnapshotReader.JsonMatchesQuery(fieldsObj, query, queryTokens);
                 if (!matched) return;
                 score += nameMatchesQuery ? 60 : 45;
             }
@@ -479,14 +449,14 @@ namespace UnityTools
             if (!seen.Add(asset)) return;
 
             var type = asset.GetType();
-            var assetName = SafeNameOf(asset, host) ?? type.Name ?? "";
-            var text = ReadStringMember(asset, "text");
+            var assetName = ProgressionSnapshotReader.SafeNameOf(asset, host) ?? type.Name ?? "";
+            var text = ProgressionSnapshotReader.ReadStringMember(asset, "text");
             if (String.IsNullOrEmpty(text)) return;
-            if (IsBinaryText(text)) return;
+            if (ProgressionSnapshotReader.IsBinaryText(text)) return;
 
             int score = 0;
-            bool nameHit = queryTokens.Count > 0 && TextMatchesQuery(assetName, query, queryTokens);
-            int matchPos = queryTokens.Count > 0 ? FindFirstMatchIndex(text, query, queryTokens) : -1;
+            bool nameHit = queryTokens.Count > 0 && ProgressionSnapshotReader.TextMatchesQuery(assetName, query, queryTokens);
+            int matchPos = queryTokens.Count > 0 ? ProgressionSnapshotReader.FindFirstMatchIndex(text, query, queryTokens) : -1;
             bool textHit = matchPos >= 0;
 
             if (queryTokens.Count > 0)
@@ -497,15 +467,15 @@ namespace UnityTools
             }
             else
             {
-                bool hintName = MatchesAnyToken(assetName, TextAssetHintTokens);
-                bool structuredText = LooksStructuredScript(text);
+                bool hintName = ProgressionSnapshotReader.MatchesAnyToken(assetName, ProgressionSnapshotReader.TextAssetHintTokens);
+                bool structuredText = ProgressionSnapshotReader.LooksStructuredScript(text);
                 if (!hintName && !structuredText) return;
                 if (hintName) score += 35;
                 if (structuredText) score += 20;
             }
 
             bool truncated;
-            var preview = BuildPreview(text, matchPos, MaxTextPreviewChars, out truncated);
+            var preview = ProgressionSnapshotReader.BuildPreview(text, matchPos, MaxTextPreviewChars, out truncated);
 
             var row = new JSONObject
             {

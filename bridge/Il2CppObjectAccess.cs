@@ -1,20 +1,17 @@
 using System;
-using System.Collections;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
 using System.Reflection;
-using System.Runtime.InteropServices;
 using Il2CppInterop.Runtime;
 using Il2CppInterop.Runtime.InteropTypes;
-using Il2CppInterop.Runtime.Runtime;
 using SimpleJSON;
 using UnityEngine;
 
 namespace UnityTools
 {
-    internal sealed partial class Il2CppObjectAccess
+    // IL2CPP 对象引用注册表与读写事务门面（组合 Il2CppMemberAccessor 与 Il2CppObjectDiscovery，纯原生运行时与 Il2CppObjectBase 路径）。
+    internal sealed class Il2CppObjectAccess
     {
         private sealed class Reference
         {
@@ -42,87 +39,99 @@ namespace UnityTools
             public object entry;
         }
         private sealed class MethodBinding { public string root; public MethodInfo method; }
+
         private readonly Dictionary<string, Reference> references = new Dictionary<string, Reference>();
         private readonly Dictionary<IntPtr, string> roots = new Dictionary<IntPtr, string>();
         private readonly Dictionary<string, Observation> observations = new Dictionary<string, Observation>();
         private readonly Dictionary<string, MethodBinding> methods = new Dictionary<string, MethodBinding>();
         private readonly Dictionary<string, Type> projections = new Dictionary<string, Type>();
-        private readonly Dictionary<Type, MethodInfo> castMethods = new Dictionary<Type, MethodInfo>();
-        private static readonly HashSet<Type> FailedCastTypes = new HashSet<Type>();
-        private static readonly Dictionary<Type, Dictionary<string, FieldInfo>> NativeFieldPtrsByType = new Dictionary<Type, Dictionary<string, FieldInfo>>();
-        private static readonly Dictionary<FieldInfo, IntPtr> NativeFieldPtrValues = new Dictionary<FieldInfo, IntPtr>();
+        internal static readonly HashSet<Type> FailedCastTypes = new HashSet<Type>();
+        private static readonly Dictionary<string, string> StaleReasons = new Dictionary<string, string>();
+        private static readonly PropertyInfo SceneHandleProperty = typeof(UnityEngine.SceneManagement.Scene).GetProperty("handle");
         private int projectionAssemblyCount = -1;
-        private static readonly BindingFlags Flags = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
-        private static readonly MethodInfo CastMethod = typeof(Il2CppObjectBase).GetMethods().Single(m => m.Name == "TryCast" && m.IsGenericMethodDefinition);
+
+        private readonly Il2CppMemberAccessor _members;
+        private readonly Il2CppObjectDiscovery _discovery;
+        private readonly ValueSearch values = new ValueSearch { IsField = FieldBacked, IsAlive = Alive, NameOf = value => (value as UnityEngine.Object)?.name, StaticReady = Il2CppNativeRuntime.IsStaticClassReady };
 
         static Il2CppObjectAccess()
         {
             NullableValue.NativeBoxedUnwrapper = Il2CppNativeRuntime.TryUnwrapBoxedNullable;
         }
 
+        internal Il2CppObjectAccess()
+        {
+            _members = new Il2CppMemberAccessor(this);
+            _discovery = new Il2CppObjectDiscovery(this, _members);
+        }
+
         internal Action<object, string> ObjectObserved;
         internal object ResolveForBridge(string id) { try { return Target(id); } catch { return null; } }
         internal string RegisterForBridge(object value) { return Register(value); }
         internal object ProjectForBridge(object value) { return Project(value); }
-        // 方法钩子目标：只认本对象 inspect 登记过的游戏方法（同 invoke）；引擎方法（SetActive 等 icall）不可钩
-        internal MethodInfo HookTarget(string root, string methodId)
+
+        internal static bool FieldBacked(MemberInfo member) { return Il2CppMemberAccessor.FieldBacked(member); }
+        internal static string TryGetNativeFieldName(object parent, MemberInfo member) { return Il2CppMemberAccessor.TryGetNativeFieldName(parent, member); }
+        internal static void ClearFailedCastTypesForTests() { FailedCastTypes.Clear(); }
+
+        internal object TryCastToType(Il2CppObjectBase native, Type targetType) { return _members.TryCastToType(native, targetType); }
+        internal List<object> TryReadListForBridge(object target, int maxItems) { return _members.TryReadList(target, maxItems); }
+        internal List<KeyValuePair<object, object>> TryReadDictionaryForBridge(object target, int maxEntries) { return _members.TryReadDictionary(target, maxEntries); }
+        internal bool TryNativeMemberReadForBridge(object parent, MemberInfo member, out object value) { return _members.TryNativeMemberRead(parent, member, out value); }
+        internal bool TryNativeMemberWriteForBridge(object parent, MemberInfo member, object value) { return _members.TryNativeMemberWrite(parent, member, value); }
+
+        internal IEnumerable<JSONNode> FindFrames(JSONNode args) { return _discovery.FindFrames(args); }
+        internal IEnumerable<JSONNode> MosaicFrames() { return _discovery.MosaicFrames(); }
+        internal IEnumerable<JSONNode> InspectFrames(JSONNode args) { return _discovery.InspectFrames(args); }
+
+        internal string AddMethodBinding(string root, MethodInfo method)
         {
-            MethodBinding binding;
-            if (!methods.TryGetValue(methodId ?? "", out binding) || binding.root != root) throw new InvalidOperationException("method-inspection-required");
-            if (!GameType(binding.method.DeclaringType)) throw new InvalidOperationException("game-method-required");
-            return binding.method;
-        }
-        // 供世界诊断登记候选游戏方法（与 HookTarget 共用同一登记表，拒绝引擎方法）
-        internal string RegisterMethodForBridge(string root, MethodInfo method)
-        {
-            if (String.IsNullOrEmpty(root) || method == null || !GameType(method.DeclaringType)) return "";
-            foreach (var pair in methods)
-                if (pair.Value.root == root && pair.Value.method.MethodHandle == method.MethodHandle)
-                    return pair.Key;
             var id = Guid.NewGuid().ToString("N");
             methods[id] = new MethodBinding { root = root, method = method };
             return id;
         }
-        public void Clear() { references.Clear(); roots.Clear(); observations.Clear(); methods.Clear(); StaleReasons.Clear(); values.Clear(); }
-        private readonly ValueSearch values = new ValueSearch { IsField = FieldBacked, IsAlive = Alive, NameOf = value => (value as UnityEngine.Object)?.name, StaticReady = Il2CppNativeRuntime.IsStaticClassReady };
 
-        private static Dictionary<string, FieldInfo> GetNativeFieldPtrs(Type declaring)
+        internal MethodInfo ResolveBoundMethod(string root, string methodId)
         {
-            Dictionary<string, FieldInfo> map;
-            if (!NativeFieldPtrsByType.TryGetValue(declaring, out map))
-            {
-                map = new Dictionary<string, FieldInfo>(StringComparer.Ordinal);
-                foreach (var f in declaring.GetFields(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
-                {
-                    if (f.Name.StartsWith("NativeFieldInfoPtr_", StringComparison.Ordinal))
-                        map[f.Name.Substring(19)] = f;
-                }
-                NativeFieldPtrsByType[declaring] = map;
-            }
-            return map;
+            MethodBinding binding;
+            if (!methods.TryGetValue(methodId ?? "", out binding) || binding.root != root)
+                throw new InvalidOperationException("method-inspection-required");
+            return binding.method;
         }
 
-        // Il2CppInterop 把每个字段投影成直接读写原生内存的属性，并生成静态 NativeFieldInfoPtr_<名>；有它的才是字段，其余属性是真 getter，不读。
-        // 值类型投影保留真实例字段；interop 类自己的静态字段只是 NativeFieldInfoPtr_ 等指针，不算。
-        internal static bool FieldBacked(MemberInfo member)
+        internal MethodInfo HookTarget(string root, string methodId)
         {
-            var property = member as PropertyInfo;
-            if (property != null)
-            {
-                if (property.GetIndexParameters().Length != 0) return false;
-                var declaring = property.DeclaringType;
-                return declaring != null && GetNativeFieldPtrs(declaring).ContainsKey(property.Name);
-            }
-            var field = member as FieldInfo;
-            return field != null && !field.IsStatic && !field.IsLiteral && field.DeclaringType.IsValueType;
+            var method = ResolveBoundMethod(root, methodId);
+            if (!Il2CppMemberAccessor.GameType(method.DeclaringType)) throw new InvalidOperationException("game-method-required");
+            return method;
         }
 
-        // Ruling 29：场景中的 MonoBehaviour、已加载的 ScriptableObject、游戏类型静态字段；按帧切片只读扫描
+        internal string RegisterMethodForBridge(string root, MethodInfo method)
+        {
+            if (String.IsNullOrEmpty(root) || method == null || !Il2CppMemberAccessor.GameType(method.DeclaringType)) return "";
+            foreach (var pair in methods)
+                if (pair.Value.root == root && pair.Value.method.MethodHandle == method.MethodHandle)
+                    return pair.Key;
+            return AddMethodBinding(root, method);
+        }
+
+        public void Clear()
+        {
+            references.Clear();
+            roots.Clear();
+            observations.Clear();
+            methods.Clear();
+            StaleReasons.Clear();
+            values.Clear();
+        }
+
         internal IEnumerable<JSONNode> SearchValues(JSONNode args)
         {
-            values.Register = value => Register(value); values.Project = Project;
+            values.Register = value => Register(value);
+            values.Project = Project;
             return values.Search(args, ValueRoots());
         }
+
         private static IEnumerable<object> ValueRoots()
         {
             foreach (var type in new[] { typeof(MonoBehaviour), typeof(ScriptableObject) })
@@ -134,9 +143,7 @@ namespace UnityTools
                 }
             foreach (var type in ValueSearch.StaticRoots()) yield return type;
         }
-        private static readonly Dictionary<string, string> StaleReasons = new Dictionary<string, string>();
-        private static Type RuntimeType(object value) { return value as Type ?? value.GetType(); }
-        private static object Instance(object value) { return value is Type ? null : value; }
+
         internal static bool Alive(object value)
         {
             if (value == null) return false;
@@ -145,21 +152,22 @@ namespace UnityTools
             if (value is UnityEngine.Object) return (UnityEngine.Object)value != null;
             return true;
         }
+
         internal static bool Same(object a, object b)
         {
-            var x = a as Il2CppObjectBase; var y = b as Il2CppObjectBase;
+            var x = a as Il2CppObjectBase;
+            var y = b as Il2CppObjectBase;
             if (x != null || y != null) return x != null && y != null && !x.WasCollected && !y.WasCollected && x.Pointer == y.Pointer;
             if (a == null || b == null) return a == b;
             return a.GetType().IsValueType || a is string ? Equals(a, b) : ReferenceEquals(a, b);
         }
-        private static string NativeTypeName(Il2CppObjectBase obj, bool fullName)
+
+        internal static string NativeTypeName(Il2CppObjectBase obj, bool fullName)
         {
             return Il2CppNativeRuntime.GetObjectTypeName(obj, fullName);
         }
 
-        internal static void ClearFailedCastTypesForTests() { FailedCastTypes.Clear(); }
-
-        private object Project(object value)
+        internal object Project(object value)
         {
             var native = value as Il2CppObjectBase;
             if (native == null) return value;
@@ -199,20 +207,21 @@ namespace UnityTools
                         if (Il2CppNativeRuntime.IsSafeProjectionType(candidate)) { projection = candidate; break; }
                     }
                 }
-                projections[nativeName] = projection; // 命中与未命中（null）统一缓存，避免反复扫全量程序集
+                projections[nativeName] = projection;
             }
             if (projection == null || !Il2CppNativeRuntime.IsSafeProjectionType(projection)) return value;
             if (projection.IsInstanceOfType(native)) return native;
-            return TryCastToType(native, projection);
+            return _members.TryCastToType(native, projection);
         }
-        private static GameObject GameObjectOf(object value)
+
+        internal static GameObject GameObjectOf(object value)
         {
             var native = value as Il2CppObjectBase;
             if (native == null || native.WasCollected) return null;
             var component = native.TryCast<Component>();
             return component != null ? component.gameObject : native.TryCast<GameObject>();
         }
-        private static readonly PropertyInfo SceneHandleProperty = typeof(UnityEngine.SceneManagement.Scene).GetProperty("handle");
+
         private static int SceneHandleOf(UnityEngine.SceneManagement.Scene scene)
         {
             if (SceneHandleProperty == null) return 0;
@@ -221,23 +230,23 @@ namespace UnityTools
                 var val = SceneHandleProperty.GetValue(scene);
                 if (val == null) return 0;
                 if (val is int i) return i;
-                // Unity 6000.6+: Scene.handle returns SceneHandle struct whose GetHashCode() yields its underlying int handle.
                 return val.GetHashCode();
             }
             catch { return 0; }
         }
-        private static string Hierarchy(GameObject gameObject)
+
+        internal static string Hierarchy(GameObject gameObject)
         {
             var path = gameObject.name;
             for (var parent = gameObject.transform.parent; parent != null; parent = parent.parent) path = parent.name + "/" + path;
             return path;
         }
-        private string Register(object value, string parent = null, JSONArray path = null)
+
+        internal string Register(object value, string parent = null, JSONArray path = null)
         {
             value = Project(value);
             if (!Alive(value)) throw new InvalidOperationException("stale-reference");
             var gameObject = GameObjectOf(value);
-            // 顶层句柄按原生指针去重：同一对象复用 id，不再每次 find 都新增强引用
             var native = parent == null ? value as Il2CppObjectBase : null;
             string id;
             Reference existing;
@@ -246,13 +255,21 @@ namespace UnityTools
                 id = Guid.NewGuid().ToString("N");
                 if (native != null) roots[native.Pointer] = id;
             }
-            references[id] = new Reference { value = value, parent = parent, path = path == null ? null : JSON.Parse(path.ToString()).AsArray,
-                sceneHandle = gameObject == null ? 0 : SceneHandleOf(gameObject.scene), hierarchy = gameObject == null ? null : Hierarchy(gameObject),
-                hasRoot = native != null, rootPtr = native != null ? native.Pointer : IntPtr.Zero };
+            references[id] = new Reference
+            {
+                value = value,
+                parent = parent,
+                path = path == null ? null : JSON.Parse(path.ToString()).AsArray,
+                sceneHandle = gameObject == null ? 0 : SceneHandleOf(gameObject.scene),
+                hierarchy = gameObject == null ? null : Hierarchy(gameObject),
+                hasRoot = native != null,
+                rootPtr = native != null ? native.Pointer : IntPtr.Zero
+            };
             var observed = ObjectObserved;
             if (observed != null) { try { observed(value, id); } catch { } }
             return id;
         }
+
         private bool IsUnderSelectionRoot(string objectId, string selectionRoot)
         {
             var current = objectId;
@@ -266,7 +283,7 @@ namespace UnityTools
             return false;
         }
 
-        private object Target(string id)
+        internal object Target(string id)
         {
             Reference record;
             if (String.IsNullOrEmpty(id) || !references.TryGetValue(id, out record)) throw new InvalidOperationException("stale-reference");
@@ -275,7 +292,7 @@ namespace UnityTools
             if (!String.IsNullOrEmpty(record.parent))
             {
                 var parent = Target(record.parent);
-                var current = record.path == null ? null : Resolve(parent, record.path);
+                var current = record.path == null ? null : _members.Resolve(parent, record.path);
                 if (current == null || !Same(current, value)) { StaleReasons[id] = "parent-reference-changed"; throw new InvalidOperationException("stale-reference"); }
             }
             var gameObject = GameObjectOf(value);
@@ -283,13 +300,14 @@ namespace UnityTools
             { StaleReasons[id] = "scene-or-hierarchy-changed"; throw new InvalidOperationException("stale-reference"); }
             return Project(value);
         }
+
         public JSONNode Execute(string operation, JSONNode args)
         {
             bool started = false;
             try
             {
                 if (args == null || !args.IsObject) throw new InvalidOperationException("arguments-must-be-object");
-                if (operation == "find") return Find(args);
+                if (operation == "find") return _discovery.Find(args);
                 if (operation == "release")
                 {
                     if (args["all"].AsBool) Clear();
@@ -310,39 +328,44 @@ namespace UnityTools
                 var selectionRoot = args["selectionRoot"].Value;
                 if ((operation == "write" || operation == "invoke") && !String.IsNullOrEmpty(selectionRoot) && !IsUnderSelectionRoot(root, selectionRoot))
                     throw new InvalidOperationException("candidate-selection-mismatch");
-                if (operation == "inspect") return Inspect(args);
-                if (operation == "invoke") return Invoke(target, root, args, ref started);
-                var path = Path(args); var chain = new List<object> { target }; var checks = new List<CollectionObservation>();
+                if (operation == "inspect") return _discovery.Inspect(args);
+                if (operation == "invoke") return _discovery.Invoke(target, root, args, ref started);
+                var path = Il2CppMemberAccessor.Path(args);
+                var chain = new List<object> { target };
+                var checks = new List<CollectionObservation>();
                 object current = target;
                 for (int depth = 0; depth < path.Count; ++depth)
                 {
                     if (!Alive(current)) throw new InvalidOperationException("stale-reference");
-                    if (!path[depth].IsString) checks.Add(new CollectionObservation { depth = depth, count = Count(current), version = Version(current), entry = Hold(Get(current, path[depth])) });
-                    if (depth < path.Count - 1) { current = Project(Get(current, path[depth])); chain.Add(current); }
+                    if (!path[depth].IsString) checks.Add(new CollectionObservation { depth = depth, count = Il2CppMemberAccessor.Count(current), version = Il2CppMemberAccessor.Version(current), entry = Hold(_members.Get(current, path[depth])) });
+                    if (depth < path.Count - 1) { current = Project(_members.Get(current, path[depth])); chain.Add(current); }
                 }
-                var leaf = path[path.Count - 1]; var before = Project(Get(current, leaf)); var declared = DeclaredType(current, leaf);
+                var leaf = path[path.Count - 1];
+                var before = Project(_members.Get(current, leaf));
+                var declared = Il2CppMemberAccessor.DeclaredType(current, leaf);
                 if (operation == "read")
                 {
-                    var value = Describe(before, declared, root, path);
+                    var value = _members.Describe(before, declared, root, path);
                     var observation = Guid.NewGuid().ToString("N");
                     observations[observation] = new Observation { root = root, path = path.ToString(), chain = chain.Select(Hold).ToList(), collections = checks, declaredType = declared };
-                    value["snapshotId"] = observation; return value;
+                    value["snapshotId"] = observation;
+                    return value;
                 }
                 if (operation != "write") throw new InvalidOperationException("unknown-operation");
                 ValidateObservation(args["snapshotId"].Value, root, path, chain, checks, declared);
-                Writable(current, leaf);
-                for (int i = chain.Count - 1; i > 0 && MustWriteBack(Unhold(chain[i])); --i) Writable(Unhold(chain[i - 1]), path[i - 1]);
+                Il2CppMemberAccessor.Writable(current, leaf);
+                for (int i = chain.Count - 1; i > 0 && MustWriteBack(Unhold(chain[i])); --i) Il2CppMemberAccessor.Writable(Unhold(chain[i - 1]), path[i - 1]);
                 var actualType = declared == typeof(object) || (declared != null && declared.FullName == "Il2CppSystem.Object") ? before == null ? declared : before.GetType() : declared;
                 bool directIl2CppNullable = leaf.IsString && NullableValue.IsIl2CppNullableType(actualType);
                 object desired;
                 if (directIl2CppNullable)
                 {
-                    if (!TryConvertInnerNullable(args["value"], actualType, out desired))
-                        desired = ConvertValue(args["value"], actualType);
+                    if (!_members.TryConvertInnerNullable(args["value"], actualType, out desired))
+                        desired = _members.ConvertValue(args["value"], actualType);
                 }
                 else
                 {
-                    desired = ConvertValue(args["value"], actualType);
+                    desired = _members.ConvertValue(args["value"], actualType);
                 }
                 var mode = args["operation"].Value;
                 if (mode == "add")
@@ -357,21 +380,27 @@ namespace UnityTools
                     var sumNode = new JSONObject { ["text"] = (Convert.ToDecimal(beforeNum, CultureInfo.InvariantCulture) + Convert.ToDecimal(desiredNum, CultureInfo.InvariantCulture)).ToString(CultureInfo.InvariantCulture) };
                     if (directIl2CppNullable)
                     {
-                        if (!TryConvertInnerNullable(sumNode, actualType, out desired))
-                            desired = ConvertValue(sumNode, actualType);
+                        if (!_members.TryConvertInnerNullable(sumNode, actualType, out desired))
+                            desired = _members.ConvertValue(sumNode, actualType);
                     }
                     else
                     {
-                        desired = ConvertValue(sumNode, actualType);
+                        desired = _members.ConvertValue(sumNode, actualType);
                     }
                 }
                 else if (!String.IsNullOrEmpty(mode) && mode != "set") throw new InvalidOperationException("unknown-write-operation");
                 started = true;
-                Set(current, leaf, desired);
-                for (int i = chain.Count - 1; i > 0 && MustWriteBack(current); --i) { var parent = Unhold(chain[i - 1]); Set(parent, path[i - 1], current); current = parent; }
-                var result = new JSONObject { ["before"] = Describe(before, declared), ["target"] = Describe(desired, declared) };
-                var after = Project(Resolve(Target(root), path));
-                result["after"] = Describe(after, declared); result["state"] = SameDescriptor(result["target"], result["after"]) ? "verified" : "executed-unverified";
+                _members.Set(current, leaf, desired);
+                for (int i = chain.Count - 1; i > 0 && MustWriteBack(current); --i)
+                {
+                    var parent = Unhold(chain[i - 1]);
+                    _members.Set(parent, path[i - 1], current);
+                    current = parent;
+                }
+                var result = new JSONObject { ["before"] = _members.Describe(before, declared), ["target"] = _members.Describe(desired, declared) };
+                var after = Project(_members.Resolve(Target(root), path));
+                result["after"] = _members.Describe(after, declared);
+                result["state"] = Il2CppMemberAccessor.SameDescriptor(result["target"], result["after"]) ? "verified" : "executed-unverified";
                 observations.Remove(args["snapshotId"].Value);
                 return result;
             }
@@ -379,13 +408,19 @@ namespace UnityTools
             {
                 var result = new JSONObject { ["state"] = started ? "executed-unverified" : "not-executed", ["error"] = (error.InnerException ?? error).Message };
                 string reason;
-                if (args != null && StaleReasons.TryGetValue(args["objectId"].Value ?? "", out reason)) { result["reason"] = reason; StaleReasons.Remove(args["objectId"].Value); }
+                if (args != null && StaleReasons.TryGetValue(args["objectId"].Value ?? "", out reason))
+                {
+                    result["reason"] = reason;
+                    StaleReasons.Remove(args["objectId"].Value);
+                }
                 return result;
             }
         }
+
         private static object Hold(object value) { return value; }
         private static object Unhold(object value) { return value; }
         private static bool MustWriteBack(object value) { return value != null && (value.GetType().IsValueType || value.GetType().Namespace == "Il2CppInterop.Runtime.InteropTypes.Arrays"); }
+
         private void ReleaseBatch(HashSet<string> removed)
         {
             if (removed == null || removed.Count == 0) return;
@@ -444,6 +479,7 @@ namespace UnityTools
                 for (int i = 0; i < deadObs.Count; ++i) observations.Remove(deadObs[i]);
             }
         }
+
         private void ValidateObservation(string id, string root, JSONArray path, List<object> chain, List<CollectionObservation> checks, Type declared)
         {
             Observation previous;
@@ -451,14 +487,16 @@ namespace UnityTools
                 throw new InvalidOperationException("read-snapshot-required");
             for (int i = 0; i < chain.Count; ++i)
             {
-                var a = Unhold(previous.chain[i]); var b = Unhold(chain[i]);
+                var a = Unhold(previous.chain[i]);
+                var b = Unhold(chain[i]);
                 if (a == null || b == null) throw new InvalidOperationException("stale-reference");
                 if (!a.GetType().IsValueType && a.GetType().Namespace != "Il2CppInterop.Runtime.InteropTypes.Arrays" && !Same(a, b)) throw new InvalidOperationException("stale-reference");
                 if (a.GetType().IsValueType && !Equals(a, b)) throw new InvalidOperationException("stale-parent-value");
             }
             for (int i = 0; i < checks.Count; ++i)
             {
-                var a = previous.collections[i]; var b = checks[i];
+                var a = previous.collections[i];
+                var b = checks[i];
                 if (a.count != b.count || !Equals(a.version, b.version) || !Same(Unhold(a.entry), Unhold(b.entry))) throw new InvalidOperationException("stale-collection");
             }
         }

@@ -41,18 +41,25 @@ namespace UnityTools
             public override int GetHashCode() { return ((Source != null ? Source.GetHashCode() : 0) * 397) ^ (Target != null ? Target.GetHashCode() : 0); }
         }
 
+        internal sealed class FindQuery
+        {
+            public bool Resolved;
+            public MethodInfo Method;
+            public object Arg;
+            public bool TakesArg;
+        }
+
         public sealed class RuntimeEnv
         {
             public Type RendererType;
+            public Type CubismRendererType;
             public Type ResourcesType;
             public Type SceneManagerType;
             public Type Il2CppTypeHelper;
             public Type DelegateSupportType;
             public Func<IEnumerable<object>> FindRenderersOverride;
-            internal bool _findResolved;
-            internal MethodInfo _findMethod;
-            internal object _findArg;
-            internal bool _findTakesArg;
+            internal readonly FindQuery _rendererQuery = new FindQuery();
+            internal readonly FindQuery _cubismQuery = new FindQuery();
         }
 
         private static bool _installed;
@@ -69,61 +76,95 @@ namespace UnityTools
         private static RuntimeEnv _activeEnv;
         private static Action<string> _activeLog;
         private static readonly object CleanMarker = new object();
-        private const int MaxCleanRendererCache = 16384;
-        private static readonly HashSet<long> _cleanRendererPtrs = new HashSet<long>();
-        private static ConditionalWeakTable<object, object> _cleanManagedRenderers = new ConditionalWeakTable<object, object>();
-        private static int _cleanManagedCount;
+        private const int MaxCleanGenCache = 8192;
+        private static HashSet<long> _cleanPtrPrimary = new HashSet<long>();
+        private static HashSet<long> _cleanPtrSecondary = new HashSet<long>();
+        private static ConditionalWeakTable<object, object> _cleanManagedPrimary = new ConditionalWeakTable<object, object>();
+        private static ConditionalWeakTable<object, object> _cleanManagedSecondary = new ConditionalWeakTable<object, object>();
+        private static int _cleanManagedPrimaryCount;
+        private static int _cleanManagedSecondaryCount;
+        private static readonly object _castCacheLock = new object();
         private static readonly Dictionary<TypePair, MethodInfo> _castMethodCache = new Dictionary<TypePair, MethodInfo>();
         private const long FrameBudgetMs = 4;
         private static IList _pendingScanRenderers;
         private static int _scanCursor;
+        private static IList _pendingCubismRenderers;
+        private static int _cubismCursor;
         public static long FrameBudgetMsOverride = -1;
 
         public static float ScanIntervalSeconds = DefaultScanIntervalSeconds;
         public static ConfigFile Config { get { return _config; } }
         public static bool IsActive { get { return _installed && _enabled; } }
         public static int DisabledCount { get { return _disabledCount; } }
-        public static int CleanRendererCacheCount { get { return _cleanRendererPtrs.Count + _cleanManagedCount; } }
+        public static int CleanRendererCacheCount
+        {
+            get { return _cleanPtrPrimary.Count + _cleanPtrSecondary.Count + _cleanManagedPrimaryCount + _cleanManagedSecondaryCount; }
+        }
         public static string[] ActiveKeywords { get { return _keywords; } }
-        public static bool HasPendingSlicedScan { get { return _pendingScanRenderers != null && _scanCursor < _pendingScanRenderers.Count; } }
+        public static bool HasPendingSlicedScan
+        {
+            get
+            {
+                return (_pendingScanRenderers != null && _scanCursor < _pendingScanRenderers.Count)
+                    || (_pendingCubismRenderers != null && _cubismCursor < _pendingCubismRenderers.Count);
+            }
+        }
 
         private static void ClearCleanRenderers()
         {
-            _cleanRendererPtrs.Clear();
-            _cleanManagedRenderers = new ConditionalWeakTable<object, object>();
-            _cleanManagedCount = 0;
+            _cleanPtrPrimary = new HashSet<long>();
+            _cleanPtrSecondary = new HashSet<long>();
+            _cleanManagedPrimary = new ConditionalWeakTable<object, object>();
+            _cleanManagedSecondary = new ConditionalWeakTable<object, object>();
+            _cleanManagedPrimaryCount = 0;
+            _cleanManagedSecondaryCount = 0;
             _pendingScanRenderers = null;
             _scanCursor = 0;
+            _pendingCubismRenderers = null;
+            _cubismCursor = 0;
         }
 
         private static bool IsCleanRenderer(object renderer, long nativePtr)
         {
-            if (nativePtr != 0) return _cleanRendererPtrs.Contains(nativePtr);
+            if (nativePtr != 0)
+                return _cleanPtrPrimary.Contains(nativePtr) || _cleanPtrSecondary.Contains(nativePtr);
             object marker;
-            return renderer != null && _cleanManagedRenderers.TryGetValue(renderer, out marker);
+            return renderer != null
+                && (_cleanManagedPrimary.TryGetValue(renderer, out marker)
+                    || _cleanManagedSecondary.TryGetValue(renderer, out marker));
         }
 
         private static void MarkCleanRenderer(object renderer, long nativePtr)
         {
             if (nativePtr != 0)
             {
-                if (_cleanRendererPtrs.Count >= MaxCleanRendererCache && !_cleanRendererPtrs.Contains(nativePtr))
-                    _cleanRendererPtrs.Clear();
-                _cleanRendererPtrs.Add(nativePtr);
+                if (_cleanPtrPrimary.Contains(nativePtr)) return;
+                _cleanPtrSecondary.Remove(nativePtr);
+                if (_cleanPtrPrimary.Count >= MaxCleanGenCache)
+                {
+                    _cleanPtrSecondary = _cleanPtrPrimary;
+                    _cleanPtrPrimary = new HashSet<long>();
+                }
+                _cleanPtrPrimary.Add(nativePtr);
                 return;
             }
             if (renderer == null) return;
             object existing;
-            if (!_cleanManagedRenderers.TryGetValue(renderer, out existing))
+            if (_cleanManagedPrimary.TryGetValue(renderer, out existing)) return;
+            if (_cleanManagedSecondary.TryGetValue(renderer, out existing))
             {
-                if (_cleanManagedCount >= MaxCleanRendererCache)
-                {
-                    _cleanManagedRenderers = new ConditionalWeakTable<object, object>();
-                    _cleanManagedCount = 0;
-                }
-                _cleanManagedRenderers.Add(renderer, CleanMarker);
-                ++_cleanManagedCount;
+                _cleanManagedSecondary.Remove(renderer);
+                if (_cleanManagedSecondaryCount > 0) --_cleanManagedSecondaryCount;
             }
+            if (_cleanManagedPrimaryCount >= MaxCleanGenCache)
+            {
+                _cleanManagedSecondary = _cleanManagedPrimary;
+                _cleanManagedSecondaryCount = _cleanManagedPrimaryCount;
+                _cleanManagedPrimary = new ConditionalWeakTable<object, object>();
+                _cleanManagedPrimaryCount = 0;
+            }
+            _cleanManagedPrimary.Add(renderer, CleanMarker);
+            ++_cleanManagedPrimaryCount;
         }
 
         public static void ResetForTests()
@@ -146,7 +187,7 @@ namespace UnityTools
             _activeEnv = null;
             _activeLog = null;
             ClearCleanRenderers();
-            _castMethodCache.Clear();
+            lock (_castCacheLock) { _castMethodCache.Clear(); }
             ScanIntervalSeconds = DefaultScanIntervalSeconds;
             FrameBudgetMsOverride = -1;
         }
@@ -245,6 +286,8 @@ namespace UnityTools
             {
                 _pendingScanRenderers = null;
                 _scanCursor = 0;
+                _pendingCubismRenderers = null;
+                _cubismCursor = 0;
                 return 0;
             }
 
@@ -253,81 +296,137 @@ namespace UnityTools
             {
                 if (!budgetSliced || !HasPendingSlicedScan)
                 {
-                    var renderers = EnumerateRenderers(_activeEnv);
-                    if (renderers == null)
+                    if (_activeEnv.FindRenderersOverride != null)
+                    {
+                        _pendingScanRenderers = ToRawList(_activeEnv.FindRenderersOverride());
+                        _pendingCubismRenderers = null;
+                    }
+                    else
+                    {
+                        _pendingScanRenderers = EnumerateByType(_activeEnv, _activeEnv.RendererType, _activeEnv._rendererQuery);
+                        _pendingCubismRenderers = EnumerateByType(_activeEnv, _activeEnv.CubismRendererType, _activeEnv._cubismQuery);
+                    }
+                    _scanCursor = 0;
+                    _cubismCursor = 0;
+                    if (!HasPendingSlicedScan)
                     {
                         _pendingScanRenderers = null;
-                        _scanCursor = 0;
+                        _pendingCubismRenderers = null;
                         return 0;
                     }
-                    _pendingScanRenderers = renderers;
-                    _scanCursor = 0;
                 }
 
                 var clock = budgetSliced ? Stopwatch.StartNew() : null;
                 long budgetMs = FrameBudgetMsOverride >= 0 ? FrameBudgetMsOverride : FrameBudgetMs;
                 int processedInSlice = 0;
-                int total = _pendingScanRenderers.Count;
                 var rendererType = _activeEnv.RendererType;
+                var cubismType = _activeEnv.CubismRendererType;
+                var fallbackType = _activeEnv.FindRenderersOverride != null ? cubismType : null;
 
-                while (_scanCursor < total)
+                while (_pendingScanRenderers != null && _scanCursor < _pendingScanRenderers.Count)
                 {
                     if (budgetSliced && processedInSlice > 0 && clock.ElapsedMilliseconds >= budgetMs)
                         return disabled;
 
                     var raw = _pendingScanRenderers[_scanCursor++];
                     ++processedInSlice;
-                    try
-                    {
-                        if (raw == null) continue;
-                        var nativePtr = FontFallback.TryGetIl2CppPointer(raw).ToInt64();
-                        if (IsCleanRenderer(raw, nativePtr)) continue;
+                    if (ProcessComponentCandidate(raw, rendererType, fallbackType))
+                        ++disabled;
+                }
 
-                        var renderer = rendererType != null ? CastToType(raw, rendererType) : raw;
-                        if (FontFallback.IsUnityNull(renderer)) continue;
-                        if (rendererType != null && !rendererType.IsInstanceOfType(renderer)) continue;
-                        if (!MosaicReflect.GetBool(renderer, "enabled", false)) continue;
+                while (_pendingCubismRenderers != null && _cubismCursor < _pendingCubismRenderers.Count)
+                {
+                    if (budgetSliced && processedInSlice > 0 && clock.ElapsedMilliseconds >= budgetMs)
+                        return disabled;
 
-                        var gameObject = MosaicReflect.GetMember(renderer, "gameObject");
-                        if (FontFallback.IsUnityNull(gameObject)) continue;
-                        if (!IsSceneLoaded(gameObject))
-                        {
-                            MarkCleanRenderer(raw, nativePtr);
-                            continue;
-                        }
-
-                        var reason = MatchRenderer(renderer, gameObject, _keywords);
-                        if (reason == null)
-                        {
-                            MarkCleanRenderer(raw, nativePtr);
-                            continue;
-                        }
-
-                        var path = MosaicReflect.HierarchyPath(gameObject);
-                        if (String.IsNullOrEmpty(path)) path = MosaicReflect.GetString(renderer, "name");
-                        if (MosaicReflect.SetMember(renderer, "enabled", false))
-                        {
-                            ++disabled;
-                            ++_disabledCount;
-                            SafeLog(_activeLog, "[SafeRendererDemosaic] Disabling mosaic renderer " + path + " (matched: " + reason + ")");
-                        }
-                    }
-                    catch
-                    {
-                        // Isolate single stripped/broken renderer from aborting the rest of the scan.
-                    }
+                    var raw = _pendingCubismRenderers[_cubismCursor++];
+                    ++processedInSlice;
+                    if (ProcessComponentCandidate(raw, cubismType, null))
+                        ++disabled;
                 }
 
                 _pendingScanRenderers = null;
                 _scanCursor = 0;
+                _pendingCubismRenderers = null;
+                _cubismCursor = 0;
             }
             catch (Exception error)
             {
                 _pendingScanRenderers = null;
                 _scanCursor = 0;
+                _pendingCubismRenderers = null;
+                _cubismCursor = 0;
                 SafeLog(_activeLog, "[SafeRendererDemosaic] Scan failed: " + Unwrap(error).Message);
             }
             return disabled;
+        }
+
+        private static bool ProcessComponentCandidate(object raw, Type primaryType, Type fallbackType)
+        {
+            try
+            {
+                if (raw == null) return false;
+                var nativePtr = FontFallback.TryGetIl2CppPointer(raw).ToInt64();
+                if (IsCleanRenderer(raw, nativePtr)) return false;
+
+                var renderer = ResolveComponentTarget(raw, primaryType, fallbackType);
+                if (FontFallback.IsUnityNull(renderer)) return false;
+                if (!MosaicReflect.GetBool(renderer, "enabled", false)) return false;
+
+                var gameObject = MosaicReflect.GetMember(renderer, "gameObject");
+                if (FontFallback.IsUnityNull(gameObject)) return false;
+                if (!IsSceneLoaded(gameObject))
+                {
+                    MarkCleanRenderer(raw, nativePtr);
+                    return false;
+                }
+
+                var reason = MatchRenderer(renderer, gameObject, _keywords);
+                if (reason == null)
+                {
+                    MarkCleanRenderer(raw, nativePtr);
+                    return false;
+                }
+
+                var path = MosaicReflect.HierarchyPath(gameObject);
+                if (String.IsNullOrEmpty(path)) path = MosaicReflect.GetString(renderer, "name");
+                if (MosaicReflect.SetMember(renderer, "enabled", false))
+                {
+                    ++_disabledCount;
+                    SafeLog(_activeLog, "[SafeRendererDemosaic] Disabling mosaic renderer " + path + " (matched: " + reason + ")");
+                    return true;
+                }
+            }
+            catch
+            {
+                // Isolate single stripped/broken renderer from aborting the rest of the scan.
+            }
+            return false;
+        }
+
+        private static object ResolveComponentTarget(object raw, Type primaryType, Type fallbackType)
+        {
+            if (primaryType != null)
+            {
+                var casted = CastToType(raw, primaryType);
+                if (!FontFallback.IsUnityNull(casted) && primaryType.IsInstanceOfType(casted))
+                    return casted;
+                if (fallbackType != null)
+                {
+                    var alt = CastToType(raw, fallbackType);
+                    if (!FontFallback.IsUnityNull(alt) && fallbackType.IsInstanceOfType(alt))
+                        return alt;
+                }
+                return null;
+            }
+            if (fallbackType != null)
+            {
+                var alt = CastToType(raw, fallbackType);
+                if (!FontFallback.IsUnityNull(alt) && fallbackType.IsInstanceOfType(alt))
+                    return alt;
+                return null;
+            }
+            return raw;
         }
 
         public static string[] ParseKeywords(string raw)
@@ -368,10 +467,32 @@ namespace UnityTools
                 if (hit != null) return "object:" + hit;
             }
 
+            var matHit = MatchSharedMaterials(renderer, keywords);
+            if (matHit != null) return matHit;
+
+            object mainTex;
+            if (MosaicReflect.TryGetMember(renderer, "MainTexture", out mainTex) && !FontFallback.IsUnityNull(mainTex))
+            {
+                var texName = MosaicReflect.GetString(mainTex, "name");
+                hit = FindMatchingKeyword(texName, keywords);
+                if (hit != null) return "mainTexture:" + texName + " (" + hit + ")";
+            }
+
+            object meshRenderer;
+            if (MosaicReflect.TryGetMember(renderer, "MeshRenderer", out meshRenderer) && !FontFallback.IsUnityNull(meshRenderer))
+            {
+                matHit = MatchSharedMaterials(meshRenderer, keywords);
+                if (matHit != null) return matHit;
+            }
+            return null;
+        }
+
+        private static string MatchSharedMaterials(object renderer, string[] keywords)
+        {
             foreach (var mat in ReadSharedMaterialsOnly(renderer))
             {
                 var matName = MosaicReflect.GetString(mat, "name");
-                hit = FindMatchingKeyword(matName, keywords);
+                var hit = FindMatchingKeyword(matName, keywords);
                 if (hit != null) return "sharedMaterial:" + matName + " (" + hit + ")";
 
                 var shader = MosaicReflect.GetMember(mat, "shader");
@@ -475,6 +596,7 @@ namespace UnityTools
             return new RuntimeEnv
             {
                 RendererType = FontFallback.FindType("UnityEngine.Renderer", "UnityEngine.CoreModule", "UnityEngine"),
+                CubismRendererType = FontFallback.FindType("Live2D.Cubism.Rendering.CubismRenderer"),
                 ResourcesType = FontFallback.FindType("UnityEngine.Resources", "UnityEngine.CoreModule", "UnityEngine"),
                 SceneManagerType = FontFallback.FindType("UnityEngine.SceneManagement.SceneManager", "UnityEngine.CoreModule", "UnityEngine"),
                 Il2CppTypeHelper = FontFallback.FindType("Il2CppInterop.Runtime.Il2CppType", "Il2CppInterop.Runtime"),
@@ -482,28 +604,26 @@ namespace UnityTools
             };
         }
 
-        private static IList EnumerateRenderers(RuntimeEnv env)
+        private static IList EnumerateByType(RuntimeEnv env, Type targetType, FindQuery query)
         {
-            if (env == null) return null;
-            if (env.FindRenderersOverride != null) return ToRawList(env.FindRenderersOverride());
-            if (env.ResourcesType == null || env.RendererType == null) return null;
+            if (env == null || env.ResourcesType == null || targetType == null || query == null) return null;
 
-            if (!env._findResolved)
+            if (!query.Resolved)
             {
-                env._findResolved = true;
+                query.Resolved = true;
                 var monoMethod = env.ResourcesType.GetMethod("FindObjectsOfTypeAll", StaticFlags, null, new[] { typeof(Type) }, null);
                 if (monoMethod != null)
                 {
-                    env._findMethod = monoMethod;
-                    env._findArg = env.RendererType;
-                    env._findTakesArg = true;
+                    query.Method = monoMethod;
+                    query.Arg = targetType;
+                    query.TakesArg = true;
                 }
                 else if (env.Il2CppTypeHelper != null)
                 {
                     var fromMethod = env.Il2CppTypeHelper.GetMethod("From", StaticFlags, null, new[] { typeof(Type) }, null);
                     if (fromMethod != null)
                     {
-                        var il2cppType = fromMethod.Invoke(null, new object[] { env.RendererType });
+                        var il2cppType = fromMethod.Invoke(null, new object[] { targetType });
                         if (il2cppType != null)
                         {
                             var il2cppMethod = env.ResourcesType.GetMethod("FindObjectsOfTypeAll", StaticFlags, null, new[] { il2cppType.GetType() }, null);
@@ -518,30 +638,30 @@ namespace UnityTools
                             }
                             if (il2cppMethod != null)
                             {
-                                env._findMethod = il2cppMethod;
-                                env._findArg = il2cppType;
-                                env._findTakesArg = true;
+                                query.Method = il2cppMethod;
+                                query.Arg = il2cppType;
+                                query.TakesArg = true;
                             }
                         }
                     }
                 }
-                if (env._findMethod == null)
+                if (query.Method == null)
                 {
                     foreach (var m in env.ResourcesType.GetMethods(StaticFlags))
                     {
                         if (m.Name == "FindObjectsOfTypeAll" && m.IsGenericMethodDefinition && m.GetParameters().Length == 0)
                         {
-                            env._findMethod = m.MakeGenericMethod(env.RendererType);
-                            env._findArg = null;
-                            env._findTakesArg = false;
+                            query.Method = m.MakeGenericMethod(targetType);
+                            query.Arg = null;
+                            query.TakesArg = false;
                             break;
                         }
                     }
                 }
             }
 
-            if (env._findMethod == null) return null;
-            var raw = env._findMethod.Invoke(null, env._findTakesArg ? new[] { env._findArg } : null);
+            if (query.Method == null) return null;
+            var raw = query.Method.Invoke(null, query.TakesArg ? new[] { query.Arg } : null);
             return ToRawList(raw);
         }
 
@@ -614,7 +734,7 @@ namespace UnityTools
                 if (prop != null && prop.CanWrite)
                 {
                     var current = prop.CanRead ? prop.GetValue(null, null) : null;
-                    var combined = CombineSceneLoadedHandler(current, handlerArg, handlerType, log);
+                    var combined = FontFallback.CombineSceneLoadedHandler(current, handlerArg, handlerType, log);
                     if (combined != null)
                     {
                         prop.SetValue(null, combined, null);
@@ -626,40 +746,6 @@ namespace UnityTools
             {
                 SafeLog(log, "[SafeRendererDemosaic] sceneLoaded subscribe failed: " + Unwrap(error).Message);
             }
-        }
-
-        private static object CombineSceneLoadedHandler(object current, object added, Type handlerType, Action<string> log)
-        {
-            if (FontFallback.IsUnityNull(current)) return added;
-            if (current is Delegate && added is Delegate)
-                return Delegate.Combine((Delegate)current, (Delegate)added);
-            var addOp = handlerType.GetMethod("op_Addition", StaticFlags, null, new[] { handlerType, handlerType }, null);
-            if (addOp != null)
-            {
-                try
-                {
-                    var res = addOp.Invoke(null, new[] { current, added });
-                    if (res != null) return res;
-                }
-                catch { }
-            }
-            var il2cppDelegateType = FontFallback.FindType("Il2CppSystem.Delegate", "Il2Cppmscorlib", "Il2CppSystem.Private.CoreLib");
-            if (il2cppDelegateType != null)
-            {
-                var combine = il2cppDelegateType.GetMethod("Combine", StaticFlags, null, new[] { il2cppDelegateType, il2cppDelegateType }, null);
-                if (combine != null)
-                {
-                    try
-                    {
-                        var merged = combine.Invoke(null, new[] { current, added });
-                        var cast = CastToType(merged, handlerType);
-                        if (cast != null) return cast;
-                    }
-                    catch { }
-                }
-            }
-            SafeLog(log, "[SafeRendererDemosaic] could not combine with existing sceneLoaded handler; preserving existing listeners");
-            return null;
         }
 
         private static object ConvertToIl2CppDelegate(Type delegateSupportType, Type targetHandlerType, Delegate clrDelegate)
@@ -679,6 +765,8 @@ namespace UnityTools
         private static void OnSceneLoaded<TScene, TMode>(TScene scene, TMode mode)
         {
             if (!_installed || !_enabled) return;
+            if (_activeEnv != null && _activeEnv.CubismRendererType == null && _activeEnv.FindRenderersOverride == null)
+                _activeEnv.CubismRendererType = FontFallback.FindType("Live2D.Cubism.Rendering.CubismRenderer");
             ClearCleanRenderers();
             _sceneDirty = false;
             if (_lastTickTime >= 0f)
@@ -699,7 +787,12 @@ namespace UnityTools
             var srcType = obj.GetType();
             var key = new TypePair(srcType, targetType);
             MethodInfo closed;
-            if (!_castMethodCache.TryGetValue(key, out closed))
+            bool found;
+            lock (_castCacheLock)
+            {
+                found = _castMethodCache.TryGetValue(key, out closed);
+            }
+            if (!found)
             {
                 closed = null;
                 foreach (var m in srcType.GetMethods(InstanceFlags))
@@ -710,7 +803,7 @@ namespace UnityTools
                         break;
                     }
                 }
-                _castMethodCache[key] = closed;
+                lock (_castCacheLock) { _castMethodCache[key] = closed; }
             }
             if (closed == null) return obj;
             try { return closed.Invoke(obj, null); } catch { return obj; }

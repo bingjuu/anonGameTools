@@ -8,16 +8,21 @@
     <Nullable>disable</Nullable>
     <ImplicitUsings>disable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <DefineConstants>IL2CPP</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="UnityToolsBridgeIl2Cpp.cs" />
+    <Compile Include="core/BridgeFramePump.cs" />
+    <Compile Include="core/BepInExLogCapture.cs" />
+    <Compile Include="core/UiTextCollector.cs" />
+    <Compile Include="core/BridgeRouter.cs" />
     <Compile Include="BridgeProtocol.cs" />
     <Compile Include="Il2CppNativeRuntime.cs" />
-    <Compile Include="Il2CppNativeRuntime.Metadata.cs" />
-    <Compile Include="Il2CppNativeRuntime.Collections.cs" />
+    <Compile Include="Il2CppMetadataReader.cs" />
+    <Compile Include="Il2CppNativeCollections.cs" />
     <Compile Include="Il2CppObjectAccess.cs" />
-    <Compile Include="Il2CppObjectAccess.Discovery.cs" />
-    <Compile Include="Il2CppObjectAccess.Members.cs" />
+    <Compile Include="Il2CppObjectDiscovery.cs" />
+    <Compile Include="Il2CppMemberAccessor.cs" />
     <Compile Include="NumericValue.cs" />
     <Compile Include="TranslationState.cs" />
     <Compile Include="TranslationSuppressor.cs" />
@@ -28,23 +33,23 @@
     <Compile Include="MosaicTools.Inspector.cs" />
     <Compile Include="MosaicTools.LiveDemosaic.cs" />
     <Compile Include="StatFinder.cs" />
-    <Compile Include="StatFinder.Traversal.cs" />
-    <Compile Include="StatFinder.Scoring.cs" />
-    <Compile Include="StatFinder.DecodingAndQuery.cs" />
-    <Compile Include="StatFinder.CategoriesAndUi.cs" />
+    <Compile Include="StatCatalog.cs" />
+    <Compile Include="StatTraversal.cs" />
+    <Compile Include="StatScorer.cs" />
+    <Compile Include="StatDecoder.cs" />
     <Compile Include="ValueFreeze.cs" />
     <Compile Include="WorldCheats.cs" />
     <Compile Include="WorldCheats.Controllers.cs" />
     <Compile Include="WorldCheats.InspectorAndExecutor.cs" />
     <Compile Include="ProgressionInspector.cs" />
-    <Compile Include="ProgressionInspector.Helpers.cs" />
+    <Compile Include="ProgressionSnapshotReader.cs" />
     <Compile Include="DemosaicBridge.cs" />
     <Compile Include="GameSpeed.cs" />
     <Compile Include="MethodHooks.cs" />
     <Compile Include="FocusGuard.cs" />
     <Compile Include="FontFallback.cs" />
-    <Compile Include="FontFallback.Creation.cs" />
-    <Compile Include="FontFallback.ReflectAndPaths.cs" />
+    <Compile Include="FontAssetFactory.cs" />
+    <Compile Include="FontPathAndReflection.cs" />
     <Compile Include="SafeRendererDemosaic.cs" />
     <Compile Include="vendor/SimpleJson.cs" />
     <Reference Include="BepInEx.Unity.IL2CPP">

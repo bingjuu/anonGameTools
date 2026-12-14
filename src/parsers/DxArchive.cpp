@@ -1,12 +1,12 @@
 // Copyright 2026 anonGameTools contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "DxArchiveInternal.h"
+#include "detail/DxArchiveInternal.h"
+#include "foundation/SafeFs.h"
 
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include <QSaveFile>
 
 #include <algorithm>
 #include <cstring>
@@ -808,13 +808,7 @@ DxArchiveStatus DxArchive::extractAll(
             const QString outPath = root.filePath(relPath);
             const QFileInfo fi(outPath);
             if (!QDir().mkpath(fi.absolutePath())) return false;
-            QSaveFile sf(outPath);
-            if (!sf.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
-            if (!bytes.isEmpty() && sf.write(bytes) != bytes.size()) {
-                sf.cancelWriting();
-                return false;
-            }
-            return sf.commit();
+            return agt::fs::writeAtomic(outPath, bytes);
         },
         cancelFlag,
         errorOut);

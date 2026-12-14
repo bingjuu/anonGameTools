@@ -15,6 +15,7 @@ namespace UnityTools
     {
         private const BindingFlags All = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
         public static Action<string> Log; // 桥插件接到 BepInEx 日志
+        public static bool AllowCachedApply; // 玩家直启游戏时仅抑制新增离线请求，允许本地缓存译文正常应用
         private static bool? _patched;
         private static string _patchError = "";
         private static string _version = "";
@@ -52,10 +53,11 @@ namespace UnityTools
                         "ExtensionDataHelper.GetAllRegisteredObjects", t => t.GetMethod("GetAllRegisteredObjects", All, null, Type.EmptyTypes, null));
                 }
                 if (enqueue == null || apply == null) { _patchError = "live-toggle-unsupported"; return false; }
-                var prefix = new HarmonyLib.HarmonyMethod(typeof(TranslationSuppressor).GetMethod("RunWhenOpen", BindingFlags.Static | BindingFlags.NonPublic));
+                var enqueuePrefix = new HarmonyLib.HarmonyMethod(typeof(TranslationSuppressor).GetMethod("RunWhenOpen", BindingFlags.Static | BindingFlags.NonPublic));
+                var applyPrefix = new HarmonyLib.HarmonyMethod(typeof(TranslationSuppressor).GetMethod("RunApplyWhenAllowed", BindingFlags.Static | BindingFlags.NonPublic));
                 var harmony = new HarmonyLib.Harmony("UnityTools.TranslationSuppressor");
-                harmony.Patch(enqueue, prefix: prefix);
-                harmony.Patch(apply, prefix: prefix);
+                harmony.Patch(enqueue, prefix: enqueuePrefix);
+                harmony.Patch(apply, prefix: applyPrefix);
                 _patched = true;
             }
             catch (Exception error)
@@ -79,10 +81,16 @@ namespace UnityTools
             }
         }
 
-        // 两道 prefix 共用：false = 跳过原方法（EnqueueTranslation 返回 null 即未加入任务；SetTranslatedText 不写译文）
+        // EnqueueTranslation prefix：false = 跳过原方法（返回 null 即未加入翻译队列）
         private static bool RunWhenOpen()
         {
             return TranslationGate.IsOpen;
+        }
+
+        // SetTranslatedText prefix：工具会话关闭时跳过迟到译文；直启离线抑制时放行本地缓存译文
+        private static bool RunApplyWhenAllowed()
+        {
+            return TranslationGate.IsOpen || AllowCachedApply;
         }
 
         // 关闭：丢弃排队/重试中的任务（不登记失败、不计错误）

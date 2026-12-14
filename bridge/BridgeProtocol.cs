@@ -841,6 +841,8 @@ namespace UnityTools
         private string Envelope(string requestId, string state, JSONNode result, string error)
         {
             var envelope = new JSONObject();
+            envelope["protocolVersion"] = "2";
+            envelope["ok"] = String.IsNullOrEmpty(error);
             envelope["sessionId"] = sessionId;
             envelope["pid"] = pid;
             envelope["runtime"] = runtime;

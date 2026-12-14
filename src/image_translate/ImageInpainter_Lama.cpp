@@ -1,7 +1,7 @@
-#include "ImageInpainter.h"
-#include "ImageInpainterInternal.h"
+#include "image_translate/ImageInpainter.h"
+#include "detail/ImageInpainterInternal.h"
 
-#include "OrtDynamicLoader.h"
+#include "image_translate/OrtDynamicLoader.h"
 
 #include <QFileInfo>
 #include <QHash>
