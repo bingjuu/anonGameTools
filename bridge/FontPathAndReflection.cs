@@ -6,6 +6,14 @@ using System.Reflection;
 
 namespace UnityTools
 {
+    // 有序字体候选描述（角色: primary / cjk-wide / script-jp / script-kr / symbols）
+    public sealed class FontCandidate
+    {
+        public string Path;
+        public int FaceIndex;
+        public string Role;
+    }
+
     // 纯反射 TMP/Unity 对象发现、缓存列表追加、材质/Shader 读写与 IL2CPP 指针判空辅助。
     internal static class FontReflectionOps
     {
@@ -34,6 +42,10 @@ namespace UnityTools
         private static readonly Dictionary<TypePair, ListAccessors> _listAccessCache = new Dictionary<TypePair, ListAccessors>();
         private static readonly Dictionary<Type, PropertyInfo> _pointerPropCache = new Dictionary<Type, PropertyInfo>();
         private static readonly Dictionary<Type, MethodInfo> _unityEqCache = new Dictionary<Type, MethodInfo>();
+        private static readonly Dictionary<Type, MethodInfo> _clearMethodCache = new Dictionary<Type, MethodInfo>();
+        private static readonly Dictionary<Type, MethodInfo> _removeUintMethodCache = new Dictionary<Type, MethodInfo>();
+        private static readonly Dictionary<Type, MethodInfo> _hasPropMethodCache = new Dictionary<Type, MethodInfo>();
+        private static readonly Dictionary<Type, PropertyInfo> _countPropCache = new Dictionary<Type, PropertyInfo>();
 
         internal static int CastCacheCount { get { return _castMethodCache.Count; } }
         internal static int ListCacheCount { get { return _listAccessCache.Count; } }
@@ -44,62 +56,190 @@ namespace UnityTools
             _listAccessCache.Clear();
             _pointerPropCache.Clear();
             _unityEqCache.Clear();
+            _clearMethodCache.Clear();
+            _removeUintMethodCache.Clear();
+            _hasPropMethodCache.Clear();
+            _countPropCache.Clear();
         }
 
         internal static List<object> FindLiveFontAssets(FontFallback.RuntimeEnv env)
         {
+            return env == null ? new List<object>() : FindLiveObjectsOfType(env, env.TmpFontAssetType);
+        }
+
+        internal static List<object> FindLiveObjectsOfType(FontFallback.RuntimeEnv env, Type targetType)
+        {
             var result = new List<object>();
-            if (env == null || env.ResourcesType == null || env.TmpFontAssetType == null) return result;
+            if (env == null || targetType == null) return result;
 
             object raw = null;
-            var monoMethod = env.ResourcesType.GetMethod("FindObjectsOfTypeAll", StaticFlags, null, new[] { typeof(Type) }, null);
-            if (monoMethod != null)
+            bool invoked = false;
+            if (env.ResourcesType != null)
             {
-                raw = monoMethod.Invoke(null, new object[] { env.TmpFontAssetType });
-            }
-            else if (env.Il2CppTypeHelper != null)
-            {
-                var fromMethod = env.Il2CppTypeHelper.GetMethod("From", StaticFlags, null, new[] { typeof(Type) }, null);
-                if (fromMethod != null)
+                var monoMethod = env.ResourcesType.GetMethod("FindObjectsOfTypeAll", StaticFlags, null, new[] { typeof(Type) }, null);
+                if (monoMethod != null)
                 {
-                    var il2cppType = fromMethod.Invoke(null, new object[] { env.TmpFontAssetType });
-                    if (il2cppType != null)
+                    invoked = true;
+                    try { raw = monoMethod.Invoke(null, new object[] { targetType }); } catch { raw = null; }
+                }
+                else if (env.Il2CppTypeHelper != null)
+                {
+                    var fromMethod = env.Il2CppTypeHelper.GetMethod("From", StaticFlags, null, new[] { typeof(Type) }, null);
+                    if (fromMethod != null)
                     {
-                        var il2cppMethod = env.ResourcesType.GetMethod("FindObjectsOfTypeAll", StaticFlags, null, new[] { il2cppType.GetType() }, null);
-                        if (il2cppMethod == null)
+                        var il2cppType = fromMethod.Invoke(null, new object[] { targetType });
+                        if (il2cppType != null)
                         {
-                            foreach (var m in env.ResourcesType.GetMethods(StaticFlags))
+                            var il2cppMethod = env.ResourcesType.GetMethod("FindObjectsOfTypeAll", StaticFlags, null, new[] { il2cppType.GetType() }, null);
+                            if (il2cppMethod == null)
                             {
-                                if (m.Name != "FindObjectsOfTypeAll" || m.IsGenericMethodDefinition) continue;
-                                var mp = m.GetParameters();
-                                if (mp.Length == 1 && mp[0].ParameterType.IsInstanceOfType(il2cppType)) { il2cppMethod = m; break; }
+                                foreach (var m in env.ResourcesType.GetMethods(StaticFlags))
+                                {
+                                    if (m.Name != "FindObjectsOfTypeAll" || m.IsGenericMethodDefinition) continue;
+                                    var mp = m.GetParameters();
+                                    if (mp.Length == 1 && mp[0].ParameterType.IsInstanceOfType(il2cppType)) { il2cppMethod = m; break; }
+                                }
+                            }
+                            if (il2cppMethod != null)
+                            {
+                                invoked = true;
+                                try { raw = il2cppMethod.Invoke(null, new[] { il2cppType }); } catch { raw = null; }
                             }
                         }
-                        if (il2cppMethod != null) raw = il2cppMethod.Invoke(null, new[] { il2cppType });
+                    }
+                }
+
+                if (raw == null && !invoked)
+                {
+                    foreach (var m in env.ResourcesType.GetMethods(StaticFlags))
+                    {
+                        if (m.Name == "FindObjectsOfTypeAll" && m.IsGenericMethodDefinition && m.GetParameters().Length == 0)
+                        {
+                            invoked = true;
+                            try { raw = m.MakeGenericMethod(targetType).Invoke(null, null); } catch { raw = null; }
+                            break;
+                        }
                     }
                 }
             }
 
             if (raw == null)
             {
-                foreach (var m in env.ResourcesType.GetMethods(StaticFlags))
-                {
-                    if (m.Name == "FindObjectsOfTypeAll" && m.IsGenericMethodDefinition && m.GetParameters().Length == 0)
-                    {
-                        raw = m.MakeGenericMethod(env.TmpFontAssetType).Invoke(null, null);
-                        break;
-                    }
-                }
+                raw = UnityCoreReflect.FindObjectsOfTypeAll(targetType);
             }
 
             if (raw == null) return result;
             foreach (var item in EnumerateAny(raw))
             {
-                var projected = CastToType(item, env.TmpFontAssetType);
-                if (!IsUnityNull(projected) && env.TmpFontAssetType.IsInstanceOfType(projected))
+                var projected = CastToType(item, targetType);
+                if (!IsUnityNull(projected) && targetType.IsInstanceOfType(projected))
                     result.Add(projected);
             }
             return result;
+        }
+
+        internal static bool ClearCollection(object collection)
+        {
+            if (collection == null) return false;
+            var type = collection.GetType();
+            MethodInfo clearMethod;
+            if (!_clearMethodCache.TryGetValue(type, out clearMethod))
+            {
+                clearMethod = type.GetMethod("Clear", InstanceFlags, null, Type.EmptyTypes, null);
+                _clearMethodCache[type] = clearMethod;
+            }
+            if (clearMethod == null) return false;
+            try
+            {
+                clearMethod.Invoke(collection, null);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        internal static bool RemoveFromCollection(object collection, uint value, out bool methodFound)
+        {
+            methodFound = false;
+            if (collection == null) return false;
+            var type = collection.GetType();
+            MethodInfo removeMethod;
+            if (!_removeUintMethodCache.TryGetValue(type, out removeMethod))
+            {
+                removeMethod = type.GetMethod("Remove", InstanceFlags, null, new[] { typeof(uint) }, null)
+                    ?? type.GetMethod("Remove", InstanceFlags, null, new[] { typeof(int) }, null);
+                _removeUintMethodCache[type] = removeMethod;
+            }
+            if (removeMethod == null) return false;
+            methodFound = true;
+            try
+            {
+                var arg = removeMethod.GetParameters()[0].ParameterType == typeof(uint) ? (object)value : (object)(int)value;
+                var res = removeMethod.Invoke(collection, new[] { arg });
+                return !(res is bool) || (bool)res;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        internal static int GetCollectionCount(object collection)
+        {
+            if (collection == null) return -1;
+            var arr = collection as Array;
+            if (arr != null) return arr.Length;
+            var type = collection.GetType();
+            PropertyInfo countProp;
+            if (!_countPropCache.TryGetValue(type, out countProp))
+            {
+                countProp = type.GetProperty("Count", InstanceFlags) ?? type.GetProperty("Length", InstanceFlags);
+                _countPropCache[type] = countProp;
+            }
+            if (countProp == null || !countProp.CanRead) return -1;
+            try { return Convert.ToInt32(countProp.GetValue(collection, null)); }
+            catch { return -1; }
+        }
+
+        internal static bool HasMaterialProperty(object material, string propertyName, out bool hasMethod)
+        {
+            hasMethod = false;
+            if (IsUnityNull(material) || String.IsNullOrEmpty(propertyName)) return false;
+            var type = material.GetType();
+            MethodInfo method;
+            if (!_hasPropMethodCache.TryGetValue(type, out method))
+            {
+                method = type.GetMethod("HasProperty", InstanceFlags, null, new[] { typeof(string) }, null);
+                _hasPropMethodCache[type] = method;
+            }
+            if (method == null) return false;
+            hasMethod = true;
+            try
+            {
+                var res = method.Invoke(material, new object[] { propertyName });
+                return res is bool && (bool)res;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        internal static string GetStringMember(object target, string name)
+        {
+            return GetMemberValue(target, name) as string;
+        }
+
+        internal static bool IsPureAscii(string text)
+        {
+            if (String.IsNullOrEmpty(text)) return false;
+            for (int i = 0; i < text.Length; ++i)
+            {
+                if (text[i] > 0x7F) return false;
+            }
+            return true;
         }
 
         internal static bool AttachToTmpSettings(Type tmpSettingsType, object settingsInstance, object fallbackAsset)
@@ -136,6 +276,14 @@ namespace UnityTools
 
         internal static bool ListAddUnique(object list, object item)
         {
+            bool added;
+            ListContainsOrAddUnique(list, item, out added);
+            return added;
+        }
+
+        internal static bool ListContainsOrAddUnique(object list, object item, out bool added)
+        {
+            added = false;
             if (list == null || IsUnityNull(item)) return false;
             var listType = list.GetType();
             var itemType = item.GetType();
@@ -163,9 +311,10 @@ namespace UnityTools
             for (int i = 0; i < count; ++i)
             {
                 var existing = acc.GetItem.Invoke(list, new object[] { i });
-                if (SameObject(existing, item)) return false;
+                if (SameObject(existing, item)) return true;
             }
             acc.AddMethod.Invoke(list, new[] { item });
+            added = true;
             return true;
         }
 
@@ -476,40 +625,162 @@ namespace UnityTools
         }
     }
 
-    // 游戏根目录、XUAT OverrideFont 配置与系统字体文件定位。
+    // 游戏根目录、UNITYTOOLS_FONT_NAME / XUAT OverrideFont 配置与纯 ASCII 优先多字体链定位。
     internal static class FontPathResolver
     {
-        internal static string ResolveFontPath(string gameRoot, string configuredFontName = null, string osFontsDir = null)
+        internal static string ResolvePreferredFontName(string gameRoot, string configuredFontName = null)
         {
+            var envFont = TrimOrEmpty(Environment.GetEnvironmentVariable("UNITYTOOLS_FONT_NAME"));
+            if (envFont.Length > 0) return envFont;
+            var argFont = TrimOrEmpty(configuredFontName);
+            if (argFont.Length > 0) return argFont;
+            var iniFont = TrimOrEmpty(ReadConfiguredOverrideFont(gameRoot));
+            return iniFont.Length > 0 ? iniFont : null;
+        }
+
+        internal static List<FontCandidate> ResolveFontChain(string gameRoot, string configuredFontName = null, string osFontsDir = null)
+        {
+            var chain = new List<FontCandidate>();
             try
             {
-                if (!String.IsNullOrEmpty(gameRoot))
-                {
-                    var bundled = Path.Combine(Path.Combine(gameRoot, "fonts"), "MapleMono-NF-CN-Regular.ttf");
-                    if (File.Exists(bundled)) return bundled;
-                }
-
+                // osFontsDir == null -> 使用系统字体目录；显式传 "" -> 仅扫描 gameRoot（供隔离单测确定性运行）
                 var fontsDir = osFontsDir;
-                if (String.IsNullOrEmpty(fontsDir))
+                if (fontsDir == null)
                 {
                     try { fontsDir = Environment.GetFolderPath(Environment.SpecialFolder.Fonts); } catch { }
                     if (String.IsNullOrEmpty(fontsDir)) fontsDir = @"C:\Windows\Fonts";
                 }
 
-                var custom = configuredFontName == null ? "" : configuredFontName.Trim();
-                if (custom.Length > 0)
+                var envFont = TrimOrEmpty(Environment.GetEnvironmentVariable("UNITYTOOLS_FONT_NAME"));
+                var argFont = TrimOrEmpty(configuredFontName);
+                var iniFont = (envFont.Length == 0 && argFont.Length == 0) ? TrimOrEmpty(ReadConfiguredOverrideFont(gameRoot)) : "";
+                var preferred = envFont.Length > 0 ? envFont : (argFont.Length > 0 ? argFont : iniFont);
+                var explicitCustom = (envFont.Length > 0 || argFont.Length > 0) && preferred.Length > 0 && !IsMapleFontName(preferred);
+                var legacyCustom = !explicitCustom && iniFont.Length > 0 && !IsMapleFontName(iniFont);
+
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                // 1. primary: 用户显式配置的非 Maple 字体优先；否则纯 ASCII OS 路径 MapleMono 优先于非 ASCII <gameRoot>\fonts\MapleMono
+                if (explicitCustom)
                 {
-                    if (File.Exists(custom)) return custom;
-                    var matched = MatchFontInDirectory(fontsDir, custom);
-                    if (!String.IsNullOrEmpty(matched)) return matched;
+                    var customPath = ResolveConfiguredFontFile(preferred, fontsDir);
+                    AddCandidateIfExists(chain, seen, customPath, 0, "primary");
                 }
 
-                return PickFallbackOsFont(fontsDir);
+                if (chain.Count == 0)
+                {
+                    var osMaple = !String.IsNullOrEmpty(fontsDir) ? Path.Combine(fontsDir, "MapleMono-NF-CN-Regular.ttf") : null;
+                    var bundledMaple = !String.IsNullOrEmpty(gameRoot)
+                        ? Path.Combine(Path.Combine(gameRoot, "fonts"), "MapleMono-NF-CN-Regular.ttf")
+                        : null;
+
+                    if (FontReflectionOps.IsPureAscii(osMaple) && File.Exists(osMaple))
+                        AddCandidateIfExists(chain, seen, osMaple, 0, "primary");
+                    if (chain.Count == 0 && FontReflectionOps.IsPureAscii(bundledMaple) && File.Exists(bundledMaple))
+                        AddCandidateIfExists(chain, seen, bundledMaple, 0, "primary");
+                    if (chain.Count == 0 && !String.IsNullOrEmpty(osMaple) && File.Exists(osMaple))
+                        AddCandidateIfExists(chain, seen, osMaple, 0, "primary");
+                    if (chain.Count == 0 && !String.IsNullOrEmpty(bundledMaple) && File.Exists(bundledMaple))
+                        AddCandidateIfExists(chain, seen, bundledMaple, 0, "primary");
+                    if (chain.Count == 0 && legacyCustom)
+                    {
+                        var legacyPath = ResolveConfiguredFontFile(iniFont, fontsDir);
+                        AddCandidateIfExists(chain, seen, legacyPath, 0, "primary");
+                    }
+                }
+
+                if (!String.IsNullOrEmpty(fontsDir) && Directory.Exists(fontsDir))
+                {
+                    // 2. cjk-wide: msyh.ttc (0) -> msyhbd.ttc (0) -> Deng.ttf (0) -> simhei.ttf (0)
+                    if (!AddFirstExisting(chain, seen, fontsDir, "cjk-wide", 0,
+                        "msyh.ttc", "msyh.ttf", "msyhbd.ttc", "Deng.ttf", "Deng.ttc", "simhei.ttf")
+                        && chain.Count == 0)
+                    {
+                        if (!AddFirstExisting(chain, seen, fontsDir, "cjk-wide", 0, "simsun.ttc", "simsun.ttf"))
+                        {
+                            var noto = MatchFontInDirectory(fontsDir, "NotoSansSC");
+                            AddCandidateIfExists(chain, seen, noto, 0, "cjk-wide");
+                        }
+                    }
+
+                    // 3. script-jp: YuGothR.ttc (0) -> meiryo.ttc (0)
+                    AddFirstExisting(chain, seen, fontsDir, "script-jp", 0, "YuGothR.ttc", "YuGothM.ttc", "meiryo.ttc");
+
+                    // 4. script-kr: malgun.ttf (0)
+                    AddFirstExisting(chain, seen, fontsDir, "script-kr", 0, "malgun.ttf");
+
+                    // 5. symbols: seguisym.ttf (0) — 补全 MapleMono 缺失的 ♡ ★ ☆ ♪ ♫
+                    AddFirstExisting(chain, seen, fontsDir, "symbols", 0, "seguisym.ttf");
+                }
             }
-            catch
+            catch { }
+            return chain;
+        }
+
+        internal static string ResolveFontPath(string gameRoot, string configuredFontName = null, string osFontsDir = null)
+        {
+            var chain = ResolveFontChain(gameRoot, configuredFontName, osFontsDir);
+            return chain.Count > 0 ? chain[0].Path : null;
+        }
+
+        internal static string MapFileNameToOsFontName(string fontPath)
+        {
+            if (String.IsNullOrEmpty(fontPath)) return null;
+            var file = Path.GetFileName(fontPath);
+            if (String.IsNullOrEmpty(file)) return null;
+            var lower = file.ToLowerInvariant();
+            if (lower.StartsWith("maplemono", StringComparison.Ordinal)) return "Maple Mono NF CN";
+            if (lower == "msyh.ttc" || lower == "msyh.ttf" || lower == "msyhbd.ttc") return "Microsoft YaHei";
+            if (lower == "deng.ttf" || lower == "deng.ttc" || lower == "dengb.ttf") return "DengXian";
+            if (lower == "simhei.ttf") return "SimHei";
+            if (lower == "simsun.ttc" || lower == "simsun.ttf") return "SimSun";
+            if (lower == "yugothr.ttc" || lower == "yugothm.ttc") return "Yu Gothic";
+            if (lower == "meiryo.ttc") return "Meiryo";
+            if (lower == "malgun.ttf") return "Malgun Gothic";
+            if (lower == "seguisym.ttf") return "Segoe UI Symbol";
+            return null;
+        }
+
+        private static string ResolveConfiguredFontFile(string custom, string fontsDir)
+        {
+            if (String.IsNullOrEmpty(custom)) return null;
+            if (File.Exists(custom)) return custom;
+            return MatchFontInDirectory(fontsDir, custom);
+        }
+
+        private static bool AddFirstExisting(List<FontCandidate> chain, HashSet<string> seen, string fontsDir, string role, int faceIndex, params string[] fileNames)
+        {
+            for (int i = 0; i < fileNames.Length; ++i)
             {
-                return null;
+                var full = Path.Combine(fontsDir, fileNames[i]);
+                if (!File.Exists(full)) continue;
+                // File exists on disk: add if not already present, and stop role search to avoid duplicating
+                // sibling variants of the same font family (e.g. msyh.ttc already primary -> don't add msyhbd.ttc).
+                AddCandidateIfExists(chain, seen, full, faceIndex, role);
+                return true;
             }
+            return false;
+        }
+
+        private static bool AddCandidateIfExists(List<FontCandidate> chain, HashSet<string> seen, string path, int faceIndex, string role)
+        {
+            if (String.IsNullOrEmpty(path) || !File.Exists(path)) return false;
+            string norm;
+            try { norm = Path.GetFullPath(path); } catch { norm = path; }
+            if (!seen.Add(norm)) return false;
+            chain.Add(new FontCandidate { Path = path, FaceIndex = faceIndex, Role = role });
+            return true;
+        }
+
+        private static bool IsMapleFontName(string fontName)
+        {
+            var key = NormalizeFontKey(fontName);
+            return key == "maplemononfcn" || key == "maplemono" || key == "maplemononfcnregular";
+        }
+
+        private static string TrimOrEmpty(string value)
+        {
+            return value == null ? "" : value.Trim();
         }
 
         internal static string ResolveGameRoot(string gameRootOverride)
@@ -641,6 +912,10 @@ namespace UnityTools
                 return new[] { "meiryo.ttc" };
             if (key == "yugothic")
                 return new[] { "YuGothR.ttc", "YuGothM.ttc" };
+            if (key == "malgungothic" || key == "malgun")
+                return new[] { "malgun.ttf" };
+            if (key == "segoeuisymbol" || key == "seguisym")
+                return new[] { "seguisym.ttf" };
             return null;
         }
 

@@ -19,7 +19,7 @@ public:
     const GameSession &session() const { return m_session; }
     bool isConnected() const { return m_connected; }
     bool acceptResponse(const CheatResponse &response) const;
-    QString request(const QString &path, const QByteArray &method, const QJsonObject &arguments = {});
+    QString request(const QString &path, const QByteArray &method, const QJsonObject &arguments = {}, int budgetMs = 15000);
     void cancelRequest(const QString &requestId);
     void releaseResources(const QStringList &objects, const QStringList &snapshots);
     void acknowledge(const QString &requestId);

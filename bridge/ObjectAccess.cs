@@ -730,11 +730,16 @@ namespace UnityTools
             }
             snapshots.Remove(args["snapshotId"].Value ?? "");
             sideEffectStarted = true;
-            Set(current, leaf, value);
-            for (var i = path.Count - 2; i >= 0 && current.GetType().IsValueType; --i)
+            bool handledByStore = path.Count == 2 && path[0].IsString && path[1]["key"] != null
+                && VariableStoreRegistry.TryWrite(target, path[0].Value, path[1]["key"].Value, value);
+            if (!handledByStore)
             {
-                Set(parents[i], path[i], current);
-                current = parents[i];
+                Set(current, leaf, value);
+                for (var i = path.Count - 2; i >= 0 && current.GetType().IsValueType; --i)
+                {
+                    Set(parents[i], path[i], current);
+                    current = parents[i];
+                }
             }
             var resultWrite = new JSONObject();
             resultWrite["before"] = Describe(before, declared);

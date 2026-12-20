@@ -74,7 +74,9 @@ QString actionableHint(const QString &error, const QString &tool, int lang)
 
 QString errorIn(const QJsonObject &envelope)
 {
-    return envelope["error"].toString(envelope["result"].toObject()["error"].toString());
+    const QString top = envelope.value(QStringLiteral("error")).toString();
+    if (!top.isEmpty()) return top;
+    return envelope.value(QStringLiteral("result")).toObject().value(QStringLiteral("error")).toString();
 }
 
 } // namespace unity_agent_detail
@@ -248,6 +250,26 @@ void UnityAgentController::bindBridge(agt::spi::IGameBridge *bridge, const QJson
             if (m_stage == "write") { m_uncertainRequest = id; m_evidence["state"] = "unknown"; sendBridge("/requests/status", {{"requestId", id}}, "status"); return; }
             if (m_stage == "demosaic-set") { m_bridgeId.clear(); completeDemosaicConfig({}, "unknown", error); return; }
             if (m_stage == "demosaic-get") { m_bridgeId.clear(); completeTool(m_demosaic); return; }
+            const bool isReadOnlyDiscovery = m_stage == QLatin1String("tool")
+                || m_stage == QLatin1String("mosaic-inspect")
+                || m_stage == QLatin1String("world-inspect")
+                || m_stage == QLatin1String("progression-inspect")
+                || m_stage == QLatin1String("code-inspect")
+                || m_stage == QLatin1String("code-inspect-il2cpp-refs")
+                || m_stage == QLatin1String("code-inspect-il2cpp-method");
+            const bool isTimeout = error.contains(QLatin1String("timed out"), Qt::CaseInsensitive)
+                || error.contains(QLatin1String("timeout"), Qt::CaseInsensitive);
+            if (isReadOnlyDiscovery && isTimeout && sameSession()) {
+                m_bridgeId.clear();
+                const QString toolName = m_call.value(QStringLiteral("function")).toObject().value(QStringLiteral("name")).toString();
+                QJsonObject extra{
+                    {QStringLiteral("retryable"), true},
+                    {QStringLiteral("hint"), QStringLiteral("Bridge scan timed out. Narrow the search with a more specific query, category, or currentValue.")}
+                };
+                if (!toolName.isEmpty()) extra[QStringLiteral("tool")] = toolName;
+                toolError(error, QStringLiteral("timeout"), extra);
+                return;
+            }
             fail(error, m_stage == "verify" || m_stage == "invoke" || m_stage == "command" || m_stage == "mosaic-apply" || m_stage == "cheats-apply" ? "unknown" : "failed");
         });
         return;

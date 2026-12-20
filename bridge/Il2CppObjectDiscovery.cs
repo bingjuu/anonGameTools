@@ -3,14 +3,12 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Reflection;
-using Il2CppInterop.Runtime;
 using Il2CppInterop.Runtime.InteropTypes;
 using SimpleJSON;
-using UnityEngine;
 
 namespace UnityTools
 {
-    // IL2CPP 场景对象发现、马赛克候选扫描、对象检视与方法调用协作类（纯原生运行时与 Il2CppObjectBase 路径）。
+    // IL2CPP 场景对象发现、马赛克候选扫描、对象检视与方法调用协作类（零 UnityEngine.* 编译期引用，纯原生运行时与 Il2CppObjectBase 路径）。
     internal sealed class Il2CppObjectDiscovery
     {
         private readonly Il2CppObjectAccess _owner;
@@ -26,8 +24,12 @@ namespace UnityTools
         {
             if (!String.IsNullOrEmpty(query))
             {
-                var exact = assembly.GetType(query.Split(',')[0].Trim(), false);
-                if (exact != null) return new[] { exact };
+                try
+                {
+                    var exact = assembly.GetType(query.Split(',')[0].Trim(), false);
+                    if (exact != null) return new[] { exact };
+                }
+                catch { }
             }
             try { return assembly.GetTypes(); }
             catch (ReflectionTypeLoadException error) { return error.Types.Where(type => type != null).ToArray(); }
@@ -47,29 +49,48 @@ namespace UnityTools
             var unsupported = new JSONArray();
             var seen = new HashSet<IntPtr>();
             var clock = Stopwatch.StartNew();
+
+            var unityObjectType = UnityHostReflect.UnityObjectType;
+            var componentType = UnityHostReflect.ComponentType;
+            var gameObjectType = UnityHostReflect.GameObjectType;
+
             foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
             {
                 foreach (var type in Types(assembly, query))
                 {
                     if (clock.ElapsedMilliseconds >= 4) { yield return FindResult(rows, unsupported); clock.Reset(); clock.Start(); }
-                    if (!typeof(UnityEngine.Object).IsAssignableFrom(type))
+                    if (type == null) continue;
+                    var isUnityObj = SafeRuntimeReader.TryIsAssignableFrom(unityObjectType, type, null);
+                    if (!isUnityObj.Ok || !isUnityObj.Value)
                     {
-                        if (Il2CppMemberAccessor.GameType(type) && !String.IsNullOrEmpty(query)
-                            && (type.FullName == query || type.Name == query || type.AssemblyQualifiedName == query))
+                        bool matchStatic = false;
+                        try
+                        {
+                            matchStatic = Il2CppMemberAccessor.GameType(type) && !String.IsNullOrEmpty(query)
+                                && (type.FullName == query || type.Name == query || type.AssemblyQualifiedName == query);
+                        }
+                        catch { matchStatic = false; }
+                        if (matchStatic)
                         {
                             AddStaticType(type, rows, unsupported);
                             if (clock.ElapsedMilliseconds >= 4) { yield return FindResult(rows, unsupported); clock.Reset(); clock.Start(); }
                         }
                         continue;
                     }
-                    if (type == typeof(UnityEngine.Object)) continue;
-                    if (!String.IsNullOrEmpty(query) && type.FullName != query && type.Name != query && type.AssemblyQualifiedName != query) continue;
-                    if (String.IsNullOrEmpty(query) && type != typeof(Component) && type != typeof(GameObject)) continue;
+                    if (type == unityObjectType) continue;
+                    bool matchesQuery;
+                    try
+                    {
+                        matchesQuery = String.IsNullOrEmpty(query)
+                            ? (type == componentType || type == gameObjectType)
+                            : (type.FullName == query || type.Name == query || type.AssemblyQualifiedName == query);
+                    }
+                    catch { continue; }
+                    if (!matchesQuery) continue;
                     var found = new List<object>();
                     try
                     {
-                        var nativeType = Il2CppType.From(type, false);
-                        if (!ReferenceEquals(nativeType, null)) foreach (var item in Resources.FindObjectsOfTypeAll(nativeType)) found.Add(item);
+                        foreach (var item in UnityCoreReflect.FindObjectsOfTypeAll(type)) found.Add(item);
                     }
                     catch (Exception error) { unsupported.Add(new JSONObject { ["type"] = type.FullName, ["reason"] = (error.InnerException ?? error).Message }); }
                     foreach (var item in found)
@@ -83,22 +104,37 @@ namespace UnityTools
                             var native = item as Il2CppObjectBase;
                             if (gameObject == null)
                             {
-                                var asset = (UnityEngine.Object)item;
-                                if (!String.IsNullOrEmpty(name) && asset.name.IndexOf(name, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                                var assetName = UnityHostReflect.GetObjectName(item) ?? "";
+                                if (!String.IsNullOrEmpty(name) && assetName.IndexOf(name, StringComparison.OrdinalIgnoreCase) < 0) continue;
                                 if (!seen.Add(((Il2CppObjectBase)actual).Pointer)) continue;
-                                rows.Add(new JSONObject { ["objectId"] = _owner.Register(actual), ["type"] = actual.GetType().AssemblyQualifiedName,
-                                    ["nativeType"] = Il2CppObjectAccess.NativeTypeName(native, true), ["name"] = asset.name, ["source"] = "asset" });
+                                rows.Add(new JSONObject
+                                {
+                                    ["objectId"] = _owner.Register(actual),
+                                    ["type"] = actual.GetType().AssemblyQualifiedName,
+                                    ["nativeType"] = Il2CppObjectAccess.NativeTypeName(native, true),
+                                    ["name"] = assetName,
+                                    ["source"] = "asset"
+                                });
                                 continue;
                             }
-                            if (!gameObject.scene.isLoaded || (!String.IsNullOrEmpty(name) && gameObject.name.IndexOf(name, StringComparison.OrdinalIgnoreCase) < 0)) continue;
+                            var goName = UnityHostReflect.GetObjectName(gameObject) ?? "";
+                            if (!UnityHostReflect.IsGameObjectInLoadedScene(gameObject)
+                                || (!String.IsNullOrEmpty(name) && goName.IndexOf(name, StringComparison.OrdinalIgnoreCase) < 0)) continue;
                             if (!seen.Add(((Il2CppObjectBase)actual).Pointer)) continue;
-                            rows.Add(new JSONObject { ["objectId"] = _owner.Register(actual), ["type"] = actual.GetType().AssemblyQualifiedName,
-                                ["nativeType"] = Il2CppObjectAccess.NativeTypeName(native, true), ["name"] = gameObject.name,
-                                ["scene"] = gameObject.scene.path, ["path"] = Il2CppObjectAccess.Hierarchy(gameObject) });
+                            rows.Add(new JSONObject
+                            {
+                                ["objectId"] = _owner.Register(actual),
+                                ["type"] = actual.GetType().AssemblyQualifiedName,
+                                ["nativeType"] = Il2CppObjectAccess.NativeTypeName(native, true),
+                                ["name"] = goName,
+                                ["scene"] = UnityHostReflect.GetScenePath(UnityHostReflect.GetGameObjectScene(gameObject)),
+                                ["path"] = Il2CppObjectAccess.Hierarchy(gameObject)
+                            });
                         }
                         catch (Exception error) { unsupported.Add(new JSONObject { ["type"] = type.FullName, ["reason"] = (error.InnerException ?? error).Message }); }
                     }
-                    if (Il2CppMemberAccessor.GameType(type) && !typeof(Component).IsAssignableFrom(type) && TypeSearch.Hints(type).Count > 0) AddStaticType(type, rows, unsupported);
+                    var isComp = SafeRuntimeReader.TryIsAssignableFrom(componentType, type, null);
+                    if (Il2CppMemberAccessor.GameType(type) && isComp.Ok && !isComp.Value && TypeSearch.Hints(type).Count > 0) AddStaticType(type, rows, unsupported);
                 }
             }
             yield return FindResult(rows, unsupported);
@@ -114,13 +150,13 @@ namespace UnityTools
         {
             var rows = new JSONArray();
             var unsupported = new JSONArray();
-            var items = new List<UnityEngine.Object>();
+            var items = new List<object>();
             var graphic = Type.GetType("UnityEngine.UI.Graphic, UnityEngine.UI");
             var graphicMaterial = graphic == null ? null : graphic.GetProperty("material");
-            foreach (var type in new[] { typeof(Renderer), graphic, typeof(Camera) })
+            foreach (var type in new[] { UnityHostReflect.RendererType, graphic, UnityHostReflect.CameraType })
             {
                 if (type == null) continue;
-                try { foreach (var item in Resources.FindObjectsOfTypeAll(Il2CppType.From(type))) items.Add(item); }
+                try { foreach (var item in UnityCoreReflect.FindObjectsOfTypeAll(type)) items.Add(item); }
                 catch (Exception error) { unsupported.Add(new JSONObject { ["type"] = type.FullName, ["reason"] = (error.InnerException ?? error).Message }); }
             }
             var clock = Stopwatch.StartNew();
@@ -133,41 +169,61 @@ namespace UnityTools
             yield return MosaicResult(rows, unsupported);
         }
 
-        private void ScanMosaic(UnityEngine.Object item, PropertyInfo graphicMaterial, JSONArray rows)
+        private void ScanMosaic(object item, PropertyInfo graphicMaterial, JSONArray rows)
         {
             if (!Il2CppObjectAccess.Alive(item)) return;
-            var component = item.TryCast<Component>();
-            if (component == null || component.gameObject == null || !component.gameObject.scene.isLoaded) return;
-            var gameObject = component.gameObject;
-            if (item.TryCast<Camera>() != null)
+            var component = UnityHostReflect.TryAsComponent(item);
+            if (component == null) return;
+            var gameObject = UnityHostReflect.GetComponentGameObject(component);
+            if (!UnityHostReflect.IsGameObjectInLoadedScene(gameObject)) return;
+            if (UnityHostReflect.TryAsCamera(item) != null)
             {
-                foreach (var effect in gameObject.GetComponents<MonoBehaviour>())
-                    if (effect != null && MosaicNames.Matches(Il2CppObjectAccess.NativeTypeName(effect, false))) rows.Add(MosaicRow(effect, "camera-effect", null, 0));
+                foreach (var effect in UnityHostReflect.GetGameObjectComponents(gameObject, UnityHostReflect.MonoBehaviourType))
+                {
+                    var effectNative = effect as Il2CppObjectBase;
+                    if (effectNative != null && Il2CppObjectAccess.Alive(effect)
+                        && MosaicNames.Matches(Il2CppObjectAccess.NativeTypeName(effectNative, false)))
+                        rows.Add(MosaicRow(effect, gameObject, "camera-effect", null, 0));
+                }
                 return;
             }
-            var renderer = item.TryCast<Renderer>();
+            var renderer = UnityHostReflect.TryAsRenderer(item);
             object[] rawMaterials;
             if (renderer != null) rawMaterials = UnityCoreReflect.GetRendererSharedMaterials(renderer);
             else rawMaterials = new object[] { graphicMaterial != null ? graphicMaterial.GetValue(_owner.Project(item)) : null };
-            Material first = null, matched = null;
+            object first = null, matched = null;
             foreach (var rawMat in rawMaterials)
             {
-                var material = rawMat as Material;
-                if (material == null) continue;
+                var material = UnityHostReflect.TryAsMaterial(rawMat);
+                if (material == null || !Il2CppObjectAccess.Alive(material)) continue;
                 if (first == null) first = material;
-                if (matched == null && (MosaicNames.Matches(material.name) || material.shader != null && MosaicNames.Matches(material.shader.name))) matched = material;
+                var matName = UnityHostReflect.GetObjectName(material) ?? "";
+                var shader = UnityHostReflect.GetMaterialShader(material);
+                var shaderName = UnityHostReflect.GetShaderName(shader);
+                if (matched == null && (MosaicNames.Matches(matName) || !String.IsNullOrEmpty(shaderName) && MosaicNames.Matches(shaderName)))
+                    matched = material;
             }
-            if (matched == null && !MosaicNames.Matches(gameObject.name)) return;
-            rows.Add(MosaicRow(component, renderer != null ? "renderer" : "graphic", matched ?? first, rawMaterials.Length));
+            var goName = UnityHostReflect.GetObjectName(gameObject) ?? "";
+            if (matched == null && !MosaicNames.Matches(goName)) return;
+            rows.Add(MosaicRow(component, gameObject, renderer != null ? "renderer" : "graphic", matched ?? first, rawMaterials.Length));
         }
 
-        private JSONObject MosaicRow(Component component, string kind, Material material, int materialCount)
+        private JSONObject MosaicRow(object component, object gameObject, string kind, object material, int materialCount)
         {
-            var gameObject = component.gameObject;
-            return new JSONObject { ["objectId"] = _owner.Register(component), ["type"] = Il2CppObjectAccess.NativeTypeName(component, true), ["name"] = gameObject.name,
-                ["path"] = Il2CppObjectAccess.Hierarchy(gameObject), ["scene"] = gameObject.scene.path,
-                ["material"] = material == null ? "" : material.name, ["shader"] = material == null || material.shader == null ? "" : material.shader.name,
-                ["materialCount"] = materialCount, ["kind"] = kind };
+            var shader = material == null ? null : UnityHostReflect.GetMaterialShader(material);
+            var nativeComp = component as Il2CppObjectBase;
+            return new JSONObject
+            {
+                ["objectId"] = _owner.Register(component),
+                ["type"] = nativeComp != null ? Il2CppObjectAccess.NativeTypeName(nativeComp, true) : component.GetType().AssemblyQualifiedName,
+                ["name"] = UnityHostReflect.GetObjectName(gameObject) ?? "",
+                ["path"] = Il2CppObjectAccess.Hierarchy(gameObject),
+                ["scene"] = UnityHostReflect.GetScenePath(UnityHostReflect.GetGameObjectScene(gameObject)),
+                ["material"] = material == null ? "" : (UnityHostReflect.GetObjectName(material) ?? ""),
+                ["shader"] = shader == null ? "" : UnityHostReflect.GetShaderName(shader),
+                ["materialCount"] = materialCount,
+                ["kind"] = kind
+            };
         }
 
         private static JSONNode MosaicResult(JSONArray rows, JSONArray unsupported)
@@ -188,6 +244,7 @@ namespace UnityTools
             var root = args["objectId"].Value;
             var target = _owner.Target(root);
             var type = Il2CppMemberAccessor.RuntimeType(target);
+            var gameObjectType = UnityHostReflect.GameObjectType;
             var rows = new JSONArray();
             var calls = new JSONArray();
             var result = new JSONObject { ["objectId"] = root, ["type"] = type.AssemblyQualifiedName, ["members"] = rows, ["methods"] = calls };
@@ -199,10 +256,21 @@ namespace UnityTools
                 var field = member as FieldInfo;
                 var property = member as PropertyInfo;
                 if (target is Type && (field != null ? !field.IsStatic : property != null ? !((property.GetGetMethod(true) ?? property.GetSetMethod(true)).IsStatic) : member is MethodInfo && !((MethodInfo)member).IsStatic)) continue;
-                if ((field != null && (Il2CppMemberAccessor.GameType(field.DeclaringType) || type.IsValueType))
-                    || (property != null && property.GetIndexParameters().Length == 0 && (Il2CppMemberAccessor.GameType(property.DeclaringType) || typeof(Il2CppObjectBase).IsAssignableFrom(property.DeclaringType))))
+                var isNonIndexedProp = false;
+                if (property != null)
                 {
-                    var declared = field != null ? field.FieldType : property.PropertyType;
+                    var idxLen = SafeRuntimeReader.TryGetIndexParametersLength(property, null);
+                    if (idxLen.Ok && idxLen.Value == 0)
+                    {
+                        var isIl2CppBase = SafeRuntimeReader.TryIsAssignableFrom(typeof(Il2CppObjectBase), property.DeclaringType, null);
+                        isNonIndexedProp = Il2CppMemberAccessor.GameType(property.DeclaringType) || (isIl2CppBase.Ok && isIl2CppBase.Value);
+                    }
+                }
+                if ((field != null && (Il2CppMemberAccessor.GameType(field.DeclaringType) || type.IsValueType)) || isNonIndexedProp)
+                {
+                    var declaredRes = SafeRuntimeReader.TryGetMemberType(member, null);
+                    if (!declaredRes.Ok || declaredRes.Value == null) continue;
+                    var declared = declaredRes.Value;
                     var row = new JSONObject { ["name"] = member.Name, ["kind"] = field != null ? "field" : "property", ["type"] = declared.AssemblyQualifiedName,
                         ["projection"] = typeof(Il2CppObjectBase).IsAssignableFrom(type) ? "Il2CppInterop" : "managed-data", ["readable"] = field != null || property.CanRead,
                         ["writable"] = field != null ? !field.IsInitOnly && !field.IsLiteral : property.CanWrite };
@@ -226,7 +294,7 @@ namespace UnityTools
                     rows.Add(row);
                 }
                 var method = member as MethodInfo;
-                if (method == null || !(Il2CppMemberAccessor.GameType(method.DeclaringType) || method.Name == "SetActive" && method.DeclaringType == typeof(GameObject))
+                if (method == null || !(Il2CppMemberAccessor.GameType(method.DeclaringType) || method.Name == "SetActive" && method.DeclaringType == gameObjectType)
                     || method.IsSpecialName || method.ContainsGenericParameters || !Il2CppMemberAccessor.SafeType(method.ReturnType)
                     || method.GetParameters().Any(p => p.IsOut || !Il2CppMemberAccessor.SafeType(p.ParameterType))) continue;
                 var id = _owner.AddMethodBinding(root, method);
@@ -235,31 +303,46 @@ namespace UnityTools
                 calls.Add(new JSONObject { ["name"] = method.Name, ["methodId"] = id, ["declaringType"] = method.DeclaringType.AssemblyQualifiedName,
                     ["static"] = method.IsStatic, ["parameters"] = parameters, ["supported"] = true });
             }
-            var sceneObject = target as GameObject;
-            if (sceneObject != null)
+            if (UnityHostReflect.IsGameObject(target))
             {
                 var components = new JSONArray();
                 var children = new JSONArray();
-                foreach (var component in sceneObject.GetComponents<Component>())
-                    if (component != null) { var actual = _owner.Project(component); components.Add(new JSONObject { ["objectId"] = _owner.Register(actual), ["type"] = actual.GetType().AssemblyQualifiedName, ["name"] = component.name }); }
-                var transform = sceneObject.transform;
+                foreach (var component in UnityHostReflect.GetGameObjectComponents(target, UnityHostReflect.ComponentType))
+                {
+                    if (Il2CppObjectAccess.Alive(component))
+                    {
+                        var actual = _owner.Project(component);
+                        components.Add(new JSONObject
+                        {
+                            ["objectId"] = _owner.Register(actual),
+                            ["type"] = actual.GetType().AssemblyQualifiedName,
+                            ["name"] = UnityHostReflect.GetObjectName(component) ?? ""
+                        });
+                    }
+                }
+                var transform = UnityHostReflect.GetGameObjectTransform(target);
+                var childCount = UnityHostReflect.GetTransformChildCount(transform);
                 var offset = Math.Max(0, args["offset"].AsInt);
-                for (int i = offset; i < transform.childCount && i < offset + TypeSearch.PageSize; ++i)
+                for (int i = offset; i < childCount && i < offset + TypeSearch.PageSize; ++i)
                 {
                     if (++work >= 32) { work = 0; _owner.Target(root); yield return null; }
-                    var child = transform.GetChild(i).gameObject;
-                    children.Add(new JSONObject { ["objectId"] = _owner.Register(child), ["name"] = child.name });
+                    var childTr = UnityHostReflect.GetTransformChild(transform, i);
+                    var child = UnityHostReflect.GetTransformGameObject(childTr);
+                    if (Il2CppObjectAccess.Alive(child))
+                        children.Add(new JSONObject { ["objectId"] = _owner.Register(child), ["name"] = UnityHostReflect.GetObjectName(child) ?? "" });
                 }
                 result["components"] = components;
                 result["children"] = children;
-                result["childCount"] = transform.childCount;
+                result["childCount"] = childCount;
             }
             var nativeDict = _members.TryReadDictionary(target, 512);
             if (nativeDict != null)
             {
                 var entries = new JSONArray();
                 result["entries"] = entries;
-                var valType = Il2CppMemberAccessor.Indexer(type)?.PropertyType ?? typeof(object);
+                var dictIndexer = Il2CppMemberAccessor.Indexer(type);
+                var valTypeRes = SafeRuntimeReader.TryGetMemberType(dictIndexer, null);
+                var valType = (valTypeRes.Ok && valTypeRes.Value != null) ? valTypeRes.Value : typeof(object);
                 for (int i = 0; i < nativeDict.Count; ++i)
                 {
                     var kv = nativeDict[i];
@@ -275,7 +358,9 @@ namespace UnityTools
             {
                 var entries = new JSONArray();
                 result["entries"] = entries;
-                var valType = Il2CppMemberAccessor.Indexer(type)?.PropertyType ?? typeof(object);
+                var listIndexer = Il2CppMemberAccessor.Indexer(type);
+                var valTypeRes = SafeRuntimeReader.TryGetMemberType(listIndexer, null);
+                var valType = (valTypeRes.Ok && valTypeRes.Value != null) ? valTypeRes.Value : typeof(object);
                 for (int i = 0; i < nativeList.Count; ++i)
                 {
                     entries.Add(new JSONObject { ["index"] = i, ["value"] = _members.Describe(nativeList[i], valType) });
@@ -287,6 +372,8 @@ namespace UnityTools
             var indexer = Il2CppMemberAccessor.Indexer(type);
             if (indexer != null)
             {
+                var indexerTypeRes = SafeRuntimeReader.TryGetMemberType(indexer, null);
+                var indexerValType = (indexerTypeRes.Ok && indexerTypeRes.Value != null) ? indexerTypeRes.Value : typeof(object);
                 var count = Il2CppMemberAccessor.Count(target);
                 var version = Il2CppMemberAccessor.Version(target);
                 var entries = new JSONArray();
@@ -296,13 +383,13 @@ namespace UnityTools
                 {
                     foreach (var key in Enumerate(type.GetProperty("Keys").GetValue(target)))
                     {
-                        entries.Add(new JSONObject { ["key"] = _members.Describe(key, key.GetType()), ["value"] = _members.Describe(indexer.GetValue(target, new[] { key }), indexer.PropertyType) });
+                        entries.Add(new JSONObject { ["key"] = _members.Describe(key, key.GetType()), ["value"] = _members.Describe(indexer.GetValue(target, new[] { key }), indexerValType) });
                         if (++work >= 32) { work = 0; ValidateInspection(root, target, count, version); yield return null; }
                     }
                 }
                 else for (int i = 0; i < count; ++i)
                 {
-                    entries.Add(new JSONObject { ["index"] = i, ["value"] = _members.Describe(indexer.GetValue(target, new object[] { i }), indexer.PropertyType) });
+                    entries.Add(new JSONObject { ["index"] = i, ["value"] = _members.Describe(indexer.GetValue(target, new object[] { i }), indexerValType) });
                     if (++work >= 32) { work = 0; ValidateInspection(root, target, count, version); yield return null; }
                 }
                 ValidateInspection(root, target, count, version);
@@ -325,11 +412,7 @@ namespace UnityTools
 
         private static IEnumerable<object> Enumerate(object sequence)
         {
-            var get = sequence.GetType().GetMethod("GetEnumerator", Type.EmptyTypes);
-            var enumerator = get.Invoke(sequence, null);
-            var move = enumerator.GetType().GetMethod("MoveNext");
-            var current = enumerator.GetType().GetProperty("Current");
-            while ((bool)move.Invoke(enumerator, null)) yield return current.GetValue(enumerator);
+            return StatDecoder.EnumerateDynamic(sequence, null);
         }
 
         internal JSONNode Invoke(object target, string root, JSONNode args, ref bool started)

@@ -180,6 +180,7 @@ add_library(agt_deployment STATIC
     src/deployment/Deployment_Archive.cpp
     src/deployment/Deployment_Backup.cpp
     src/deployment/Deployment_BepInEx.cpp
+    src/deployment/Deployment_Font.cpp
     src/deployment/Deployment_Xuat.cpp
 )
 target_include_directories(agt_deployment

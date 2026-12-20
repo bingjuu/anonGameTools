@@ -52,6 +52,7 @@ namespace UnityTools
     internal sealed class StatPathStep
     {
         public MemberInfo Member;
+        public string MemberName;
         public string NativeName;
         public bool IsKey;
         public bool IsIndex;
@@ -59,7 +60,8 @@ namespace UnityTools
         public string KeyText;
         public int Index;
 
-        public static StatPathStep ForMember(MemberInfo m, string nativeName = null) { return new StatPathStep { Member = m, NativeName = nativeName }; }
+        public static StatPathStep ForMember(MemberInfo m, string nativeName = null) { return new StatPathStep { Member = m, MemberName = m != null ? m.Name : null, NativeName = nativeName }; }
+        public static StatPathStep ForMemberName(string memberName) { return new StatPathStep { MemberName = memberName }; }
         public static StatPathStep ForKey(object key, string text) { return new StatPathStep { IsKey = true, DictKey = key, KeyText = text }; }
         public static StatPathStep ForIndex(int index) { return new StatPathStep { IsIndex = true, Index = index }; }
 
@@ -68,6 +70,7 @@ namespace UnityTools
             get
             {
                 if (Member != null) return Member.Name ?? "";
+                if (!String.IsNullOrEmpty(MemberName)) return MemberName;
                 if (IsKey) return KeyText ?? "";
                 return "";
             }
@@ -76,6 +79,7 @@ namespace UnityTools
         public JSONNode ToJson()
         {
             if (Member != null) return new JSONString(Member.Name ?? "");
+            if (!String.IsNullOrEmpty(MemberName)) return new JSONString(MemberName);
             if (IsKey) return new JSONObject { ["key"] = KeyText ?? "" };
             return new JSONObject { ["index"] = Index };
         }
@@ -116,7 +120,7 @@ namespace UnityTools
             return obj;
         }
 
-        internal static bool TryDecodeObscured(object value, out object decoded, out Type decodedType, out string label)
+        internal static bool TryDecodeObscured(object value, out object decoded, out Type decodedType, out string label, ScanDiagnostics diag = null)
         {
             decoded = null;
             decodedType = null;
@@ -132,20 +136,29 @@ namespace UnityTools
             PropertyInfo hiddenProp = null;
 
             const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
-            foreach (var f in type.GetFields(flags))
+            var fieldsRes = SafeRuntimeReader.TryGetFields(type, flags, diag);
+            if (fieldsRes.Ok)
             {
-                var fn = f.Name ?? "";
-                if (fn == "currentCryptoKey" || fn == "_currentCryptoKey" || fn == "cryptoKey" || fn == "_cryptoKey") keyField = f;
-                else if (fn == "hiddenValue" || fn == "_hiddenValue" || fn == "encryptedValue" || fn == "_encryptedValue") hiddenField = f;
+                foreach (var f in fieldsRes.Value)
+                {
+                    var fn = f.Name ?? "";
+                    if (fn == "currentCryptoKey" || fn == "_currentCryptoKey" || fn == "cryptoKey" || fn == "_cryptoKey") keyField = f;
+                    else if (fn == "hiddenValue" || fn == "_hiddenValue" || fn == "encryptedValue" || fn == "_encryptedValue") hiddenField = f;
+                }
             }
             if (keyField == null || hiddenField == null)
             {
-                foreach (var p in type.GetProperties(flags))
+                var propsRes = SafeRuntimeReader.TryGetProperties(type, flags, diag);
+                if (propsRes.Ok)
                 {
-                    if (p.GetIndexParameters().Length != 0 || !p.CanRead) continue;
-                    var pn = p.Name ?? "";
-                    if (keyField == null && (pn == "currentCryptoKey" || pn == "cryptoKey")) keyProp = p;
-                    else if (hiddenField == null && (pn == "hiddenValue" || pn == "encryptedValue")) hiddenProp = p;
+                    foreach (var p in propsRes.Value)
+                    {
+                        var idxLen = SafeRuntimeReader.TryGetIndexParametersLength(p, diag);
+                        if (!idxLen.Ok || idxLen.Value != 0 || !p.CanRead) continue;
+                        var pn = p.Name ?? "";
+                        if (keyField == null && (pn == "currentCryptoKey" || pn == "cryptoKey")) keyProp = p;
+                        else if (hiddenField == null && (pn == "hiddenValue" || pn == "encryptedValue")) hiddenProp = p;
+                    }
                 }
             }
             if ((keyField == null && keyProp == null) || (hiddenField == null && hiddenProp == null)) return false;
@@ -156,46 +169,56 @@ namespace UnityTools
                 keyObj = keyField != null ? keyField.GetValue(value) : keyProp.GetValue(value, null);
                 hiddenObj = hiddenField != null ? hiddenField.GetValue(value) : hiddenProp.GetValue(value, null);
             }
-            catch { return false; }
+            catch (Exception error)
+            {
+                if (diag != null) diag.RecordMemberFault(error, name);
+                return false;
+            }
             if (keyObj == null || hiddenObj == null) return false;
 
             label = type.FullName ?? name;
-
-            if (name.IndexOf("Float", StringComparison.OrdinalIgnoreCase) >= 0)
+            try
             {
-                int key = Convert.ToInt32(keyObj, CultureInfo.InvariantCulture);
-                int raw;
-                if (!TryReadInt32Raw(hiddenObj, out raw)) return false;
-                var bytes = BitConverter.GetBytes(raw ^ key);
-                decoded = BitConverter.ToSingle(bytes, 0);
-                decodedType = typeof(float);
-                return true;
+                if (name.IndexOf("Float", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    int key = Convert.ToInt32(keyObj, CultureInfo.InvariantCulture);
+                    int raw;
+                    if (!TryReadInt32Raw(hiddenObj, out raw)) return false;
+                    var bytes = BitConverter.GetBytes(raw ^ key);
+                    decoded = BitConverter.ToSingle(bytes, 0);
+                    decodedType = typeof(float);
+                    return true;
+                }
+                if (name.IndexOf("Double", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    long key = Convert.ToInt64(keyObj, CultureInfo.InvariantCulture);
+                    long raw;
+                    if (!TryReadInt64Raw(hiddenObj, out raw)) return false;
+                    decoded = BitConverter.Int64BitsToDouble(raw ^ key);
+                    decodedType = typeof(double);
+                    return true;
+                }
+                if (name.IndexOf("Bool", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    int key = Convert.ToInt32(keyObj, CultureInfo.InvariantCulture);
+                    int raw = Convert.ToInt32(hiddenObj, CultureInfo.InvariantCulture);
+                    decoded = (raw ^ key) != 0;
+                    decodedType = typeof(bool);
+                    return true;
+                }
+                if (hiddenObj is int && keyObj is int) { decoded = ((int)hiddenObj) ^ ((int)keyObj); decodedType = typeof(int); return true; }
+                if (hiddenObj is long && keyObj is long) { decoded = ((long)hiddenObj) ^ ((long)keyObj); decodedType = typeof(long); return true; }
+                if (hiddenObj is uint && keyObj is uint) { decoded = ((uint)hiddenObj) ^ ((uint)keyObj); decodedType = typeof(uint); return true; }
+                if (hiddenObj is ulong && keyObj is ulong) { decoded = ((ulong)hiddenObj) ^ ((ulong)keyObj); decodedType = typeof(ulong); return true; }
+                if (hiddenObj is short && keyObj is short) { decoded = (short)(((short)hiddenObj) ^ ((short)keyObj)); decodedType = typeof(short); return true; }
+                if (hiddenObj is ushort && keyObj is ushort) { decoded = (ushort)(((ushort)hiddenObj) ^ ((ushort)keyObj)); decodedType = typeof(ushort); return true; }
+                if (hiddenObj is byte && keyObj is byte) { decoded = (byte)(((byte)hiddenObj) ^ ((byte)keyObj)); decodedType = typeof(byte); return true; }
+                if (hiddenObj is sbyte && keyObj is sbyte) { decoded = (sbyte)(((sbyte)hiddenObj) ^ ((sbyte)keyObj)); decodedType = typeof(sbyte); return true; }
             }
-            if (name.IndexOf("Double", StringComparison.OrdinalIgnoreCase) >= 0)
+            catch (Exception error)
             {
-                long key = Convert.ToInt64(keyObj, CultureInfo.InvariantCulture);
-                long raw;
-                if (!TryReadInt64Raw(hiddenObj, out raw)) return false;
-                decoded = BitConverter.Int64BitsToDouble(raw ^ key);
-                decodedType = typeof(double);
-                return true;
+                if (diag != null) diag.RecordMemberFault(error, label);
             }
-            if (name.IndexOf("Bool", StringComparison.OrdinalIgnoreCase) >= 0)
-            {
-                int key = Convert.ToInt32(keyObj, CultureInfo.InvariantCulture);
-                int raw = Convert.ToInt32(hiddenObj, CultureInfo.InvariantCulture);
-                decoded = (raw ^ key) != 0;
-                decodedType = typeof(bool);
-                return true;
-            }
-            if (hiddenObj is int && keyObj is int) { decoded = ((int)hiddenObj) ^ ((int)keyObj); decodedType = typeof(int); return true; }
-            if (hiddenObj is long && keyObj is long) { decoded = ((long)hiddenObj) ^ ((long)keyObj); decodedType = typeof(long); return true; }
-            if (hiddenObj is uint && keyObj is uint) { decoded = ((uint)hiddenObj) ^ ((uint)keyObj); decodedType = typeof(uint); return true; }
-            if (hiddenObj is ulong && keyObj is ulong) { decoded = ((ulong)hiddenObj) ^ ((ulong)keyObj); decodedType = typeof(ulong); return true; }
-            if (hiddenObj is short && keyObj is short) { decoded = (short)(((short)hiddenObj) ^ ((short)keyObj)); decodedType = typeof(short); return true; }
-            if (hiddenObj is ushort && keyObj is ushort) { decoded = (ushort)(((ushort)hiddenObj) ^ ((ushort)keyObj)); decodedType = typeof(ushort); return true; }
-            if (hiddenObj is byte && keyObj is byte) { decoded = (byte)(((byte)hiddenObj) ^ ((byte)keyObj)); decodedType = typeof(byte); return true; }
-            if (hiddenObj is sbyte && keyObj is sbyte) { decoded = (sbyte)(((sbyte)hiddenObj) ^ ((sbyte)keyObj)); decodedType = typeof(sbyte); return true; }
             return false;
         }
 
@@ -240,7 +263,7 @@ namespace UnityTools
             return true;
         }
 
-        internal static bool TryUnwrapWrapper(object obj, StatHost host, StatTraversal traversal, out MemberInfo innerMember, out object innerValue, out string label)
+        internal static bool TryUnwrapWrapper(object obj, StatHost host, StatTraversal traversal, out MemberInfo innerMember, out object innerValue, out string label, ScanDiagnostics diag = null)
         {
             innerMember = null;
             innerValue = null;
@@ -250,15 +273,16 @@ namespace UnityTools
             var shortName = StripGenericArity(type.Name ?? "");
             bool looksLikeWrapper = IsWrapperTypeName(shortName);
 
-            var members = traversal.GetFieldMembers(type, false, host);
+            var members = traversal.GetFieldMembers(type, false, host, diag);
             MemberInfo candidate = null;
             int scalarFieldCount = 0;
 
             for (int i = 0; i < members.Count; ++i)
             {
                 var m = members[i];
-                var mt = MemberType(m);
-                if (mt == null) continue;
+                var mtRes = SafeRuntimeReader.TryGetMemberType(m, diag);
+                if (!mtRes.Ok || mtRes.Value == null) continue;
+                var mt = mtRes.Value;
                 bool isValueField = StatCatalog.WrapperFieldNames.Contains(m.Name ?? "");
                 bool isLeafType = IsPlainScalar(mt) || (mt.Name ?? "").IndexOf("Obscured", StringComparison.Ordinal) >= 0;
                 if (isLeafType) ++scalarFieldCount;
@@ -273,7 +297,11 @@ namespace UnityTools
             if (!looksLikeWrapper && !(scalarFieldCount == 1 && members.Count <= 4)) return false;
 
             try { innerValue = ReadMember(candidate, obj); }
-            catch { return false; }
+            catch (Exception error)
+            {
+                if (diag != null) diag.RecordMemberFault(error, candidate.Name);
+                return false;
+            }
 
             innerMember = candidate;
             label = shortName;
@@ -400,6 +428,45 @@ namespace UnityTools
             return 0.5 * Math.Pow(10.0, -digits);
         }
 
+        internal static bool TryParseVariableStoreScalar(string rawText, out object parsed, out Type parsedType)
+        {
+            parsed = null;
+            parsedType = null;
+            if (String.IsNullOrEmpty(rawText)) return false;
+            var trimmed = rawText.Trim();
+            if (trimmed.Length == 0) return false;
+
+            bool boolVal;
+            if (Boolean.TryParse(trimmed, out boolVal))
+            {
+                parsed = boolVal;
+                parsedType = typeof(bool);
+                return true;
+            }
+
+            bool hasFloatMarkers = trimmed.IndexOf('.') >= 0 || trimmed.IndexOf('e') >= 0 || trimmed.IndexOf('E') >= 0;
+            if (!hasFloatMarkers)
+            {
+                decimal decVal;
+                if (Decimal.TryParse(trimmed, NumberStyles.Integer | NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out decVal))
+                {
+                    parsed = decVal;
+                    parsedType = typeof(decimal);
+                    return true;
+                }
+            }
+
+            double dblVal;
+            if (Double.TryParse(trimmed, NumberStyles.Float, CultureInfo.InvariantCulture, out dblVal)
+                && !Double.IsNaN(dblVal) && !Double.IsInfinity(dblVal))
+            {
+                parsed = dblVal;
+                parsedType = typeof(double);
+                return true;
+            }
+            return false;
+        }
+
         internal static bool MatchesCurrentValue(object value, string valueText, Type valueType, StatQuerySpec spec, out bool exact, out bool approx)
         {
             exact = false;
@@ -471,6 +538,15 @@ namespace UnityTools
 
             if (spec.QueryTokens.Count > 0)
             {
+                if (!String.IsNullOrEmpty(spec.RawQuery))
+                {
+                    var rawNorm = NormalizeIdentifier(spec.RawQuery).ToLowerInvariant();
+                    if (rawNorm.Length > 0 && StringComparer.Ordinal.Equals(lowerFull, rawNorm))
+                    {
+                        matchedToken = lowerFull;
+                        return 60;
+                    }
+                }
                 if (spec.QueryTokens.Contains(lowerFull))
                 {
                     matchedToken = lowerFull;
@@ -688,14 +764,19 @@ namespace UnityTools
             return Convert.ToString(value, CultureInfo.InvariantCulture) ?? "";
         }
 
-        internal static bool IsUnityObjectType(Type type)
+        internal static bool IsUnityObjectType(Type type, ScanDiagnostics diag = null)
         {
-            for (var current = type; current != null; current = current.BaseType)
+            for (var current = type; current != null; )
+            {
                 if (current.FullName == "UnityEngine.Object") return true;
+                var baseRes = SafeRuntimeReader.TryGetBaseType(current, diag);
+                if (!baseRes.Ok) return false;
+                current = baseRes.Value;
+            }
             return false;
         }
 
-        internal static bool IsGameType(Type type)
+        internal static bool IsGameType(Type type, ScanDiagnostics diag = null)
         {
             if (type == null) return false;
             var full = type.FullName ?? "";
@@ -709,20 +790,28 @@ namespace UnityTools
                 || full.StartsWith("BepInEx.", StringComparison.Ordinal)
                 || full.StartsWith("Il2CppInterop.", StringComparison.Ordinal)
                 || full.StartsWith("SimpleJSON.", StringComparison.Ordinal)
-                || full.StartsWith("UnityTools.", StringComparison.Ordinal))
+                || full.StartsWith("UnityTools.", StringComparison.Ordinal)
+                || full.StartsWith("Live2D.Cubism.", StringComparison.Ordinal)
+                || full.StartsWith("UniRx.", StringComparison.Ordinal)
+                || full.StartsWith("Sirenix.", StringComparison.Ordinal)
+                || full.StartsWith("Cysharp.", StringComparison.Ordinal))
                 return false;
-            var asmName = type.Assembly != null ? (type.Assembly.GetName().Name ?? "") : "";
-            return !TypeSearch.ExcludedFromValueScan(asmName);
+            var asmRes = SafeRuntimeReader.TryGetAssemblyName(type, diag);
+            if (!asmRes.Ok) return false;
+            return !TypeSearch.ExcludedFromValueScan(asmRes.Value);
         }
 
-        internal static bool IsDictionary(object val, Type type)
+        internal static bool IsDictionary(object val, Type type, ScanDiagnostics diag = null)
         {
             if (val is IDictionary) return true;
             var full = type.FullName ?? "";
-            return full.Contains("Dictionary`2") && (type.GetProperty("Keys", BindingFlags.Instance | BindingFlags.Public) != null || full.StartsWith("Il2CppSystem.Collections.Generic.Dictionary`2", StringComparison.Ordinal));
+            if (!full.Contains("Dictionary`2")) return false;
+            if (full.StartsWith("Il2CppSystem.Collections.Generic.Dictionary`2", StringComparison.Ordinal)) return true;
+            var propRes = SafeRuntimeReader.TryRead(() => type.GetProperty("Keys", BindingFlags.Instance | BindingFlags.Public), diag, "type", type.Name);
+            return propRes.Ok && propRes.Value != null;
         }
 
-        internal static bool IsTraversableList(object val, Type type)
+        internal static bool IsTraversableList(object val, Type type, ScanDiagnostics diag = null)
         {
             var full = type.FullName ?? "";
             if (!(val is IList) && !full.StartsWith("Il2CppSystem.Collections.Generic.List`", StringComparison.Ordinal)) return false;
@@ -730,8 +819,8 @@ namespace UnityTools
             if (type.IsArray) elem = type.GetElementType();
             else if (type.IsGenericType)
             {
-                var args = type.GetGenericArguments();
-                if (args.Length == 1) elem = args[0];
+                var argsRes = SafeRuntimeReader.TryRead(() => type.GetGenericArguments(), diag, "type", type.Name);
+                if (argsRes.Ok && argsRes.Value != null && argsRes.Value.Length == 1) elem = argsRes.Value[0];
             }
             if (elem != null)
             {
@@ -746,29 +835,109 @@ namespace UnityTools
             return true;
         }
 
-        internal static PropertyInfo FindIndexer(Type type)
+        internal static PropertyInfo FindIndexer(Type type, ScanDiagnostics diag = null)
         {
-            foreach (var p in type.GetProperties(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
-                if (p.Name == "Item" && p.GetIndexParameters().Length == 1) return p;
+            var propsRes = SafeRuntimeReader.TryGetProperties(type, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, diag);
+            if (!propsRes.Ok) return null;
+            foreach (var p in propsRes.Value)
+            {
+                if (p.Name != "Item") continue;
+                var idxLen = SafeRuntimeReader.TryGetIndexParametersLength(p, diag);
+                if (idxLen.Ok && idxLen.Value == 1) return p;
+            }
             return null;
         }
 
-        internal static IEnumerable<object> EnumerateDynamic(object sequence)
+        internal static IEnumerable<object> EnumerateDynamic(object sequence, ScanDiagnostics diag = null)
         {
+            if (sequence == null) yield break;
             var enumerable = sequence as IEnumerable;
             if (enumerable != null)
             {
-                foreach (var item in enumerable) yield return item;
+                IEnumerator enumerator;
+                try { enumerator = enumerable.GetEnumerator(); }
+                catch (Exception error)
+                {
+                    if (diag != null) diag.RecordEntryFault(error, "IEnumerable.GetEnumerator");
+                    yield break;
+                }
+                if (enumerator == null) yield break;
+                try
+                {
+                    while (true)
+                    {
+                        bool moved;
+                        try { moved = enumerator.MoveNext(); }
+                        catch (Exception error)
+                        {
+                            if (diag != null) diag.RecordEntryFault(error, "IEnumerable.MoveNext");
+                            yield break;
+                        }
+                        if (!moved) yield break;
+                        object item;
+                        try { item = enumerator.Current; }
+                        catch (Exception error)
+                        {
+                            if (diag != null) diag.RecordEntryFault(error, "IEnumerable.Current");
+                            continue;
+                        }
+                        yield return item;
+                    }
+                }
+                finally
+                {
+                    var disp = enumerator as IDisposable;
+                    if (disp != null) { try { disp.Dispose(); } catch { } }
+                }
+            }
+
+            MethodInfo get;
+            object dynEnum;
+            MethodInfo move;
+            PropertyInfo current;
+            try
+            {
+                get = sequence.GetType().GetMethod("GetEnumerator", Type.EmptyTypes);
+                if (get == null) yield break;
+                dynEnum = get.Invoke(sequence, null);
+                if (dynEnum == null) yield break;
+                move = dynEnum.GetType().GetMethod("MoveNext");
+                current = dynEnum.GetType().GetProperty("Current");
+                if (move == null || current == null) yield break;
+            }
+            catch (Exception error)
+            {
+                if (diag != null) diag.RecordEntryFault(error, "DynamicEnumerator.Init");
                 yield break;
             }
-            var get = sequence.GetType().GetMethod("GetEnumerator", Type.EmptyTypes);
-            if (get == null) yield break;
-            var enumerator = get.Invoke(sequence, null);
-            if (enumerator == null) yield break;
-            var move = enumerator.GetType().GetMethod("MoveNext");
-            var current = enumerator.GetType().GetProperty("Current");
-            if (move == null || current == null) yield break;
-            while ((bool)move.Invoke(enumerator, null)) yield return current.GetValue(enumerator, null);
+
+            try
+            {
+                while (true)
+                {
+                    bool moved;
+                    try { moved = (bool)move.Invoke(dynEnum, null); }
+                    catch (Exception error)
+                    {
+                        if (diag != null) diag.RecordEntryFault(error, "DynamicEnumerator.MoveNext");
+                        yield break;
+                    }
+                    if (!moved) yield break;
+                    object item;
+                    try { item = current.GetValue(dynEnum, null); }
+                    catch (Exception error)
+                    {
+                        if (diag != null) diag.RecordEntryFault(error, "DynamicEnumerator.Current");
+                        continue;
+                    }
+                    yield return item;
+                }
+            }
+            finally
+            {
+                var disp = dynEnum as IDisposable;
+                if (disp != null) { try { disp.Dispose(); } catch { } }
+            }
         }
     }
 }

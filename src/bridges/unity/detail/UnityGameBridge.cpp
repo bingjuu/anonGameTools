@@ -229,9 +229,9 @@ QString UnityGameBridge::invoke(const QString &route,
                                 const QByteArray &method,
                                 const QJsonObject &args,
                                 std::function<void(const agt::spi::BridgeRpcEnvelope &)> onDone,
-                                int)
+                                int timeoutMs)
 {
-    const QString id = m_client.request(route, method, args);
+    const QString id = m_client.request(route, method, args, timeoutMs);
     if (id.isEmpty()) {
         if (onDone) {
             agt::spi::BridgeRpcEnvelope env;

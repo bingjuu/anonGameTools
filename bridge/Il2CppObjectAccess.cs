@@ -3,10 +3,8 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Reflection;
-using Il2CppInterop.Runtime;
 using Il2CppInterop.Runtime.InteropTypes;
 using SimpleJSON;
-using UnityEngine;
 
 namespace UnityTools
 {
@@ -47,12 +45,11 @@ namespace UnityTools
         private readonly Dictionary<string, Type> projections = new Dictionary<string, Type>();
         internal static readonly HashSet<Type> FailedCastTypes = new HashSet<Type>();
         private static readonly Dictionary<string, string> StaleReasons = new Dictionary<string, string>();
-        private static readonly PropertyInfo SceneHandleProperty = typeof(UnityEngine.SceneManagement.Scene).GetProperty("handle");
         private int projectionAssemblyCount = -1;
 
         private readonly Il2CppMemberAccessor _members;
         private readonly Il2CppObjectDiscovery _discovery;
-        private readonly ValueSearch values = new ValueSearch { IsField = FieldBacked, IsAlive = Alive, NameOf = value => (value as UnityEngine.Object)?.name, StaticReady = Il2CppNativeRuntime.IsStaticClassReady };
+        private readonly ValueSearch values = new ValueSearch { IsField = FieldBacked, IsAlive = Alive, NameOf = value => UnityHostReflect.GetObjectName(value), StaticReady = Il2CppNativeRuntime.IsStaticClassReady };
 
         static Il2CppObjectAccess()
         {
@@ -134,23 +131,20 @@ namespace UnityTools
 
         private static IEnumerable<object> ValueRoots()
         {
-            foreach (var type in new[] { typeof(MonoBehaviour), typeof(ScriptableObject) })
-                foreach (var item in Resources.FindObjectsOfTypeAll(Il2CppType.From(type)))
+            foreach (var type in new[] { UnityHostReflect.MonoBehaviourType, UnityHostReflect.ScriptableObjectType })
+                foreach (var item in UnityCoreReflect.FindObjectsOfTypeAll(type))
                 {
-                    if (!Alive(item) || !Il2CppNativeRuntime.IsGameObject(item)) continue;
+                    var native = item as Il2CppObjectBase;
+                    if (!Alive(item) || native == null || !Il2CppNativeRuntime.IsGameObject(native)) continue;
                     var gameObject = GameObjectOf(item);
-                    if (gameObject == null || gameObject.scene.isLoaded) yield return item;
+                    if (gameObject == null || UnityHostReflect.IsGameObjectInLoadedScene(gameObject)) yield return item;
                 }
             foreach (var type in ValueSearch.StaticRoots()) yield return type;
         }
 
         internal static bool Alive(object value)
         {
-            if (value == null) return false;
-            var native = value as Il2CppObjectBase;
-            if (native != null && native.WasCollected) return false;
-            if (value is UnityEngine.Object) return (UnityEngine.Object)value != null;
-            return true;
+            return UnityHostReflect.IsUnityAlive(value);
         }
 
         internal static bool Same(object a, object b)
@@ -214,32 +208,17 @@ namespace UnityTools
             return _members.TryCastToType(native, projection);
         }
 
-        internal static GameObject GameObjectOf(object value)
+        internal static object GameObjectOf(object value)
         {
             var native = value as Il2CppObjectBase;
             if (native == null || native.WasCollected) return null;
-            var component = native.TryCast<Component>();
-            return component != null ? component.gameObject : native.TryCast<GameObject>();
+            var component = UnityHostReflect.TryAsComponent(native);
+            return component != null ? UnityHostReflect.GetComponentGameObject(component) : UnityHostReflect.TryAsGameObject(native);
         }
 
-        private static int SceneHandleOf(UnityEngine.SceneManagement.Scene scene)
+        internal static string Hierarchy(object gameObject)
         {
-            if (SceneHandleProperty == null) return 0;
-            try
-            {
-                var val = SceneHandleProperty.GetValue(scene);
-                if (val == null) return 0;
-                if (val is int i) return i;
-                return val.GetHashCode();
-            }
-            catch { return 0; }
-        }
-
-        internal static string Hierarchy(GameObject gameObject)
-        {
-            var path = gameObject.name;
-            for (var parent = gameObject.transform.parent; parent != null; parent = parent.parent) path = parent.name + "/" + path;
-            return path;
+            return UnityHostReflect.GetHierarchyPath(gameObject);
         }
 
         internal string Register(object value, string parent = null, JSONArray path = null)
@@ -260,7 +239,7 @@ namespace UnityTools
                 value = value,
                 parent = parent,
                 path = path == null ? null : JSON.Parse(path.ToString()).AsArray,
-                sceneHandle = gameObject == null ? 0 : SceneHandleOf(gameObject.scene),
+                sceneHandle = gameObject == null ? 0 : UnityHostReflect.GetSceneHandle(UnityHostReflect.GetGameObjectScene(gameObject)),
                 hierarchy = gameObject == null ? null : Hierarchy(gameObject),
                 hasRoot = native != null,
                 rootPtr = native != null ? native.Pointer : IntPtr.Zero
@@ -296,8 +275,12 @@ namespace UnityTools
                 if (current == null || !Same(current, value)) { StaleReasons[id] = "parent-reference-changed"; throw new InvalidOperationException("stale-reference"); }
             }
             var gameObject = GameObjectOf(value);
-            if (record.hierarchy != null && (gameObject == null || !gameObject.scene.isLoaded || SceneHandleOf(gameObject.scene) != record.sceneHandle || Hierarchy(gameObject) != record.hierarchy))
-            { StaleReasons[id] = "scene-or-hierarchy-changed"; throw new InvalidOperationException("stale-reference"); }
+            if (record.hierarchy != null)
+            {
+                var goScene = gameObject == null ? null : UnityHostReflect.GetGameObjectScene(gameObject);
+                if (gameObject == null || !UnityHostReflect.IsSceneLoaded(goScene) || UnityHostReflect.GetSceneHandle(goScene) != record.sceneHandle || Hierarchy(gameObject) != record.hierarchy)
+                { StaleReasons[id] = "scene-or-hierarchy-changed"; throw new InvalidOperationException("stale-reference"); }
+            }
             return Project(value);
         }
 
@@ -390,12 +373,22 @@ namespace UnityTools
                 }
                 else if (!String.IsNullOrEmpty(mode) && mode != "set") throw new InvalidOperationException("unknown-write-operation");
                 started = true;
-                _members.Set(current, leaf, desired);
-                for (int i = chain.Count - 1; i > 0 && MustWriteBack(current); --i)
+                bool handledByStore = false;
+                if (path.Count == 2 && path[0].IsString && path[1]["key"] != null)
                 {
-                    var parent = Unhold(chain[i - 1]);
-                    _members.Set(parent, path[i - 1], current);
-                    current = parent;
+                    var keyNode = path[1]["key"];
+                    var keyText = keyNode.IsObject ? keyNode["text"].Value : keyNode.Value;
+                    handledByStore = VariableStoreRegistry.TryWrite(target, path[0].Value, keyText, desired);
+                }
+                if (!handledByStore)
+                {
+                    _members.Set(current, leaf, desired);
+                    for (int i = chain.Count - 1; i > 0 && MustWriteBack(current); --i)
+                    {
+                        var parent = Unhold(chain[i - 1]);
+                        _members.Set(parent, path[i - 1], current);
+                        current = parent;
+                    }
                 }
                 var result = new JSONObject { ["before"] = _members.Describe(before, declared), ["target"] = _members.Describe(desired, declared) };
                 var after = Project(_members.Resolve(Target(root), path));

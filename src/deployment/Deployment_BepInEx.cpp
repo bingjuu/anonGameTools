@@ -2,6 +2,7 @@
 #include "detail/DeploymentInternal.h"
 
 #include "foundation/ConfigManager.h"
+#include "foundation/LogManager.h"
 #include "foundation/SafeFs.h"
 #ifdef Q_OS_WIN
 #include <windows.h>
@@ -19,160 +20,6 @@
 #include <string>
 
 namespace deployment {
-
-namespace {
-
-#ifdef Q_OS_WIN
-bool writeWin32FontRegistryValue(HKEY rootKey, const QString &valueName, const QString &nativePath)
-{
-    static constexpr wchar_t kFontsSubKey[] = L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Fonts";
-    HKEY hKey = nullptr;
-    if (RegCreateKeyExW(rootKey, kFontsSubKey, 0, nullptr, REG_OPTION_NON_VOLATILE,
-                        KEY_QUERY_VALUE | KEY_SET_VALUE, nullptr, &hKey, nullptr) != ERROR_SUCCESS) {
-        return false;
-    }
-    const auto nameW = reinterpret_cast<LPCWSTR>(valueName.utf16());
-    const auto valW = reinterpret_cast<LPCWSTR>(nativePath.utf16());
-
-    DWORD type = 0;
-    DWORD cbData = 0;
-    bool alreadyMatches = false;
-    if (RegQueryValueExW(hKey, nameW, nullptr, &type, nullptr, &cbData) == ERROR_SUCCESS
-        && (type == REG_SZ || type == REG_EXPAND_SZ) && cbData >= sizeof(wchar_t)) {
-        std::wstring existing(cbData / sizeof(wchar_t), L'\0');
-        if (RegQueryValueExW(hKey, nameW, nullptr, &type,
-                             reinterpret_cast<LPBYTE>(existing.data()), &cbData) == ERROR_SUCCESS) {
-            while (!existing.empty() && existing.back() == L'\0')
-                existing.pop_back();
-            alreadyMatches = (QString::fromWCharArray(existing.c_str(), int(existing.size())) == nativePath);
-        }
-    }
-
-    bool ok = true;
-    if (!alreadyMatches) {
-        const DWORD bytes = static_cast<DWORD>((nativePath.size() + 1) * sizeof(wchar_t));
-        ok = (RegSetValueExW(hKey, nameW, 0, REG_SZ,
-                             reinterpret_cast<const BYTE *>(valW), bytes) == ERROR_SUCCESS);
-    }
-    RegCloseKey(hKey);
-    return ok;
-}
-#endif
-
-} // namespace
-
-// Task C: 内置字体部署（复制 + 安装 + ini 写字体键；均幂等）
-bool installFontMachineWide()
-{
-    QString fontSrc = findToolFile("fonts/MapleMono-NF-CN-Regular.ttf");
-    if (fontSrc.isEmpty()) fontSrc = findToolFile("MapleMono-NF-CN-Regular.ttf"); // 1.0.0 包放在包根目录（在线更新前的旧布局）
-    if (fontSrc.isEmpty()) return false;
-    const QString machineFont = "C:/Windows/Fonts/MapleMono-NF-CN-Regular.ttf";
-    if (!QFile::exists(machineFont) && !QFile::copy(fontSrc, machineFont)) return false;
-#ifdef Q_OS_WIN
-    writeWin32FontRegistryValue(HKEY_LOCAL_MACHINE,
-                                QStringLiteral("Maple Mono NF CN (TrueType)"),
-                                QDir::toNativeSeparators(machineFont));
-    AddFontResourceW(reinterpret_cast<const wchar_t *>(machineFont.utf16()));
-#endif
-    return true;
-}
-
-QString pickMachineFontName(const QString &fontsDir)
-{
-    if (QFile::exists(fontsDir + "/MapleMono-NF-CN-Regular.ttf"))
-        return QStringLiteral("Maple Mono NF CN");
-    if (QFile::exists(fontsDir + "/msyh.ttc") || QFile::exists(fontsDir + "/msyhbd.ttc"))
-        return QStringLiteral("Microsoft YaHei");
-    if (QFile::exists(fontsDir + "/simhei.ttf"))
-        return QStringLiteral("SimHei");
-    if (QDirIterator(fontsDir, {"NotoSansSC*"}, QDir::Files).hasNext())
-        return QStringLiteral("Noto Sans SC");
-    if (QDirIterator(fontsDir, {"Deng*.ttf", "Deng*.ttc"}, QDir::Files).hasNext())
-        return QStringLiteral("DengXian");
-    return QStringLiteral("Microsoft YaHei"); // Win10/11 必备，最后兜底
-}
-
-static QString readXuatIniValue(const QString &gameDir, const QString &section, const QString &key)
-{
-    QFile f(gameDir + QStringLiteral("/BepInEx/config/AutoTranslatorConfig.ini"));
-    if (!f.open(QIODevice::ReadOnly)) return QString();
-    QString eol;
-    const QStringList lines = detail::splitIniLines(QString::fromUtf8(f.readAll()), &eol);
-    const int keyLine = detail::findIniKeyLine(lines, section, key);
-    if (keyLine < 0) return QString();
-    return lines[keyLine].trimmed().section(QLatin1Char('='), 1).trimmed();
-}
-
-static bool isToolManagedOsFontName(const QString &value, const QString &want, const QString &chosen)
-{
-    static const QStringList known {
-        QStringLiteral("Maple Mono NF CN"),
-        QStringLiteral("Microsoft YaHei"),
-        QStringLiteral("SimHei"),
-        QStringLiteral("Noto Sans SC"),
-        QStringLiteral("DengXian")
-    };
-    if (value.compare(chosen, Qt::CaseInsensitive) == 0 || value.compare(want, Qt::CaseInsensitive) == 0)
-        return true;
-    for (const QString &name : known)
-        if (value.compare(name, Qt::CaseInsensitive) == 0) return true;
-    return false;
-}
-
-bool ensureFont(const QString &gameDir, const AppConfig &config, QString *err)
-{
-    QString fontSrc = findToolFile("fonts/MapleMono-NF-CN-Regular.ttf");
-    if (fontSrc.isEmpty()) fontSrc = findToolFile("MapleMono-NF-CN-Regular.ttf"); // 1.0.0 包放在包根目录（在线更新前的旧布局）
-    // 用户选的字体（默认内置 Maple）
-    const QString want = config.font_name.isEmpty() ? QStringLiteral("Maple Mono NF CN") : config.font_name;
-    // 找不到内置 ttf 只跳过复制与安装，照样写下面的字体键（机器字体兜底）
-    if (!fontSrc.isEmpty()) {
-        const QString fontDst = gameDir + "/fonts/MapleMono-NF-CN-Regular.ttf";
-        if (!QFile::exists(fontDst)) {
-            if (!backupPaths(gameDir, {fontDst}, err)) return false;
-            QDir().mkpath(gameDir + "/fonts");
-            if (!QFile::copy(fontSrc, fontDst)) {
-                if (err) *err = detail::text("字体复制失败", "Copying the font failed");
-                return false;
-            }
-        }
-
-        // 部署时静默尝试机器级安装，失败也无妨
-        if (want == QStringLiteral("Maple Mono NF CN"))
-            installFontMachineWide(); // 已装则幂等；无权限则跳过，走下面的兜底链
-
-        // 用户级安装保留：GDI 应用可用（Unity 不枚举此层级）
-        const QString fontsDir = qEnvironmentVariable("LOCALAPPDATA") + "/Microsoft/Windows/Fonts";
-        if (!fontsDir.isEmpty()) {
-            QDir().mkpath(fontsDir);
-            const QString userFont = fontsDir + "/MapleMono-NF-CN-Regular.ttf";
-            if (!QFile::exists(userFont))
-                QFile::copy(fontSrc, userFont);
-#ifdef Q_OS_WIN
-            writeWin32FontRegistryValue(HKEY_CURRENT_USER,
-                                        QStringLiteral("Maple Mono NF CN (TrueType)"),
-                                        QDir::toNativeSeparators(userFont));
-            AddFontResourceW(reinterpret_cast<const wchar_t *>(userFont.utf16()));
-#endif
-        }
-    }
-
-    const QString chosen = (want == QStringLiteral("Maple Mono NF CN"))
-                               ? pickMachineFontName("C:/Windows/Fonts")
-                               : want;
-    const bool ini1 = setXuatIniValue(gameDir, "Behaviour", "OverrideFont", chosen, err);
-    // TMP 字体回退交由 UnityToolsBridge FontFallback 运行时通用注入；
-    // 仅清理工具自身写入的系统字体名或指向不存在文件的旧值，必须保留用户手动配置且文件存在的第三方 TMP AssetBundle 路径
-    const QString existingFallback = readXuatIniValue(gameDir, QStringLiteral("Behaviour"), QStringLiteral("FallbackFontTextMeshPro"));
-    const bool preserveUserBundle = !existingFallback.isEmpty()
-        && !isToolManagedOsFontName(existingFallback, want, chosen)
-        && QFileInfo(QDir(gameDir).filePath(existingFallback)).isFile();
-    const bool ini2 = preserveUserBundle
-        ? true
-        : setXuatIniValue(gameDir, "Behaviour", "FallbackFontTextMeshPro", QString(), err);
-    return ini1 && ini2;
-}
 
 static bool hasPreloaderMissingMethod(const QString &gameDir)
 {
@@ -202,20 +49,43 @@ bool ensureMonoUnstrippedCorlibs(const QString &gameDir, const UnityVersion &ver
                                  const std::function<void(const QString &)> &log,
                                  QString *err, const CorlibSources &sources)
 {
-    if (!isMonoCorlibStripped(gameDir) && !hasPreloaderMissingMethod(gameDir))
+    const bool strippedBcl = isMonoCorlibStripped(gameDir);
+    const bool preloaderMissing = hasPreloaderMissingMethod(gameDir);
+    if (!strippedBcl && !preloaderMissing)
         return true;
 
     const QString destDir = gameDir + QStringLiteral("/BepInEx/unstripped_corlib");
-    if (QFile::exists(destDir + QStringLiteral("/mscorlib.dll"))
-        && doorstopSearchPathPointsToUnstrippedCorlib(gameDir))
+    const QString destCorlib = destDir + QStringLiteral("/mscorlib.dll");
+    const bool hasDestCorlib = QFile::exists(destCorlib);
+    if (hasDestCorlib && doorstopSearchPathPointsToUnstrippedCorlib(gameDir))
         return true;
 
-    if (!ver.valid()) {
-        const QString msg = detail::text("检测到裁剪 mscorlib 但未能识别 Unity 版本，跳过 unstripped_corlib 补齐",
-                                         "Stripped mscorlib detected, but Unity version is unknown; skipping unstripped_corlib");
+    const QString triggerTag = (strippedBcl && preloaderMissing)
+        ? QStringLiteral("stripped mscorlib.dll + preloader_*.log MissingMethodException")
+        : (strippedBcl ? QStringLiteral("stripped mscorlib.dll") : QStringLiteral("preloader_*.log MissingMethodException"));
+    const auto failDiag = [&](const QString &detailMsg) -> bool {
+        const QString msg = detail::text(
+            "Mono unstripped_corlib 诊断警告（触发条件: %1；目标路径: %2）：%3；未补齐并写入 doorstop_config.ini 前，BepInEx/Bridge 可能触发 MissingMethodException",
+            "Mono unstripped_corlib diagnostic (trigger: %1; expected path: %2): %3; BepInEx/Bridge may hit MissingMethodException until installed and configured in doorstop_config.ini")
+            .arg(triggerTag, QDir::toNativeSeparators(destDir), detailMsg);
         if (log) log(msg);
+        else LogManager::instance().addLog(QStringLiteral("⚠ ") + msg);
         if (err) *err = msg;
         return false;
+    };
+
+    if (hasDestCorlib) {
+        QString stepErr;
+        if (setDoorstopIniValue(gameDir, QStringLiteral("UnityMono"),
+                                QStringLiteral("dll_search_path_override"),
+                                QStringLiteral("BepInEx\\unstripped_corlib"), &stepErr))
+            return true;
+        return failDiag(stepErr.isEmpty() ? QStringLiteral("doorstop_config.ini update failed") : stepErr);
+    }
+
+    if (!ver.valid()) {
+        return failDiag(detail::text("未能识别 Unity 版本，跳过 unstripped_corlib 补齐",
+                                     "Unity version is unknown; skipping unstripped_corlib"));
     }
 
     const QString verStr = ver.shortString();
@@ -239,12 +109,9 @@ bool ensureMonoUnstrippedCorlibs(const QString &gameDir, const UnityVersion &ver
             }
         }
         if (!fetched) {
-            const QString msg = detail::text("未能获取 Mono 未裁剪 corlibs（%1）：直链(%2) / 同次版本回退(%3)；将继续启动",
-                                             "Could not obtain Mono unstripped corlibs (%1): direct(%2) / same-minor(%3); continuing launch")
-                                    .arg(verStr, r1, r2);
-            if (log) log(msg);
-            if (err) *err = msg;
-            return false;
+            return failDiag(detail::text("未能获取 Mono 未裁剪 corlibs（%1）：直链(%2) / 同次版本回退(%3)；将继续启动",
+                                         "Could not obtain Mono unstripped corlibs (%1): direct(%2) / same-minor(%3); continuing launch")
+                                .arg(verStr, r1, r2));
         }
         if (detail::saveCacheZip(cacheRoot, cacheZip, zipBytes))
             zipPath = cacheZip;
@@ -253,33 +120,33 @@ bool ensureMonoUnstrippedCorlibs(const QString &gameDir, const UnityVersion &ver
     std::unique_ptr<QTemporaryFile> tempZip;
     if (zipPath.isEmpty()) {
         tempZip = std::make_unique<QTemporaryFile>(QDir::tempPath() + QStringLiteral("/unitytools-corlib-XXXXXX.zip"));
-        if (!tempZip->open() || tempZip->write(zipBytes) != zipBytes.size() || !tempZip->flush()) {
-            if (err) *err = tempZip->errorString();
-            return false;
-        }
+        if (!tempZip->open() || tempZip->write(zipBytes) != zipBytes.size() || !tempZip->flush())
+            return failDiag(tempZip->errorString());
         zipPath = tempZip->fileName();
         tempZip->close();
     }
 
+    QString stepErr;
     QStringList safeEntries;
-    if (!detail::listAndVerifyZipEntries(zipPath, &safeEntries, err))
-        return false;
+    if (!detail::listAndVerifyZipEntries(zipPath, &safeEntries, &stepErr))
+        return failDiag(stepErr);
     QStringList backupList;
     for (const QString &entry : safeEntries) {
         const QString rel = QStringLiteral("BepInEx/unstripped_corlib/") + entry;
         if (!detail::insideGame(rel)) continue;
         backupList << (gameDir + QLatin1Char('/') + rel);
     }
-    if (!backupPaths(gameDir, backupList, err)) return false;
-    if (!extractZip(zipPath, destDir, err)) return false;
-    if (!QFile::exists(destDir + QStringLiteral("/mscorlib.dll"))) {
-        if (err) *err = detail::text("corlibs 解压完成但未找到 mscorlib.dll",
-                                     "Unpacked corlibs, but mscorlib.dll is missing");
-        return false;
+    if (!backupPaths(gameDir, backupList, &stepErr)) return failDiag(stepErr);
+    if (!extractZip(zipPath, destDir, &stepErr)) return failDiag(stepErr);
+    if (!QFile::exists(destCorlib)) {
+        return failDiag(detail::text("corlibs 解压完成但未找到 mscorlib.dll",
+                                     "Unpacked corlibs, but mscorlib.dll is missing"));
     }
-    return setDoorstopIniValue(gameDir, QStringLiteral("UnityMono"),
-                               QStringLiteral("dll_search_path_override"),
-                               QStringLiteral("BepInEx\\unstripped_corlib"), err);
+    if (!setDoorstopIniValue(gameDir, QStringLiteral("UnityMono"),
+                             QStringLiteral("dll_search_path_override"),
+                             QStringLiteral("BepInEx\\unstripped_corlib"), &stepErr))
+        return failDiag(stepErr);
+    return true;
 }
 
 // XUAT 外部端点插件部署：源 = 工具目录 bridge/ 下编译产物，目标 = 游戏 Translators 目录。
@@ -856,7 +723,12 @@ bool ensureXUAT(const QString &gameDir, const AppConfig &config, QString *err)
         && QFile::exists(gameDir + "/BepInEx/config/AutoTranslatorConfig.ini");
     if (complete) {
         if (!ensureSmartXuatIni(gameDir, config, err)) return false;
-        ensureFont(gameDir, config, nullptr);
+        QString fontErr;
+        if (!ensureFont(gameDir, config, &fontErr)) {
+            LogManager::instance().addLog(
+                QStringLiteral("⚠ ensureFont: ")
+                + (fontErr.isEmpty() ? detail::text("字体部署失败", "Font deployment failed") : fontErr));
+        }
         return configureTranslationLaunch(gameDir, config, false, err)
             && ensureBridge(gameDir, false, err);
     }
@@ -872,8 +744,13 @@ bool ensureXUAT(const QString &gameDir, const AppConfig &config, QString *err)
     }
     // 接管：让 XUAT 走本工具内置翻译代理（键名即 XUAT AutoTranslatorConfig.ini 的标准键）
     if (!ensureSmartXuatIni(gameDir, config, err)) return false;
-    // 字体：uGUI 覆盖 + TMP 中文回退（Mono/IL2CPP 共用逻辑，见 ensureFont）+ Mono Bridge（提供通用 TMP 字体回退）
-    ensureFont(gameDir, config, nullptr);
+    // 字体：复制/安装内置字体并清理工具托管的 XUAT 字体键（运行时多引擎字体回退由 UnityToolsBridge 提供）
+    QString fontErr;
+    if (!ensureFont(gameDir, config, &fontErr)) {
+        LogManager::instance().addLog(
+            QStringLiteral("⚠ ensureFont: ")
+            + (fontErr.isEmpty() ? detail::text("字体部署失败", "Font deployment failed") : fontErr));
+    }
     // 真并发端点插件 + ini 端点兜底切换（新装 ini 已写 anonGameToolsTranslate）
     return configureTranslationLaunch(gameDir, config, false, err)
         && ensureBridge(gameDir, false, err);

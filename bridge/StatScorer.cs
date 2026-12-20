@@ -40,6 +40,7 @@ namespace UnityTools
                 if (i > 0) sb.Append('.');
                 var step = hit.Path[i];
                 if (step.Member != null) sb.Append(step.Member.Name ?? "");
+                else if (!String.IsNullOrEmpty(step.MemberName)) sb.Append(step.MemberName);
                 else if (step.IsKey) sb.Append("[k:").Append(step.KeyText ?? "").Append(']');
                 else sb.Append("[i:").Append(step.Index.ToString(CultureInfo.InvariantCulture)).Append(']');
             }
@@ -64,12 +65,21 @@ namespace UnityTools
         {
             if (value == null) return;
             var valueText = StatDecoder.FormatValue(value);
+            bool isVariableStore = !String.IsNullOrEmpty(source) && source.EndsWith("-variable", StringComparison.Ordinal);
+
+            object parsedStoreScalar = null;
+            Type parsedStoreType = null;
+            if (isVariableStore && value is string)
+                StatDecoder.TryParseVariableStoreScalar((string)value, out parsedStoreScalar, out parsedStoreType);
 
             bool valueExact = false;
             bool valueApprox = false;
             if (spec.HasCurrentValue)
             {
-                if (!StatDecoder.MatchesCurrentValue(value, valueText, valueType, spec, out valueExact, out valueApprox))
+                bool matched = StatDecoder.MatchesCurrentValue(value, valueText, valueType, spec, out valueExact, out valueApprox);
+                if (!matched && parsedStoreScalar != null && parsedStoreType != null)
+                    matched = StatDecoder.MatchesCurrentValue(parsedStoreScalar, valueText, parsedStoreType, spec, out valueExact, out valueApprox);
+                if (!matched)
                     return;
             }
 
@@ -183,20 +193,21 @@ namespace UnityTools
             }
 
             var catKind = spec.Category != null ? spec.Category.Kind : StatCategoryKind.Any;
-            bool isNumeric = StatDecoder.IsNumericType(valueType);
-            bool isBool = valueType == typeof(bool);
-            bool isString = valueType == typeof(string);
+            var evalType = (isVariableStore && parsedStoreType != null) ? parsedStoreType : valueType;
+            bool isNumeric = StatDecoder.IsNumericType(evalType);
+            bool isBool = evalType == typeof(bool);
+            bool isString = evalType == typeof(string);
             var effectiveTokens = StatDecoder.Tokenize(StatDecoder.NormalizeIdentifier(effectiveName));
 
             if (catKind == StatCategoryKind.FlagOrGallery)
             {
-                if (isBool || StatDecoder.IsIntegralType(valueType)) { score += 20; reasons.Add(isBool ? "bool-flag" : "numeric"); }
-                else if (isString) { score -= 15; reasons.Add("string-penalty"); }
+                if (isBool || StatDecoder.IsIntegralType(evalType) || (isVariableStore && isNumeric)) { score += 20; reasons.Add(isBool ? "bool-flag" : "numeric"); }
+                else if (isString && !isVariableStore) { score -= 15; reasons.Add("string-penalty"); }
             }
             else if (catKind == StatCategoryKind.Numeric || catKind == StatCategoryKind.Inventory || catKind == StatCategoryKind.Any)
             {
                 if (isNumeric) { score += 20; reasons.Add("numeric"); }
-                else if (isString)
+                else if (isString && !isVariableStore)
                 {
                     if (catKind == StatCategoryKind.Numeric || spec.HasCurrentNumber)
                     {
@@ -213,7 +224,7 @@ namespace UnityTools
 
             bool isUiNoise = false;
 
-            if (StatDecoder.HasAnyToken(effectiveTokens, StatCatalog.UiMemberSuffixTokens) && !spec.ExplicitlyMentionsNoiseWord)
+            if (!isVariableStore && StatDecoder.HasAnyToken(effectiveTokens, StatCatalog.UiMemberSuffixTokens) && !spec.ExplicitlyMentionsNoiseWord)
             {
                 isUiNoise = true;
                 if (!reasons.Contains("ui-text-penalty"))
@@ -273,7 +284,7 @@ namespace UnityTools
             });
         }
 
-        internal static JSONObject BuildCandidateRow(StatHitRecord hit, StatHost host, StatTraversal traversal)
+        internal static JSONObject BuildCandidateRow(StatHitRecord hit, StatHost host, StatTraversal traversal, ScanDiagnostics diag = null)
         {
             var rootType = hit.Root as Type ?? hit.Root.GetType();
             var objectId = hit.Root is Type
@@ -283,10 +294,17 @@ namespace UnityTools
             var pathArr = new JSONArray();
             for (int i = 0; i < hit.Path.Count; ++i) pathArr.Add(hit.Path[i].ToJson());
 
+            string displayName = null;
+            if (host.NameOf != null)
+            {
+                var nameRes = SafeRuntimeReader.TryRead(() => host.NameOf(hit.Root), diag, "root", rootType.Name);
+                if (nameRes.Ok) displayName = nameRes.Value;
+            }
+
             var row = new JSONObject();
             row["objectId"] = objectId ?? "";
             row["type"] = rootType.AssemblyQualifiedName ?? rootType.FullName ?? rootType.Name;
-            row["name"] = (host.NameOf != null ? host.NameOf(hit.Root) : null) ?? rootType.Name;
+            row["name"] = displayName ?? rootType.Name;
             row["source"] = hit.Source ?? (hit.Root is Type ? "static-type" : "component");
             row["path"] = pathArr;
             if (!String.IsNullOrEmpty(hit.NativeName)) row["nativeName"] = hit.NativeName;
@@ -296,11 +314,11 @@ namespace UnityTools
             row["score"] = hit.Score;
             row["reason"] = hit.Reason ?? "";
             if (!String.IsNullOrEmpty(hit.MatchedVia)) row["matchedVia"] = hit.MatchedVia;
-            row["siblings"] = CollectSiblings(hit.SiblingOwner, hit.SiblingExcludeKey, host, traversal);
+            row["siblings"] = CollectSiblings(hit.SiblingOwner, hit.SiblingExcludeKey, host, traversal, diag);
             return row;
         }
 
-        private static JSONObject CollectSiblings(object owner, string excludeKey, StatHost host, StatTraversal traversal)
+        private static JSONObject CollectSiblings(object owner, string excludeKey, StatHost host, StatTraversal traversal, ScanDiagnostics diag)
         {
             var siblings = new JSONObject();
             if (owner == null) return siblings;
@@ -308,15 +326,19 @@ namespace UnityTools
             var idict = owner as IDictionary;
             if (idict != null)
             {
+                var entriesRes = SafeRuntimeReader.TryReadDictionaryEntries(idict, MaxSiblings * 4, diag);
+                if (!entriesRes.Ok || entriesRes.Value == null) return siblings;
                 int count = 0;
-                foreach (DictionaryEntry entry in idict)
+                for (int i = 0; i < entriesRes.Value.Count && count < MaxSiblings; ++i)
                 {
-                    if (count >= MaxSiblings) break;
+                    var entry = entriesRes.Value[i];
                     if (entry.Key == null || entry.Value == null) continue;
-                    var keyText = Convert.ToString(entry.Key, CultureInfo.InvariantCulture) ?? "";
+                    string keyText;
+                    try { keyText = Convert.ToString(entry.Key, CultureInfo.InvariantCulture) ?? ""; }
+                    catch (Exception error) { if (diag != null) diag.RecordEntryFault(error, "SiblingDictKey"); continue; }
                     if (keyText.Length == 0 || StringComparer.Ordinal.Equals(keyText, excludeKey)) continue;
                     string sVal;
-                    if (TryDescribeSiblingValue(entry.Value, host, traversal, out sVal))
+                    if (TryDescribeSiblingValue(entry.Value, host, traversal, diag, out sVal))
                     {
                         siblings[keyText] = sVal;
                         ++count;
@@ -326,8 +348,10 @@ namespace UnityTools
             }
 
             bool isStatic = owner is Type;
-            var ownerType = isStatic ? (Type)owner : owner.GetType();
-            var members = traversal.GetFieldMembers(ownerType, isStatic, host);
+            Type ownerType;
+            try { ownerType = isStatic ? (Type)owner : owner.GetType(); }
+            catch (Exception error) { if (diag != null) diag.RecordTypeFault(error, "CollectSiblings"); return siblings; }
+            var members = traversal.GetFieldMembers(ownerType, isStatic, host, diag);
             var target = isStatic ? null : owner;
             int added = 0;
 
@@ -336,9 +360,12 @@ namespace UnityTools
                 var m = members[i];
                 var mName = m.Name ?? "";
                 if (mName.Length == 0 || StatDecoder.ShouldSkipMemberName(mName) || StringComparer.Ordinal.Equals(mName, excludeKey)) continue;
-                if (m.DeclaringType != null && !StatDecoder.IsGameType(m.DeclaringType) && !ownerType.IsValueType) continue;
-                var mType = StatDecoder.MemberType(m);
-                if (mType == null || mType.IsEnum) continue;
+                Type declType;
+                try { declType = m.DeclaringType; }
+                catch (Exception error) { if (diag != null) diag.RecordMemberFault(error, mName); continue; }
+                if (declType != null && !StatDecoder.IsGameType(declType, diag) && !ownerType.IsValueType) continue;
+                var mTypeRes = SafeRuntimeReader.TryGetMemberType(m, diag);
+                if (!mTypeRes.Ok || mTypeRes.Value == null || mTypeRes.Value.IsEnum) continue;
 
                 object val;
                 try
@@ -346,9 +373,13 @@ namespace UnityTools
                     if (host.TryReadMember == null || !host.TryReadMember(owner, m, out val))
                         val = StatDecoder.ReadMember(m, target);
                 }
-                catch { continue; }
+                catch (Exception error)
+                {
+                    if (diag != null) diag.RecordMemberFault(error, mName);
+                    continue;
+                }
                 string sVal;
-                if (TryDescribeSiblingValue(val, host, traversal, out sVal))
+                if (TryDescribeSiblingValue(val, host, traversal, diag, out sVal))
                 {
                     siblings[mName] = sVal;
                     ++added;
@@ -357,7 +388,7 @@ namespace UnityTools
             return siblings;
         }
 
-        private static bool TryDescribeSiblingValue(object rawVal, StatHost host, StatTraversal traversal, out string text)
+        private static bool TryDescribeSiblingValue(object rawVal, StatHost host, StatTraversal traversal, ScanDiagnostics diag, out string text)
         {
             text = null;
             if (rawVal == null) return false;
@@ -365,24 +396,24 @@ namespace UnityTools
             object decoded;
             Type decodedType;
             string obsLabel;
-            if (StatDecoder.TryDecodeObscured(rawVal, out decoded, out decodedType, out obsLabel))
+            if (StatDecoder.TryDecodeObscured(rawVal, out decoded, out decodedType, out obsLabel, diag))
             {
                 text = StatDecoder.FormatValue(decoded);
                 return true;
             }
 
-            var type = rawVal.GetType();
-            if (StatDecoder.IsPlainScalar(type))
-            {
-                if (type.IsEnum) return false;
-                var s = StatDecoder.FormatValue(rawVal);
-                if (s.Length > 64) return false;
-                text = s;
-                return true;
-            }
-
             try
             {
+                var type = rawVal.GetType();
+                if (StatDecoder.IsPlainScalar(type))
+                {
+                    if (type.IsEnum) return false;
+                    var s = StatDecoder.FormatValue(rawVal);
+                    if (s.Length > 64) return false;
+                    text = s;
+                    return true;
+                }
+
                 var val = host.Project(rawVal);
                 if (val == null || !host.IsAlive(val)) return false;
                 object nullableVal;
@@ -398,7 +429,7 @@ namespace UnityTools
                 MemberInfo innerMember;
                 object innerVal;
                 string wrapperLabel;
-                if (StatDecoder.TryUnwrapWrapper(val, host, traversal, out innerMember, out innerVal, out wrapperLabel)
+                if (StatDecoder.TryUnwrapWrapper(val, host, traversal, out innerMember, out innerVal, out wrapperLabel, diag)
                     && innerVal != null && StatDecoder.IsPlainScalar(innerVal.GetType()) && !innerVal.GetType().IsEnum)
                 {
                     var s = StatDecoder.FormatValue(innerVal);
@@ -409,73 +440,91 @@ namespace UnityTools
             return false;
         }
 
-        internal static bool ShouldScanStaticType(Type type, StatQuerySpec spec, StatHost host, StatTraversal traversal)
+        internal static bool ShouldScanStaticType(Type type, StatQuerySpec spec, StatHost host, StatTraversal traversal, ScanDiagnostics diag = null)
         {
-            if (type == null || type.IsInterface || type.IsEnum || type.ContainsGenericParameters) return false;
-            if (typeof(Delegate).IsAssignableFrom(type) || type.Name.Contains("PrivateImplementationDetails")) return false;
-            if (!StatDecoder.IsGameType(type)) return false;
-            var asmName = type.Assembly.GetName().Name ?? "";
-            if (TypeSearch.ExcludedFromValueScan(asmName)) return false;
-
-            var staticMembers = traversal.GetFieldMembers(type, true, host);
-            if (staticMembers.Count == 0) return false;
-
-            bool staticReady = host.IsStaticClassReady == null || host.IsStaticClassReady(type);
-
-            if (spec.HasKeywords)
+            if (type == null) return false;
+            try
             {
-                if (host.IsStaticClassReady != null && !staticReady) return false;
-                string tok;
-                if (StatDecoder.ScoreNameAgainstSpec(type.Name, spec, out tok) > 0) return true;
-                bool hasRenamedField = false;
-                for (int i = 0; i < staticMembers.Count; ++i)
+                if (type.IsInterface || type.IsEnum || type.ContainsGenericParameters) return false;
+                var isDel = SafeRuntimeReader.TryIsAssignableFrom(typeof(Delegate), type, diag);
+                if (!isDel.Ok || isDel.Value) return false;
+                if ((type.Name ?? "").Contains("PrivateImplementationDetails")) return false;
+                if (!StatDecoder.IsGameType(type, diag)) return false;
+                var asmRes = SafeRuntimeReader.TryGetAssemblyName(type, diag);
+                if (!asmRes.Ok || TypeSearch.ExcludedFromValueScan(asmRes.Value)) return false;
+
+                var staticMembers = traversal.GetFieldMembers(type, true, host, diag);
+                if (staticMembers.Count == 0) return false;
+
+                bool staticReady = true;
+                if (host.IsStaticClassReady != null)
                 {
-                    var m = staticMembers[i];
-                    var mn = m.Name ?? "";
-                    if (mn.StartsWith("field_Public_", StringComparison.Ordinal) || mn.StartsWith("field_Private_", StringComparison.Ordinal))
-                        hasRenamedField = true;
-                    if (StatDecoder.ScoreNameAgainstSpec(mn, spec, out tok) > 0) return true;
-                    if (host.NativeMemberName != null && staticReady)
+                    var readyRes = SafeRuntimeReader.TryCheckBool(() => host.IsStaticClassReady(type), diag, "type", type.Name);
+                    if (!readyRes.Ok) return false;
+                    staticReady = readyRes.Value;
+                }
+
+                if (spec.HasKeywords)
+                {
+                    if (host.IsStaticClassReady != null && !staticReady) return false;
+                    string tok;
+                    if (StatDecoder.ScoreNameAgainstSpec(type.Name, spec, out tok) > 0) return true;
+                    bool hasRenamedField = false;
+                    for (int i = 0; i < staticMembers.Count; ++i)
                     {
-                        string nativeName = null;
-                        try { nativeName = host.NativeMemberName(type, m); }
-                        catch { nativeName = null; }
-                        if (!String.IsNullOrEmpty(nativeName) && StatDecoder.ScoreNameAgainstSpec(nativeName, spec, out tok) > 0) return true;
-                    }
-                    var mt = StatDecoder.MemberType(m);
-                    if (mt != null && StatDecoder.IsGameType(mt) && !mt.IsEnum && !StatDecoder.IsPlainScalar(mt) && !StatDecoder.IsUnityObjectType(mt))
-                    {
-                        var instMembers = traversal.GetFieldMembers(mt, false, host);
-                        for (int j = 0; j < instMembers.Count; ++j)
+                        var m = staticMembers[i];
+                        var mn = m.Name ?? "";
+                        if (mn.StartsWith("field_Public_", StringComparison.Ordinal) || mn.StartsWith("field_Private_", StringComparison.Ordinal))
+                            hasRenamedField = true;
+                        if (StatDecoder.ScoreNameAgainstSpec(mn, spec, out tok) > 0) return true;
+                        if (host.NativeMemberName != null && staticReady)
                         {
-                            var imn = instMembers[j].Name ?? "";
-                            if (imn.StartsWith("field_Public_", StringComparison.Ordinal) || imn.StartsWith("field_Private_", StringComparison.Ordinal))
-                                hasRenamedField = true;
-                            if (StatDecoder.ScoreNameAgainstSpec(imn, spec, out tok) > 0) return true;
+                            string nativeName = null;
+                            try { nativeName = host.NativeMemberName(type, m); }
+                            catch { nativeName = null; }
+                            if (!String.IsNullOrEmpty(nativeName) && StatDecoder.ScoreNameAgainstSpec(nativeName, spec, out tok) > 0) return true;
+                        }
+                        var mtRes = SafeRuntimeReader.TryGetMemberType(m, diag);
+                        var mt = mtRes.Ok ? mtRes.Value : null;
+                        if (mt != null && StatDecoder.IsGameType(mt, diag) && !mt.IsEnum && !StatDecoder.IsPlainScalar(mt) && !StatDecoder.IsUnityObjectType(mt, diag))
+                        {
+                            var instMembers = traversal.GetFieldMembers(mt, false, host, diag);
+                            for (int j = 0; j < instMembers.Count; ++j)
+                            {
+                                var imn = instMembers[j].Name ?? "";
+                                if (imn.StartsWith("field_Public_", StringComparison.Ordinal) || imn.StartsWith("field_Private_", StringComparison.Ordinal))
+                                    hasRenamedField = true;
+                                if (StatDecoder.ScoreNameAgainstSpec(imn, spec, out tok) > 0) return true;
+                            }
                         }
                     }
+                    if (staticReady && (host.NativeMemberName != null || hasRenamedField))
+                    {
+                        if (hasRenamedField || StatDecoder.HasAnyToken(StatDecoder.Tokenize(type.Name), StatCatalog.RuntimeOwnerTokens))
+                            return true;
+                    }
+                    return false;
                 }
-                if (staticReady && (host.NativeMemberName != null || hasRenamedField))
+
+                if (host.IsStaticClassReady != null)
+                    return staticReady;
+
+                var hints = TypeSearch.Hints(type, diag);
+                for (int i = 0; i < hints.Count; ++i)
+                    if ((hints[i].Value ?? "").StartsWith("singleton:", StringComparison.Ordinal)) return true;
+                if (StatDecoder.HasAnyToken(StatDecoder.Tokenize(type.Name), StatCatalog.RuntimeOwnerTokens)) return true;
+                for (int i = 0; i < staticMembers.Count; ++i)
                 {
-                    if (hasRenamedField || StatDecoder.HasAnyToken(StatDecoder.Tokenize(type.Name), StatCatalog.RuntimeOwnerTokens))
-                        return true;
+                    var mn = staticMembers[i].Name ?? "";
+                    if (mn.StartsWith("field_", StringComparison.Ordinal)) return true;
                 }
                 return false;
             }
-
-            if (host.IsStaticClassReady != null)
-                return staticReady;
-
-            var hints = TypeSearch.Hints(type);
-            for (int i = 0; i < hints.Count; ++i)
-                if ((hints[i].Value ?? "").StartsWith("singleton:", StringComparison.Ordinal)) return true;
-            if (StatDecoder.HasAnyToken(StatDecoder.Tokenize(type.Name), StatCatalog.RuntimeOwnerTokens)) return true;
-            for (int i = 0; i < staticMembers.Count; ++i)
+            catch (Exception error)
             {
-                var mn = staticMembers[i].Name ?? "";
-                if (mn.StartsWith("field_", StringComparison.Ordinal)) return true;
+                if (diag != null) diag.RecordTypeFault(error, type.Name);
+                return false;
             }
-            return false;
         }
     }
 }

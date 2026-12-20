@@ -2,29 +2,37 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Reflection;
-using UnityEngine;
-using UnityEngine.SceneManagement;
 using SimpleJSON;
 
 namespace UnityTools
 {
-    // Mono 运行时宿主构建器、场景/对象图扫描与 UI 文本适配器（组合供 UnityToolsBridge 入口插件调用）。
+    // Mono 运行时宿主构建器、场景/对象图扫描与 UI 文本适配器（零 UnityEngine.* 编译期引用，统一经 UnityHostReflect / UnityCoreReflect 调度）。
     internal static class MonoBridgeHosts
     {
-        private static Material _transparentMaterial;
-
         internal static bool IsAlive(object value)
         {
-            if (value is UnityEngine.Object) return (UnityEngine.Object)value != null;
-            return value != null;
+            return UnityHostReflect.IsUnityAlive(value);
+        }
+
+        internal static string SafeNameOf(object value)
+        {
+            if (value == null) return null;
+            try
+            {
+                if (UnityHostReflect.IsUnityObject(value))
+                    return UnityHostReflect.GetObjectName(value);
+                var t = value as Type;
+                return t != null ? t.Name : null;
+            }
+            catch { return null; }
         }
 
         internal static IEnumerable<object> ValueRoots()
         {
-            foreach (var item in UnityCoreReflect.FindObjectsOfTypeAll<MonoBehaviour>())
-                if (item != null && item.gameObject.scene.isLoaded) yield return item;
-            foreach (var item in UnityCoreReflect.FindObjectsOfTypeAll<ScriptableObject>())
-                if (item != null) yield return item;
+            foreach (var item in FindLoadedComponents(UnityHostReflect.MonoBehaviourType))
+                yield return item;
+            foreach (var item in FindLoadedScriptableObjects())
+                yield return item;
             foreach (var type in ValueSearch.StaticRoots()) yield return type;
         }
 
@@ -33,62 +41,69 @@ namespace UnityTools
             var candidates = new JSONArray();
             var unsupported = new JSONArray();
             var graphic = Type.GetType("UnityEngine.UI.Graphic, UnityEngine.UI");
-            var items = new List<UnityEngine.Object>(UnityCoreReflect.FindObjectsOfTypeAll<Renderer>());
+            var items = new List<object>(UnityCoreReflect.FindObjectsOfTypeAll(UnityHostReflect.RendererType));
             if (graphic != null)
             {
                 foreach (var obj in UnityCoreReflect.FindObjectsOfTypeAll(graphic))
                 {
-                    var uobj = obj as UnityEngine.Object;
-                    if (uobj != null) items.Add(uobj);
+                    if (UnityHostReflect.IsUnityObject(obj)) items.Add(obj);
                 }
             }
-            items.AddRange(UnityCoreReflect.FindObjectsOfTypeAll<Camera>());
+            items.AddRange(UnityCoreReflect.FindObjectsOfTypeAll(UnityHostReflect.CameraType));
             var graphicMaterial = graphic == null ? null : graphic.GetProperty("material");
             var clock = Stopwatch.StartNew();
             for (var i = 0; i < items.Count; ++i)
             {
                 if (clock.ElapsedMilliseconds >= 4) { yield return MosaicResult(candidates, unsupported); clock.Reset(); clock.Start(); }
-                try { ScanMosaic(objectAccess, items[i] as Component, graphicMaterial, candidates); }
+                try { ScanMosaic(objectAccess, items[i], graphicMaterial, candidates); }
                 catch (Exception error) { unsupported.Add(new JSONObject { ["type"] = items[i] == null ? "" : items[i].GetType().FullName, ["reason"] = error.Message }); }
             }
             yield return MosaicResult(candidates, unsupported);
         }
 
-        private static void ScanMosaic(ObjectAccess objectAccess, Component component, PropertyInfo graphicMaterial, JSONArray candidates)
+        private static void ScanMosaic(ObjectAccess objectAccess, object item, PropertyInfo graphicMaterial, JSONArray candidates)
         {
-            if (component == null || component.gameObject == null || !component.gameObject.scene.isLoaded) return;
-            if (component is Camera)
+            if (!UnityHostReflect.IsComponent(item) || !IsAlive(item)) return;
+            var go = UnityHostReflect.GetComponentGameObject(item);
+            if (!UnityHostReflect.IsGameObjectInLoadedScene(go)) return;
+            if (UnityHostReflect.IsCamera(item))
             {
-                foreach (var effect in component.GetComponents<MonoBehaviour>())
-                    if (effect != null && MosaicNames.Matches(effect.GetType().Name)) candidates.Add(MosaicRow(objectAccess, effect, "camera-effect", null, 0));
+                foreach (var effect in UnityHostReflect.GetGameObjectComponents(go, UnityHostReflect.MonoBehaviourType))
+                    if (IsAlive(effect) && MosaicNames.Matches(effect.GetType().Name))
+                        candidates.Add(MosaicRow(objectAccess, effect, go, "camera-effect", null, 0));
                 return;
             }
-            var renderer = component as Renderer;
-            var rawMaterials = renderer != null
-                ? UnityCoreReflect.GetRendererSharedMaterials(renderer)
-                : new object[] { graphicMaterial != null ? graphicMaterial.GetValue(component, null) : null };
-            Material first = null, matched = null;
-            foreach (var item in rawMaterials)
+            bool isRenderer = UnityHostReflect.IsRenderer(item);
+            var rawMaterials = isRenderer
+                ? UnityCoreReflect.GetRendererSharedMaterials(item)
+                : new object[] { graphicMaterial != null ? graphicMaterial.GetValue(item, null) : null };
+            object first = null, matched = null;
+            foreach (var rawMat in rawMaterials)
             {
-                var material = item as Material;
-                if (material == null) continue;
-                if (first == null) first = material;
-                if (matched == null && (MosaicNames.Matches(material.name) || material.shader != null && MosaicNames.Matches(material.shader.name))) matched = material;
+                if (!UnityHostReflect.IsMaterial(rawMat) || !IsAlive(rawMat)) continue;
+                if (first == null) first = rawMat;
+                var matName = UnityHostReflect.GetObjectName(rawMat) ?? "";
+                var shader = UnityHostReflect.GetMaterialShader(rawMat);
+                var shaderName = UnityHostReflect.GetShaderName(shader);
+                if (matched == null && (MosaicNames.Matches(matName) || !String.IsNullOrEmpty(shaderName) && MosaicNames.Matches(shaderName)))
+                    matched = rawMat;
             }
-            if (matched == null && !MosaicNames.Matches(component.gameObject.name)) return;
-            candidates.Add(MosaicRow(objectAccess, component, renderer != null ? "renderer" : "graphic", matched ?? first, rawMaterials.Length));
+            var goName = UnityHostReflect.GetObjectName(go) ?? "";
+            if (matched == null && !MosaicNames.Matches(goName)) return;
+            candidates.Add(MosaicRow(objectAccess, item, go, isRenderer ? "renderer" : "graphic", matched ?? first, rawMaterials.Length));
         }
 
-        private static JSONObject MosaicRow(ObjectAccess objectAccess, Component component, string kind, Material material, int materialCount)
+        private static JSONObject MosaicRow(ObjectAccess objectAccess, object component, object go, string kind, object material, int materialCount)
         {
+            var shader = material == null ? null : UnityHostReflect.GetMaterialShader(material);
             var row = new JSONObject();
             row["objectId"] = objectAccess.Register(component);
             row["type"] = component.GetType().AssemblyQualifiedName;
-            row["name"] = component.gameObject.name;
-            row["path"] = Hierarchy(component.gameObject);
-            row["scene"] = component.gameObject.scene.path;
-            row["material"] = material == null ? "" : material.name;
-            row["shader"] = material == null || material.shader == null ? "" : material.shader.name;
+            row["name"] = UnityHostReflect.GetObjectName(go) ?? "";
+            row["path"] = UnityHostReflect.GetHierarchyPath(go);
+            row["scene"] = UnityHostReflect.GetScenePath(UnityHostReflect.GetGameObjectScene(go));
+            row["material"] = material == null ? "" : (UnityHostReflect.GetObjectName(material) ?? "");
+            row["shader"] = shader == null ? "" : UnityHostReflect.GetShaderName(shader);
             row["materialCount"] = materialCount;
             row["kind"] = kind;
             return row;
@@ -112,19 +127,20 @@ namespace UnityTools
                 Register = obj => objectAccess.Register(obj),
                 IsAlive = IsAlive,
                 SameObject = (a, b) => ReferenceEquals(a, b),
-                FindRenderers = () => FindLoadedComponents<Renderer>(),
+                FindRenderers = () => FindLoadedComponents(UnityHostReflect.RendererType),
                 FindGraphics = FindLoadedGraphics,
-                FindCameras = () => FindLoadedComponents<Camera>(),
-                FindMonoBehaviours = () => FindLoadedComponents<MonoBehaviour>(),
+                FindCameras = () => FindLoadedComponents(UnityHostReflect.CameraType),
+                FindMonoBehaviours = () => FindLoadedComponents(UnityHostReflect.MonoBehaviourType),
                 GetCameraEffects = cam => {
                     var list = new List<object>();
-                    var component = cam as Component;
-                    if (component != null)
-                        foreach (var mb in component.GetComponents<MonoBehaviour>()) if (mb != null) list.Add(mb);
+                    var go = UnityHostReflect.GetGameObjectOf(cam);
+                    if (go != null)
+                        foreach (var mb in UnityHostReflect.GetGameObjectComponents(go, UnityHostReflect.MonoBehaviourType))
+                            if (IsAlive(mb)) list.Add(mb);
                     return list;
                 },
-                SceneSummary = BuildSceneSummary,
-                CreateTransparentMaterial = GetOrCreateTransparentMaterial
+                SceneSummary = UnityHostReflect.BuildSceneSummary,
+                CreateTransparentMaterial = UnityHostReflect.GetOrCreateTransparentMaterial
             };
         }
 
@@ -135,9 +151,9 @@ namespace UnityTools
                 Register = obj => objectAccess.Register(obj),
                 RegisterType = type => objectAccess.RegisterType(type),
                 IsAlive = IsAlive,
-                NameOf = value => value is UnityEngine.Object ? ((UnityEngine.Object)value).name : (value is Type ? ((Type)value).Name : null),
+                NameOf = SafeNameOf,
                 ObjectIdentity = value => value,
-                FindMonoBehaviours = () => FindLoadedComponents<MonoBehaviour>(),
+                FindMonoBehaviours = () => FindLoadedComponents(UnityHostReflect.MonoBehaviourType),
                 FindScriptableObjects = FindLoadedScriptableObjects,
                 FindUiTexts = FindActiveUiTexts
             };
@@ -162,21 +178,19 @@ namespace UnityTools
             objectName = "";
             parentName = "";
             parentKey = null;
-            var comp = rawItem as Component;
-            if (!IsAlive(comp)) return false;
-            GameObject go;
-            try { go = comp.gameObject; } catch { return false; }
+            if (!UnityHostReflect.IsComponent(rawItem) || !IsAlive(rawItem)) return false;
+            var go = UnityHostReflect.GetComponentGameObject(rawItem);
             if (!IsAlive(go)) return false;
-            try { if (!go.activeInHierarchy || !go.scene.isLoaded) return false; } catch { return false; }
-            component = comp;
-            objectName = go.name ?? "";
+            if (!UnityHostReflect.IsGameObjectActiveInHierarchy(go) || !UnityHostReflect.IsGameObjectInLoadedScene(go)) return false;
+            component = rawItem;
+            objectName = UnityHostReflect.GetObjectName(go) ?? "";
             try
             {
-                var tr = comp.transform;
-                var parent = tr != null ? tr.parent : null;
+                var tr = UnityHostReflect.GetComponentTransform(rawItem);
+                var parent = tr != null ? UnityHostReflect.GetTransformParent(tr) : null;
                 if (IsAlive(parent))
                 {
-                    parentName = parent.name ?? "";
+                    parentName = UnityHostReflect.GetObjectName(parent) ?? "";
                     parentKey = parent;
                 }
             }
@@ -203,33 +217,33 @@ namespace UnityTools
                 IsAlive = IsAlive,
                 SameObject = (a, b) => ReferenceEquals(a, b),
                 FindGameObjects = FindLoadedGameObjects,
-                FindMonoBehaviours = () => FindLoadedComponents<MonoBehaviour>(),
+                FindMonoBehaviours = () => FindLoadedComponents(UnityHostReflect.MonoBehaviourType),
                 FindObjectsByTag = tag => {
                     var list = new List<object>();
-                    try
+                    var found = UnityHostReflect.FindGameObjectsWithTag(tag);
+                    for (int i = 0; i < found.Length; ++i)
                     {
-                        foreach (var go in GameObject.FindGameObjectsWithTag(tag))
-                            if (go != null && go.scene.isLoaded) list.Add(go);
+                        var go = found[i];
+                        if (UnityHostReflect.IsGameObjectInLoadedScene(go)) list.Add(go);
                     }
-                    catch { }
                     return list;
                 },
                 GetComponents = (goObj, compType, includeChildren) => {
                     var list = new List<object>();
-                    var go = goObj as GameObject;
-                    if (go == null || compType == null || !IsAlive(go)) return list;
-                    var comps = includeChildren ? go.GetComponentsInChildren(compType, true) : go.GetComponents(compType);
-                    if (comps != null)
-                        foreach (var c in comps)
-                            if (IsAlive(c)) list.Add(c);
+                    if (goObj == null || compType == null || !IsAlive(goObj)) return list;
+                    var comps = includeChildren
+                        ? UnityHostReflect.GetGameObjectComponentsInChildren(goObj, compType, true)
+                        : UnityHostReflect.GetGameObjectComponents(goObj, compType);
+                    for (int i = 0; i < comps.Length; ++i)
+                        if (IsAlive(comps[i])) list.Add(comps[i]);
                     return list;
                 },
                 GetAllComponents = goObj => {
                     var list = new List<object>();
-                    var go = goObj as GameObject;
-                    if (go == null || !IsAlive(go)) return list;
-                    foreach (var c in go.GetComponents<Component>())
-                        if (IsAlive(c)) list.Add(c);
+                    if (goObj == null || !IsAlive(goObj)) return list;
+                    var comps = UnityHostReflect.GetGameObjectComponents(goObj, UnityHostReflect.ComponentType);
+                    for (int i = 0; i < comps.Length; ++i)
+                        if (IsAlive(comps[i])) list.Add(comps[i]);
                     return list;
                 },
                 ExecuteWrite = writeArgs => {
@@ -242,7 +256,7 @@ namespace UnityTools
                     writeArgs["snapshotId"] = readRes["snapshotId"].Value ?? "";
                     return objectAccess.ExecuteNode("write", writeArgs);
                 },
-                SceneSummary = BuildSceneSummary,
+                SceneSummary = UnityHostReflect.BuildSceneSummary,
                 Freezer = valueFreeze,
                 Noclip = noclip,
                 Teleport = teleport
@@ -258,88 +272,75 @@ namespace UnityTools
                 RegisterType = type => objectAccess.RegisterType(type),
                 IsAlive = IsAlive,
                 SameObject = (a, b) => ReferenceEquals(a, b),
-                NameOf = value => value is UnityEngine.Object ? ((UnityEngine.Object)value).name : (value is Type ? ((Type)value).Name : null),
-                FindMonoBehaviours = () => FindLoadedComponents<MonoBehaviour>(),
+                NameOf = SafeNameOf,
+                FindMonoBehaviours = () => FindLoadedComponents(UnityHostReflect.MonoBehaviourType),
                 FindScriptableObjects = FindLoadedScriptableObjects,
                 FindTextAssets = FindLoadedTextAssets,
                 Entries = entries,
-                SceneSummary = BuildSceneSummary
+                SceneSummary = UnityHostReflect.BuildSceneSummary
             };
         }
 
         private static IEnumerable<object> FindLoadedTextAssets()
         {
-            foreach (var item in UnityCoreReflect.FindObjectsOfTypeAll<TextAsset>())
-                if (item != null) yield return item;
+            object[] items;
+            try { items = UnityCoreReflect.FindObjectsOfTypeAll(UnityHostReflect.TextAssetType); }
+            catch { yield break; }
+            if (items == null) yield break;
+            for (int i = 0; i < items.Length; ++i)
+            {
+                var item = items[i];
+                if (IsAlive(item)) yield return item;
+            }
         }
 
         private static IEnumerable<object> FindLoadedGameObjects()
         {
-            foreach (var go in UnityCoreReflect.FindObjectsOfTypeAll<GameObject>())
-                if (go != null && go.scene.isLoaded) yield return go;
+            object[] items;
+            try { items = UnityCoreReflect.FindObjectsOfTypeAll(UnityHostReflect.GameObjectType); }
+            catch { yield break; }
+            if (items == null) yield break;
+            for (int i = 0; i < items.Length; ++i)
+            {
+                var go = items[i];
+                if (UnityHostReflect.IsGameObjectInLoadedScene(go)) yield return go;
+            }
         }
 
         private static IEnumerable<object> FindLoadedScriptableObjects()
         {
-            foreach (var item in UnityCoreReflect.FindObjectsOfTypeAll<ScriptableObject>())
-                if (item != null) yield return item;
+            object[] items;
+            try { items = UnityCoreReflect.FindObjectsOfTypeAll(UnityHostReflect.ScriptableObjectType); }
+            catch { yield break; }
+            if (items == null) yield break;
+            for (int i = 0; i < items.Length; ++i)
+            {
+                var item = items[i];
+                if (IsAlive(item)) yield return item;
+            }
         }
 
-        private static IEnumerable<object> FindLoadedComponents<T>() where T : Component
+        private static IEnumerable<object> FindLoadedComponents(Type componentType)
         {
-            foreach (var item in UnityCoreReflect.FindObjectsOfTypeAll<T>())
-                if (item != null && item.gameObject != null && item.gameObject.scene.isLoaded) yield return item;
+            if (componentType == null) yield break;
+            object[] items;
+            try { items = UnityCoreReflect.FindObjectsOfTypeAll(componentType); }
+            catch { yield break; }
+            if (items == null) yield break;
+            for (int i = 0; i < items.Length; ++i)
+            {
+                var item = items[i];
+                if (UnityHostReflect.IsComponent(item) && UnityHostReflect.IsObjectInLoadedScene(item))
+                    yield return item;
+            }
         }
 
         private static IEnumerable<object> FindLoadedGraphics()
         {
             var graphic = Type.GetType("UnityEngine.UI.Graphic, UnityEngine.UI");
             if (graphic == null) yield break;
-            foreach (var item in UnityCoreReflect.FindObjectsOfTypeAll(graphic))
-            {
-                var comp = item as Component;
-                if (comp != null && comp.gameObject != null && comp.gameObject.scene.isLoaded) yield return comp;
-            }
-        }
-
-        private static JSONObject BuildSceneSummary()
-        {
-            var scenes = new JSONArray();
-            var active = SceneManager.GetActiveScene();
-            for (int i = 0; i < SceneManager.sceneCount; ++i)
-            {
-                var s = SceneManager.GetSceneAt(i);
-                if (s.isLoaded)
-                {
-                    var path = s.path;
-                    scenes.Add(String.IsNullOrEmpty(path) ? UnityCoreReflect.GetSceneName(s, path) : path);
-                }
-            }
-            return new JSONObject { ["activeScene"] = UnityCoreReflect.GetSceneName(active, active.path), ["loadedScenes"] = scenes };
-        }
-
-        private static object GetOrCreateTransparentMaterial(object originalObj)
-        {
-            if (_transparentMaterial != null) return _transparentMaterial;
-            var shader = Shader.Find("Hidden/Internal-Colored")
-                ?? Shader.Find("Sprites/Default")
-                ?? Shader.Find("UI/Default")
-                ?? Shader.Find("Unlit/Transparent")
-                ?? Shader.Find("Standard");
-            if (shader == null)
-            {
-                var orig = originalObj as Material;
-                if (orig != null) shader = orig.shader;
-            }
-            if (shader == null) return null;
-            var mat = new Material(shader);
-            mat.name = "UnityTools_Transparent";
-            mat.hideFlags = HideFlags.HideAndDontSave;
-            if (mat.HasProperty("_Color")) mat.SetColor("_Color", new Color(0f, 0f, 0f, 0f));
-            if (mat.HasProperty("_BaseColor")) mat.SetColor("_BaseColor", new Color(0f, 0f, 0f, 0f));
-            mat.renderQueue = 3000;
-            _transparentMaterial = mat;
-            return mat;
+            foreach (var item in FindLoadedComponents(graphic))
+                yield return item;
         }
 
         internal static IEnumerable<JSONNode> FindObjectsFrames(ObjectAccess objectAccess, JSONNode args)
@@ -350,26 +351,33 @@ namespace UnityTools
             var unsupported = new JSONArray();
             var clock = Stopwatch.StartNew();
 
+            var gameObjectType = UnityHostReflect.GameObjectType;
+            var unityObjectType = UnityHostReflect.UnityObjectType;
+            var componentType = UnityHostReflect.ComponentType;
+
             if (String.IsNullOrEmpty(query))
             {
-                var gameObjects = new List<GameObject>();
-                try { gameObjects.AddRange(UnityCoreReflect.FindObjectsOfTypeAll<GameObject>()); }
+                var gameObjects = new List<object>();
+                try { gameObjects.AddRange(UnityCoreReflect.FindObjectsOfTypeAll(gameObjectType)); }
                 catch (Exception error) { unsupported.Add(new JSONObject { ["type"] = "UnityEngine.GameObject", ["reason"] = error.Message }); }
+                var goTypeName = gameObjectType != null ? gameObjectType.AssemblyQualifiedName : "UnityEngine.GameObject";
                 foreach (var gameObject in gameObjects)
                 {
                     if (clock.ElapsedMilliseconds >= 4) { yield return FindResult(candidates, unsupported); clock.Reset(); clock.Start(); }
-                    if (gameObject == null || !gameObject.scene.isLoaded || (!String.IsNullOrEmpty(name) && gameObject.name.IndexOf(name, StringComparison.OrdinalIgnoreCase) < 0)) continue;
                     try
                     {
+                        if (!UnityHostReflect.IsGameObjectInLoadedScene(gameObject)) continue;
+                        var goName = UnityHostReflect.GetObjectName(gameObject) ?? "";
+                        if (!String.IsNullOrEmpty(name) && goName.IndexOf(name, StringComparison.OrdinalIgnoreCase) < 0) continue;
                         var row = new JSONObject();
                         row["objectId"] = objectAccess.Register(gameObject);
-                        row["type"] = typeof(GameObject).AssemblyQualifiedName;
-                        row["name"] = gameObject.name;
-                        row["scene"] = gameObject.scene.path;
-                        row["path"] = Hierarchy(gameObject);
+                        row["type"] = goTypeName;
+                        row["name"] = goName;
+                        row["scene"] = UnityHostReflect.GetScenePath(UnityHostReflect.GetGameObjectScene(gameObject));
+                        row["path"] = UnityHostReflect.GetHierarchyPath(gameObject);
                         candidates.Add(row);
                     }
-                    catch (Exception error) { unsupported.Add(new JSONObject { ["type"] = "UnityEngine.GameObject", ["reason"] = error.Message }); }
+                    catch (Exception error) { unsupported.Add(new JSONObject { ["type"] = "UnityEngine.GameObject", ["reason"] = SafeRuntimeReader.DescribeException(error) }); }
                 }
                 yield return FindResult(candidates, unsupported);
                 yield break;
@@ -382,50 +390,72 @@ namespace UnityTools
                 foreach (var type in types)
                 {
                     if (clock.ElapsedMilliseconds >= 4) { yield return FindResult(candidates, unsupported); clock.Reset(); clock.Start(); }
-                    var exact = String.Equals(type.FullName, query, StringComparison.Ordinal)
-                        || String.Equals(type.Name, query, StringComparison.Ordinal)
-                        || String.Equals(type.AssemblyQualifiedName, query, StringComparison.Ordinal);
-                    if (!exact) continue;
-                    if (typeof(UnityEngine.Object).IsAssignableFrom(type) && !typeof(GameObject).IsAssignableFrom(type))
+                    if (type == null) continue;
+                    bool exact;
+                    try
                     {
-                        var items = new List<UnityEngine.Object>();
+                        exact = String.Equals(type.FullName, query, StringComparison.Ordinal)
+                            || String.Equals(type.Name, query, StringComparison.Ordinal)
+                            || String.Equals(type.AssemblyQualifiedName, query, StringComparison.Ordinal);
+                    }
+                    catch { continue; }
+                    if (!exact) continue;
+                    var isUnityObj = SafeRuntimeReader.TryIsAssignableFrom(unityObjectType, type, null);
+                    var isGameObj = SafeRuntimeReader.TryIsAssignableFrom(gameObjectType, type, null);
+                    if (isUnityObj.Ok && isUnityObj.Value && (!isGameObj.Ok || !isGameObj.Value))
+                    {
+                        var items = new List<object>();
                         try
                         {
                             foreach (var raw in UnityCoreReflect.FindObjectsOfTypeAll(type))
                             {
-                                var item = raw as UnityEngine.Object;
-                                if (item != null) items.Add(item);
+                                if (UnityHostReflect.IsUnityObject(raw)) items.Add(raw);
                             }
                         }
-                        catch (Exception error) { unsupported.Add(new JSONObject { ["type"] = type.FullName, ["reason"] = error.Message }); }
+                        catch (Exception error) { unsupported.Add(new JSONObject { ["type"] = type.FullName, ["reason"] = SafeRuntimeReader.DescribeException(error) }); }
                         foreach (var item in items)
                         {
                             if (clock.ElapsedMilliseconds >= 4) { yield return FindResult(candidates, unsupported); clock.Reset(); clock.Start(); }
                             try
                             {
-                                var component = item as Component;
-                                if (component == null)
+                                if (!UnityHostReflect.IsComponent(item))
                                 {
-                                    if (item == null || item is GameObject || (!String.IsNullOrEmpty(name) && item.name.IndexOf(name, StringComparison.OrdinalIgnoreCase) < 0)) continue;
-                                    candidates.Add(new JSONObject { ["objectId"] = objectAccess.Register(item), ["type"] = item.GetType().AssemblyQualifiedName,
-                                        ["name"] = item.name, ["source"] = "asset" });
+                                    if (!IsAlive(item) || UnityHostReflect.IsGameObject(item)) continue;
+                                    var itemName = UnityHostReflect.GetObjectName(item) ?? "";
+                                    if (!String.IsNullOrEmpty(name) && itemName.IndexOf(name, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                                    candidates.Add(new JSONObject
+                                    {
+                                        ["objectId"] = objectAccess.Register(item),
+                                        ["type"] = item.GetType().AssemblyQualifiedName,
+                                        ["name"] = itemName,
+                                        ["source"] = "asset"
+                                    });
                                     continue;
                                 }
-                                if (component.gameObject == null || !component.gameObject.scene.isLoaded
-                                    || (!String.IsNullOrEmpty(name) && component.gameObject.name.IndexOf(name, StringComparison.OrdinalIgnoreCase) < 0)) continue;
+                                var go = UnityHostReflect.GetComponentGameObject(item);
+                                if (!UnityHostReflect.IsGameObjectInLoadedScene(go)) continue;
+                                var goName = UnityHostReflect.GetObjectName(go) ?? "";
+                                if (!String.IsNullOrEmpty(name) && goName.IndexOf(name, StringComparison.OrdinalIgnoreCase) < 0) continue;
                                 var row = new JSONObject();
                                 row["objectId"] = objectAccess.Register(item);
                                 row["type"] = type.AssemblyQualifiedName;
-                                row["name"] = component.gameObject.name;
-                                row["scene"] = component.gameObject.scene.path;
-                                row["path"] = Hierarchy(component.gameObject);
+                                row["name"] = goName;
+                                row["scene"] = UnityHostReflect.GetScenePath(UnityHostReflect.GetGameObjectScene(go));
+                                row["path"] = UnityHostReflect.GetHierarchyPath(go);
                                 candidates.Add(row);
                             }
-                            catch (Exception error) { unsupported.Add(new JSONObject { ["type"] = type.FullName, ["reason"] = error.Message }); }
+                            catch (Exception error) { unsupported.Add(new JSONObject { ["type"] = type.FullName, ["reason"] = SafeRuntimeReader.DescribeException(error) }); }
                         }
                     }
-                    if (IsGameType(type) && (!typeof(UnityEngine.Object).IsAssignableFrom(type)
-                        || !typeof(Component).IsAssignableFrom(type) && TypeSearch.Hints(type).Count > 0))
+                    var isComp = SafeRuntimeReader.TryIsAssignableFrom(componentType, type, null);
+                    bool includeStatic = false;
+                    try
+                    {
+                        includeStatic = IsGameType(type) && ((!isUnityObj.Ok || !isUnityObj.Value)
+                            || ((!isComp.Ok || !isComp.Value) && TypeSearch.Hints(type).Count > 0));
+                    }
+                    catch { includeStatic = false; }
+                    if (includeStatic)
                     {
                         try
                         {
@@ -437,7 +467,7 @@ namespace UnityTools
                             row["source"] = "static-type";
                             candidates.Add(row);
                         }
-                        catch (Exception error) { unsupported.Add(new JSONObject { ["type"] = type.FullName, ["reason"] = error.Message }); }
+                        catch (Exception error) { unsupported.Add(new JSONObject { ["type"] = type.FullName, ["reason"] = SafeRuntimeReader.DescribeException(error) }); }
                         if (clock.ElapsedMilliseconds >= 4) { yield return FindResult(candidates, unsupported); clock.Reset(); clock.Start(); }
                     }
                 }
@@ -456,28 +486,24 @@ namespace UnityTools
 
         internal static void SceneGraph(ObjectAccess objectAccess, object target, JSONObject result, int offset)
         {
-            var gameObject = target as GameObject;
-            if (gameObject == null) return;
+            if (!UnityHostReflect.IsGameObject(target) || !IsAlive(target)) return;
             var components = new JSONArray();
-            foreach (var component in gameObject.GetComponents<Component>())
-                if (component != null) components.Add(new JSONObject { ["objectId"] = objectAccess.Register(component), ["type"] = component.GetType().AssemblyQualifiedName, ["name"] = component.name });
+            foreach (var component in UnityHostReflect.GetGameObjectComponents(target, UnityHostReflect.ComponentType))
+                if (IsAlive(component))
+                    components.Add(new JSONObject { ["objectId"] = objectAccess.Register(component), ["type"] = component.GetType().AssemblyQualifiedName, ["name"] = UnityHostReflect.GetObjectName(component) ?? "" });
             var children = new JSONArray();
-            var transform = gameObject.transform;
-            for (var i = offset; i < transform.childCount && i < offset + TypeSearch.PageSize; ++i)
+            var transform = UnityHostReflect.GetGameObjectTransform(target);
+            int childCount = UnityHostReflect.GetTransformChildCount(transform);
+            for (var i = offset; i < childCount && i < offset + TypeSearch.PageSize; ++i)
             {
-                var child = transform.GetChild(i).gameObject;
-                children.Add(new JSONObject { ["objectId"] = objectAccess.Register(child), ["name"] = child.name });
+                var childTr = UnityHostReflect.GetTransformChild(transform, i);
+                var child = UnityHostReflect.GetTransformGameObject(childTr);
+                if (IsAlive(child))
+                    children.Add(new JSONObject { ["objectId"] = objectAccess.Register(child), ["name"] = UnityHostReflect.GetObjectName(child) ?? "" });
             }
             result["components"] = components;
             result["children"] = children;
-            result["childCount"] = transform.childCount;
-        }
-
-        private static string Hierarchy(GameObject gameObject)
-        {
-            var path = gameObject.name;
-            for (var parent = gameObject.transform.parent; parent != null; parent = parent.parent) path = parent.name + "/" + path;
-            return path;
+            result["childCount"] = childCount;
         }
 
         private static bool IsGameType(Type type)

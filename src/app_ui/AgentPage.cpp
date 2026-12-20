@@ -122,8 +122,18 @@ AgentPage::AgentPage(QWidget *parent) : QWidget(parent)
     });
     connect(&m_agent, &UnityAgentController::workEvent, this, [this](const QJsonObject &event) {
         const auto tool = event.value("tool").toString();
-        if (event.value("phase").toString() == "start") m_agentLog->startTool(tool, event.value("arguments").toObject(), event);
-        else m_agentLog->endTool(tool, event.value("state").toString(), event.value("error").toString());
+        if (event.value("phase").toString() == "start") {
+            m_agentLog->startTool(tool, event.value("arguments").toObject(), event);
+            LogManager::instance().addLog(QStringLiteral("[Agent] tool start: %1").arg(tool.toHtmlEscaped()));
+        } else {
+            const auto state = event.value("state").toString();
+            const auto error = event.value("error").toString();
+            m_agentLog->endTool(tool, state, error);
+            QString line = QStringLiteral("[Agent] tool end: %1 state=%2").arg(tool.toHtmlEscaped(), state.toHtmlEscaped());
+            if (!error.isEmpty())
+                line += QStringLiteral(" error=%1").arg(error.toHtmlEscaped());
+            LogManager::instance().addLog(line);
+        }
     });
     updateLanguage(agt::uikit::I18nManager::instance().language());
 }

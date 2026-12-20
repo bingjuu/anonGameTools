@@ -27,19 +27,23 @@ BridgeRpcEnvelope BridgeRpcEnvelope::fromJson(const QJsonObject &obj,
         env.error = env.result.value(QStringLiteral("error")).toString();
     }
 
-    if (obj.contains(QStringLiteral("ok")) && obj.value(QStringLiteral("ok")).isBool()) {
-        env.ok = obj.value(QStringLiteral("ok")).toBool();
-    } else {
-        const bool badState = (env.state == QLatin1String("not-executed")
-                               || env.state == QLatin1String("error")
-                               || env.state == QLatin1String("failed")
-                               || env.state == QLatin1String("cancelled")
-                               || env.state == QLatin1String("unknown"));
-        env.ok = env.error.isEmpty() && !badState && (!env.state.isEmpty() || obj.contains(QStringLiteral("result")));
-    }
+    const bool badState = (env.state == QLatin1String("not-executed")
+                           || env.state == QLatin1String("faulted")
+                           || env.state == QLatin1String("error")
+                           || env.state == QLatin1String("failed")
+                           || env.state == QLatin1String("cancelled")
+                           || env.state == QLatin1String("unknown")
+                           || env.state == QLatin1String("executed-unverified"));
+    const bool wireOk = (obj.contains(QStringLiteral("ok")) && obj.value(QStringLiteral("ok")).isBool())
+                            ? obj.value(QStringLiteral("ok")).toBool()
+                            : (!env.state.isEmpty() || obj.contains(QStringLiteral("result")));
+    env.ok = wireOk && env.error.isEmpty() && !badState;
 
     if (env.state.isEmpty()) {
         env.state = env.ok ? QStringLiteral("completed") : QStringLiteral("error");
+    }
+    if (!env.ok && env.error.isEmpty()) {
+        env.error = env.state.isEmpty() ? QStringLiteral("bridge-fault") : env.state;
     }
     return env;
 }

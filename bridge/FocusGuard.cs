@@ -30,6 +30,7 @@ namespace UnityTools
         public static List<MethodInfo> Targets(IEnumerable<Assembly> assemblies, Type behaviour)
         {
             var result = new List<MethodInfo>();
+            if (assemblies == null || behaviour == null) return result;
             foreach (var assembly in assemblies)
             {
                 if (TypeSearch.Excluded(assembly.GetName().Name ?? "")) continue;

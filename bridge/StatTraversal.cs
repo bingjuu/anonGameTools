@@ -22,40 +22,49 @@ namespace UnityTools
             _staticMemberCache.Clear();
         }
 
-        internal List<MemberInfo> GetFieldMembers(Type type, bool staticOnly, StatHost host)
+        internal List<MemberInfo> GetFieldMembers(Type type, bool staticOnly, StatHost host, ScanDiagnostics diag = null)
         {
+            if (type == null) return new List<MemberInfo>();
             var cache = staticOnly ? _staticMemberCache : _instanceMemberCache;
             List<MemberInfo> cached;
             if (cache.TryGetValue(type, out cached)) return cached;
 
             var list = new List<MemberInfo>();
-            var all = TypeSearch.CollectHierarchyMembers(type, staticOnly);
+            var all = TypeSearch.CollectHierarchyMembers(type, staticOnly, diag);
             for (int i = 0; i < all.Count; ++i)
             {
                 var m = all[i];
-                if (host.IsField != null && !host.IsField(m)) continue;
-                var f = m as FieldInfo;
-                var p = m as PropertyInfo;
-                if (f == null && p == null) continue;
-                if (staticOnly)
+                if (m == null) continue;
+                try
                 {
-                    if (f != null && !f.IsStatic) continue;
-                    if (p != null)
+                    if (host != null && host.IsField != null && !host.IsField(m)) continue;
+                    var f = m as FieldInfo;
+                    var p = m as PropertyInfo;
+                    if (f == null && p == null) continue;
+                    if (staticOnly)
                     {
-                        var getter = p.GetGetMethod(true);
-                        if (getter == null || !getter.IsStatic) continue;
+                        if (f != null && !f.IsStatic) continue;
+                        if (p != null)
+                        {
+                            var getter = p.GetGetMethod(true);
+                            if (getter == null || !getter.IsStatic) continue;
+                        }
                     }
+                    else
+                    {
+                        if (f != null && f.IsStatic) continue;
+                        if (p != null)
+                        {
+                            var getter = p.GetGetMethod(true);
+                            if (getter == null || getter.IsStatic) continue;
+                        }
+                    }
+                    list.Add(m);
                 }
-                else
+                catch (Exception error)
                 {
-                    if (f != null && f.IsStatic) continue;
-                    if (p != null)
-                    {
-                        var getter = p.GetGetMethod(true);
-                        if (getter == null || getter.IsStatic) continue;
-                    }
+                    if (diag != null) diag.RecordMemberFault(error, m.Name);
                 }
-                list.Add(m);
             }
             cache[type] = list;
             return list;
@@ -69,9 +78,11 @@ namespace UnityTools
             HashSet<object> seenRoots,
             List<StatHitRecord> hits,
             Func<bool> checkDeadline,
-            ref bool truncated)
+            ref bool truncated,
+            ScanDiagnostics diag = null)
         {
             if (truncated || checkDeadline()) { truncated = true; return; }
+            if (raw == null) return;
             object root;
             try
             {
@@ -79,18 +90,34 @@ namespace UnityTools
                 if (root == null) return;
                 if (!(root is Type) && !host.IsAlive(root)) return;
             }
-            catch { return; }
+            catch (Exception error)
+            {
+                if (diag != null) diag.RecordRootFault(error, source);
+                return;
+            }
 
-            var rootType = root as Type ?? root.GetType();
-            if (rootType.IsEnum || !StatDecoder.IsGameType(rootType)) return;
+            Type rootType;
+            bool isEnum;
+            try
+            {
+                rootType = root as Type ?? root.GetType();
+                isEnum = rootType.IsEnum;
+            }
+            catch (Exception error)
+            {
+                if (diag != null) diag.RecordRootFault(error, source);
+                return;
+            }
+
+            if (isEnum || !StatDecoder.IsGameType(rootType, diag)) return;
             var rootKey = StatDecoder.IdentityOf(root, host);
-            if (!seenRoots.Add(rootKey)) return;
+            if (rootKey == null || !seenRoots.Add(rootKey)) return;
 
             var visited = new HashSet<object>(StatObjectIdentityComparer.Instance);
             if (!(root is Type) && !rootType.IsValueType) visited.Add(rootKey);
             int nodeBudget = MaxNodesPerRoot;
             var path = new List<StatPathStep>(4);
-            ScanObject(root, source, root, root is Type, path, 0, true, spec, host, visited, ref nodeBudget, hits, checkDeadline, ref truncated);
+            ScanObject(root, source, root, root is Type, path, 0, true, spec, host, visited, ref nodeBudget, hits, checkDeadline, ref truncated, diag);
         }
 
         private void ScanObject(
@@ -107,16 +134,28 @@ namespace UnityTools
             ref int nodeBudget,
             List<StatHitRecord> hits,
             Func<bool> checkDeadline,
-            ref bool truncated)
+            ref bool truncated,
+            ScanDiagnostics diag)
         {
             if (truncated || nodeBudget <= 0 || current == null) return;
             if (checkDeadline()) { truncated = true; return; }
             --nodeBudget;
 
-            var currentType = isStaticTarget ? (Type)current : current.GetType();
-            if (currentType.IsEnum) return;
+            Type currentType;
+            bool isEnum;
+            try
+            {
+                currentType = isStaticTarget ? (Type)current : current.GetType();
+                isEnum = currentType.IsEnum;
+            }
+            catch (Exception error)
+            {
+                if (diag != null) diag.RecordTypeFault(error, source);
+                return;
+            }
+            if (isEnum) return;
 
-            var members = GetFieldMembers(currentType, isStaticTarget, host);
+            var members = GetFieldMembers(currentType, isStaticTarget, host, diag);
             var instanceOwner = isStaticTarget ? null : current;
 
             for (int i = 0; i < members.Count && nodeBudget > 0 && !truncated; ++i)
@@ -125,20 +164,35 @@ namespace UnityTools
                 var member = members[i];
                 var memberName = member.Name ?? "";
                 if (StatDecoder.ShouldSkipMemberName(memberName)) continue;
-                if (member.DeclaringType != null && !StatDecoder.IsGameType(member.DeclaringType) && !currentType.IsValueType) continue;
 
-                var declaredType = StatDecoder.MemberType(member);
+                Type declaringType = null;
+                try { declaringType = member.DeclaringType; }
+                catch (Exception error) { if (diag != null) diag.RecordMemberFault(error, memberName); continue; }
+                if (declaringType != null && !StatDecoder.IsGameType(declaringType, diag) && !currentType.IsValueType) continue;
+
+                var declaredRes = SafeRuntimeReader.TryGetMemberType(member, diag);
+                if (!declaredRes.Ok) continue;
+                var declaredType = declaredRes.Value;
                 if (declaredType == null || declaredType.IsPointer || declaredType.IsByRef || declaredType == typeof(IntPtr) || declaredType == typeof(UIntPtr)) continue;
-                if (typeof(Delegate).IsAssignableFrom(declaredType) || typeof(MemberInfo).IsAssignableFrom(declaredType) || typeof(Assembly).IsAssignableFrom(declaredType)) continue;
 
-                bool memberWritable = StatDecoder.IsMemberWritable(member) && parentChainWritable;
+                var isDel = SafeRuntimeReader.TryIsAssignableFrom(typeof(Delegate), declaredType, diag);
+                var isMem = SafeRuntimeReader.TryIsAssignableFrom(typeof(MemberInfo), declaredType, diag);
+                var isAsm = SafeRuntimeReader.TryIsAssignableFrom(typeof(Assembly), declaredType, diag);
+                if (!isDel.Ok || isDel.Value || !isMem.Ok || isMem.Value || !isAsm.Ok || isAsm.Value) continue;
+
+                var writableRes = SafeRuntimeReader.TryIsMemberWritable(member, diag);
+                bool memberWritable = writableRes.Ok && writableRes.Value && parentChainWritable;
                 object rawVal;
                 try
                 {
                     if (host.TryReadMember == null || !host.TryReadMember(current, member, out rawVal))
                         rawVal = StatDecoder.ReadMember(member, instanceOwner);
                 }
-                catch { continue; }
+                catch (Exception error)
+                {
+                    if (diag != null) diag.RecordMemberFault(error, memberName);
+                    continue;
+                }
 
                 string nativeMemberName = null;
                 if (host.NativeMemberName != null)
@@ -150,7 +204,11 @@ namespace UnityTools
                 path.Add(StatPathStep.ForMember(member, nativeMemberName));
                 try
                 {
-                    InspectValue(root, source, current, memberName, rawVal, declaredType, path, depth + 1, memberWritable, spec, host, visited, ref nodeBudget, hits, checkDeadline, ref truncated);
+                    InspectValue(root, source, current, memberName, rawVal, declaredType, path, depth + 1, memberWritable, spec, host, visited, ref nodeBudget, hits, checkDeadline, ref truncated, diag);
+                }
+                catch (Exception error)
+                {
+                    if (diag != null) diag.RecordMemberFault(error, memberName);
                 }
                 finally
                 {
@@ -175,14 +233,15 @@ namespace UnityTools
             ref int nodeBudget,
             List<StatHitRecord> hits,
             Func<bool> checkDeadline,
-            ref bool truncated)
+            ref bool truncated,
+            ScanDiagnostics diag)
         {
             if (truncated || rawVal == null) return;
 
             object decoded;
             Type decodedType;
             string obscuredLabel;
-            if (StatDecoder.TryDecodeObscured(rawVal, out decoded, out decodedType, out obscuredLabel))
+            if (StatDecoder.TryDecodeObscured(rawVal, out decoded, out decodedType, out obscuredLabel, diag))
             {
                 StatScorer.EvaluateCandidate(root, source, parentObj, parentExcludeKey, path, decoded, decodedType,
                     writable: false, isObscured: true, obscuredLabel: obscuredLabel, unwrappedLabel: null, spec: spec, hits: hits);
@@ -204,10 +263,14 @@ namespace UnityTools
                 val = host.Project(rawVal);
                 if (val == null || !host.IsAlive(val)) return;
             }
-            catch { return; }
+            catch (Exception error)
+            {
+                if (diag != null) diag.RecordMemberFault(error, parentExcludeKey);
+                return;
+            }
 
             actualType = val.GetType();
-            if (StatDecoder.IsUnityObjectType(actualType)) return;
+            if (StatDecoder.IsUnityObjectType(actualType, diag)) return;
 
             object nullableInner;
             Type nullableInnerType;
@@ -218,7 +281,7 @@ namespace UnityTools
                 object obsDecoded;
                 Type obsType;
                 string obsLabel;
-                if (StatDecoder.TryDecodeObscured(nullableInner, out obsDecoded, out obsType, out obsLabel))
+                if (StatDecoder.TryDecodeObscured(nullableInner, out obsDecoded, out obsType, out obsLabel, diag))
                 {
                     StatScorer.EvaluateCandidate(root, source, parentObj, parentExcludeKey, path, obsDecoded, obsType,
                         writable: false, isObscured: true, obscuredLabel: obsLabel, unwrappedLabel: null, spec: spec, hits: hits);
@@ -237,18 +300,19 @@ namespace UnityTools
             MemberInfo innerMember;
             object innerVal;
             string wrapperLabel;
-            if (StatDecoder.TryUnwrapWrapper(val, host, this, out innerMember, out innerVal, out wrapperLabel))
+            if (StatDecoder.TryUnwrapWrapper(val, host, this, out innerMember, out innerVal, out wrapperLabel, diag))
             {
                 if (innerVal != null)
                 {
                     path.Add(StatPathStep.ForMember(innerMember));
                     try
                     {
-                        var innerWritable = StatDecoder.IsMemberWritable(innerMember) && (!actualType.IsValueType || leafWritable);
+                        var innerWritableRes = SafeRuntimeReader.TryIsMemberWritable(innerMember, diag);
+                        var innerWritable = innerWritableRes.Ok && innerWritableRes.Value && (!actualType.IsValueType || leafWritable);
                         object obsDecoded;
                         Type obsType;
                         string obsLabel;
-                        if (StatDecoder.TryDecodeObscured(innerVal, out obsDecoded, out obsType, out obsLabel))
+                        if (StatDecoder.TryDecodeObscured(innerVal, out obsDecoded, out obsType, out obsLabel, diag))
                         {
                             StatScorer.EvaluateCandidate(root, source, parentObj, parentExcludeKey, path, obsDecoded, obsType,
                                 writable: false, isObscured: true, obscuredLabel: obsLabel, unwrappedLabel: wrapperLabel, spec: spec, hits: hits);
@@ -274,22 +338,22 @@ namespace UnityTools
 
             if (!actualType.IsValueType && !visited.Add(StatDecoder.IdentityOf(val, host))) return;
 
-            if (StatDecoder.IsDictionary(val, actualType) || (declaredType != null && StatDecoder.IsDictionary(val, declaredType)))
+            if (StatDecoder.IsDictionary(val, actualType, diag) || (declaredType != null && StatDecoder.IsDictionary(val, declaredType, diag)))
             {
-                ScanDictionary(root, source, val, path, depth, spec, host, visited, ref nodeBudget, hits, checkDeadline, ref truncated);
+                ScanDictionary(root, source, val, path, depth, spec, host, visited, ref nodeBudget, hits, checkDeadline, ref truncated, diag);
                 return;
             }
 
-            if (StatDecoder.IsTraversableList(val, actualType) || (declaredType != null && StatDecoder.IsTraversableList(val, declaredType)))
+            if (StatDecoder.IsTraversableList(val, actualType, diag) || (declaredType != null && StatDecoder.IsTraversableList(val, declaredType, diag)))
             {
-                ScanList(root, source, val, path, depth, spec, host, visited, ref nodeBudget, hits, checkDeadline, ref truncated);
+                ScanList(root, source, val, path, depth, spec, host, visited, ref nodeBudget, hits, checkDeadline, ref truncated, diag);
                 return;
             }
 
-            if (StatDecoder.IsGameType(actualType))
+            if (StatDecoder.IsGameType(actualType, diag))
             {
                 bool chainWritable = !actualType.IsValueType || leafWritable;
-                ScanObject(root, source, val, false, path, depth, chainWritable, spec, host, visited, ref nodeBudget, hits, checkDeadline, ref truncated);
+                ScanObject(root, source, val, false, path, depth, chainWritable, spec, host, visited, ref nodeBudget, hits, checkDeadline, ref truncated, diag);
             }
         }
 
@@ -305,24 +369,31 @@ namespace UnityTools
             ref int nodeBudget,
             List<StatHitRecord> hits,
             Func<bool> checkDeadline,
-            ref bool truncated)
+            ref bool truncated,
+            ScanDiagnostics diag)
         {
             var idict = dictObj as IDictionary;
             if (idict != null)
             {
-                bool writable = !idict.IsReadOnly;
-                int seen = 0;
-                foreach (DictionaryEntry entry in idict)
+                bool isReadOnly;
+                var entriesRes = SafeRuntimeReader.TryReadDictionaryEntries(idict, MaxDictEntriesPerNode, diag, out isReadOnly);
+                if (!entriesRes.Ok || entriesRes.Value == null) return;
+                bool writable = !isReadOnly;
+                var entries = entriesRes.Value;
+                for (int i = 0; i < entries.Count && nodeBudget > 0 && !truncated; ++i)
                 {
-                    if (truncated || ++seen > MaxDictEntriesPerNode || nodeBudget <= 0) break;
                     if (checkDeadline()) { truncated = true; break; }
+                    var entry = entries[i];
                     if (entry.Key == null || entry.Value == null) continue;
-                    var keyText = Convert.ToString(entry.Key, CultureInfo.InvariantCulture) ?? "";
+                    string keyText;
+                    try { keyText = Convert.ToString(entry.Key, CultureInfo.InvariantCulture) ?? ""; }
+                    catch (Exception error) { if (diag != null) diag.RecordEntryFault(error, "IDictionary.Key.ToString"); continue; }
                     path.Add(StatPathStep.ForKey(entry.Key, keyText));
                     try
                     {
-                        InspectValue(root, source, dictObj, keyText, entry.Value, entry.Value.GetType(), path, depth + 1, writable, spec, host, visited, ref nodeBudget, hits, checkDeadline, ref truncated);
+                        InspectValue(root, source, dictObj, keyText, entry.Value, entry.Value.GetType(), path, depth + 1, writable, spec, host, visited, ref nodeBudget, hits, checkDeadline, ref truncated, diag);
                     }
+                    catch (Exception error) { if (diag != null) diag.RecordEntryFault(error, keyText); }
                     finally
                     {
                         path.RemoveAt(path.Count - 1);
@@ -333,22 +404,27 @@ namespace UnityTools
 
             if (host.TryReadDictionary != null)
             {
-                var nativeEntries = host.TryReadDictionary(dictObj, MaxDictEntriesPerNode);
+                var nativeRes = SafeRuntimeReader.TryRead(() => host.TryReadDictionary(dictObj, MaxDictEntriesPerNode), diag, "entry", "TryReadDictionary");
+                var nativeEntries = nativeRes.Ok ? nativeRes.Value : null;
                 if (nativeEntries != null)
                 {
-                    var indexer = StatDecoder.FindIndexer(dictObj.GetType());
-                    bool writable = indexer != null && indexer.CanWrite;
+                    var indexer = StatDecoder.FindIndexer(dictObj.GetType(), diag);
+                    var canWriteRes = SafeRuntimeReader.TryIsMemberWritable(indexer, diag);
+                    bool writable = canWriteRes.Ok && canWriteRes.Value;
                     for (int i = 0; i < nativeEntries.Count && nodeBudget > 0 && !truncated; ++i)
                     {
                         if (checkDeadline()) { truncated = true; break; }
                         var kv = nativeEntries[i];
                         if (kv.Key == null || kv.Value == null) continue;
-                        var keyText = Convert.ToString(kv.Key, CultureInfo.InvariantCulture) ?? "";
+                        string keyText;
+                        try { keyText = Convert.ToString(kv.Key, CultureInfo.InvariantCulture) ?? ""; }
+                        catch (Exception error) { if (diag != null) diag.RecordEntryFault(error, "NativeDict.Key.ToString"); continue; }
                         path.Add(StatPathStep.ForKey(kv.Key, keyText));
                         try
                         {
-                            InspectValue(root, source, dictObj, keyText, kv.Value, kv.Value.GetType(), path, depth + 1, writable, spec, host, visited, ref nodeBudget, hits, checkDeadline, ref truncated);
+                            InspectValue(root, source, dictObj, keyText, kv.Value, kv.Value.GetType(), path, depth + 1, writable, spec, host, visited, ref nodeBudget, hits, checkDeadline, ref truncated, diag);
                         }
+                        catch (Exception error) { if (diag != null) diag.RecordEntryFault(error, keyText); }
                         finally
                         {
                             path.RemoveAt(path.Count - 1);
@@ -362,34 +438,41 @@ namespace UnityTools
             {
                 var type = dictObj.GetType();
                 var keysProp = type.GetProperty("Keys", BindingFlags.Instance | BindingFlags.Public);
-                var indexer = StatDecoder.FindIndexer(type);
+                var indexer = StatDecoder.FindIndexer(type, diag);
                 if (keysProp == null || indexer == null) return;
                 var keys = keysProp.GetValue(dictObj, null);
                 if (keys == null) return;
-                bool writable = indexer.CanWrite;
+                var canWriteRes = SafeRuntimeReader.TryIsMemberWritable(indexer, diag);
+                bool writable = canWriteRes.Ok && canWriteRes.Value;
                 int seen = 0;
-                foreach (var key in StatDecoder.EnumerateDynamic(keys))
+                foreach (var key in StatDecoder.EnumerateDynamic(keys, diag))
                 {
                     if (truncated || ++seen > MaxDictEntriesPerNode || nodeBudget <= 0) break;
                     if (checkDeadline()) { truncated = true; break; }
                     if (key == null) continue;
                     object val;
                     try { val = indexer.GetValue(dictObj, new[] { key }); }
-                    catch { continue; }
+                    catch (Exception error) { if (diag != null) diag.RecordEntryFault(error, "DictIndexer"); continue; }
                     if (val == null) continue;
-                    var keyText = Convert.ToString(key, CultureInfo.InvariantCulture) ?? "";
+                    string keyText;
+                    try { keyText = Convert.ToString(key, CultureInfo.InvariantCulture) ?? ""; }
+                    catch (Exception error) { if (diag != null) diag.RecordEntryFault(error, "DictKey.ToString"); continue; }
                     path.Add(StatPathStep.ForKey(key, keyText));
                     try
                     {
-                        InspectValue(root, source, dictObj, keyText, val, val.GetType(), path, depth + 1, writable, spec, host, visited, ref nodeBudget, hits, checkDeadline, ref truncated);
+                        InspectValue(root, source, dictObj, keyText, val, val.GetType(), path, depth + 1, writable, spec, host, visited, ref nodeBudget, hits, checkDeadline, ref truncated, diag);
                     }
+                    catch (Exception error) { if (diag != null) diag.RecordEntryFault(error, keyText); }
                     finally
                     {
                         path.RemoveAt(path.Count - 1);
                     }
                 }
             }
-            catch { }
+            catch (Exception error)
+            {
+                if (diag != null) diag.RecordEntryFault(error, "ScanDictionary");
+            }
         }
 
         private void ScanList(
@@ -404,15 +487,18 @@ namespace UnityTools
             ref int nodeBudget,
             List<StatHitRecord> hits,
             Func<bool> checkDeadline,
-            ref bool truncated)
+            ref bool truncated,
+            ScanDiagnostics diag)
         {
             var ilist = listObj as IList;
             if (ilist == null && host.TryReadList != null)
             {
-                var nativeItems = host.TryReadList(listObj, MaxListEntriesPerNode);
+                var nativeRes = SafeRuntimeReader.TryRead(() => host.TryReadList(listObj, MaxListEntriesPerNode), diag, "entry", "TryReadList");
+                var nativeItems = nativeRes.Ok ? nativeRes.Value : null;
                 if (nativeItems == null) return;
-                var indexer = StatDecoder.FindIndexer(listObj.GetType());
-                bool nativeWritable = indexer != null && indexer.CanWrite;
+                var indexer = StatDecoder.FindIndexer(listObj.GetType(), diag);
+                var canWriteRes = SafeRuntimeReader.TryIsMemberWritable(indexer, diag);
+                bool nativeWritable = canWriteRes.Ok && canWriteRes.Value;
                 for (int i = 0; i < nativeItems.Count && nodeBudget > 0 && !truncated; ++i)
                 {
                     if (checkDeadline()) { truncated = true; break; }
@@ -423,8 +509,9 @@ namespace UnityTools
                     path.Add(StatPathStep.ForIndex(i));
                     try
                     {
-                        InspectValue(root, source, listObj, i.ToString(CultureInfo.InvariantCulture), elem, elemType, path, depth + 1, nativeWritable, spec, host, visited, ref nodeBudget, hits, checkDeadline, ref truncated);
+                        InspectValue(root, source, listObj, i.ToString(CultureInfo.InvariantCulture), elem, elemType, path, depth + 1, nativeWritable, spec, host, visited, ref nodeBudget, hits, checkDeadline, ref truncated, diag);
                     }
+                    catch (Exception error) { if (diag != null) diag.RecordEntryFault(error, "NativeList[" + i + "]"); }
                     finally
                     {
                         path.RemoveAt(path.Count - 1);
@@ -433,22 +520,25 @@ namespace UnityTools
                 return;
             }
             if (ilist == null) return;
-            bool writable = !ilist.IsReadOnly;
-            int count = Math.Min(ilist.Count, MaxListEntriesPerNode);
+            var roCheck = SafeRuntimeReader.TryCheckBool(() => ilist.IsReadOnly, diag, "entry", "IList.IsReadOnly");
+            bool writable = roCheck.Ok && !roCheck.Value;
+            var countRes = SafeRuntimeReader.TryReadListCount(ilist, diag);
+            if (!countRes.Ok || countRes.Value <= 0) return;
+            int count = Math.Min(countRes.Value, MaxListEntriesPerNode);
             for (int i = 0; i < count && nodeBudget > 0 && !truncated; ++i)
             {
                 if (checkDeadline()) { truncated = true; break; }
-                object elem;
-                try { elem = ilist[i]; }
-                catch { continue; }
-                if (elem == null) continue;
+                var elemRes = SafeRuntimeReader.TryReadListItem(ilist, i, diag);
+                if (!elemRes.Ok || elemRes.Value == null) continue;
+                var elem = elemRes.Value;
                 var elemType = elem.GetType();
                 if (StatDecoder.IsPlainScalar(elemType) && !spec.HasCurrentValue && !StatDecoder.PathMatchesAnyKeyword(path, spec)) continue;
                 path.Add(StatPathStep.ForIndex(i));
                 try
                 {
-                    InspectValue(root, source, listObj, i.ToString(CultureInfo.InvariantCulture), elem, elemType, path, depth + 1, writable, spec, host, visited, ref nodeBudget, hits, checkDeadline, ref truncated);
+                    InspectValue(root, source, listObj, i.ToString(CultureInfo.InvariantCulture), elem, elemType, path, depth + 1, writable, spec, host, visited, ref nodeBudget, hits, checkDeadline, ref truncated, diag);
                 }
+                catch (Exception error) { if (diag != null) diag.RecordEntryFault(error, "IList[" + i + "]"); }
                 finally
                 {
                     path.RemoveAt(path.Count - 1);
@@ -456,13 +546,17 @@ namespace UnityTools
             }
         }
 
-        internal void RecheckHit(StatHitRecord prev, StatQuerySpec spec, StatHost host, List<StatHitRecord> hits)
+        internal void RecheckHit(StatHitRecord prev, StatQuerySpec spec, StatHost host, List<StatHitRecord> hits, ScanDiagnostics diag = null)
         {
             try
             {
                 var root = prev.Root;
                 if (root == null) return;
-                if (!(root is Type) && !host.IsAlive(root)) return;
+                if (!(root is Type))
+                {
+                    var aliveRes = SafeRuntimeReader.TryCheckBool(() => host.IsAlive(root), diag, "root", "RecheckHit.IsAlive");
+                    if (!aliveRes.Ok || !aliveRes.Value) return;
+                }
 
                 object current = root;
                 object parentObj = root;
@@ -476,7 +570,7 @@ namespace UnityTools
                         parentObj = current;
                         parentExcludeKey = step.MatchName;
                     }
-                    current = StepGet(current, step, host);
+                    current = StepGet(current, step, host, diag);
                     if (current == null) return;
                     if (i < prev.Path.Count - 1)
                     {
@@ -507,7 +601,7 @@ namespace UnityTools
                     object decoded;
                     Type decType;
                     string label;
-                    if (!StatDecoder.TryDecodeObscured(value, out decoded, out decType, out label)) return;
+                    if (!StatDecoder.TryDecodeObscured(value, out decoded, out decType, out label, diag)) return;
                     value = decoded;
                     valueType = decType;
                 }
@@ -515,11 +609,33 @@ namespace UnityTools
                 StatScorer.EvaluateCandidate(prev.Root, prev.Source, parentObj, parentExcludeKey, prev.Path, value, valueType,
                     prev.Writable, prev.IsObscured, prev.ObscuredLabel, prev.UnwrappedLabel, spec, hits, isNarrowRecheck: true);
             }
-            catch { }
+            catch (Exception error)
+            {
+                if (diag != null) diag.RecordRootFault(error, "RecheckHit");
+            }
         }
 
-        private static object StepGet(object parent, StatPathStep step, StatHost host)
+        private static object StepGet(object parent, StatPathStep step, StatHost host, ScanDiagnostics diag)
         {
+            if (step.Member == null && !String.IsNullOrEmpty(step.MemberName) && parent != null)
+            {
+                var pType = parent as Type ?? parent.GetType();
+                const BindingFlags flags = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+                for (var cur = pType; cur != null; )
+                {
+                    var fieldRes = SafeRuntimeReader.TryRead(() => cur.GetField(step.MemberName, flags), diag, "type", step.MemberName);
+                    if (fieldRes.Ok && fieldRes.Value != null) { step.Member = fieldRes.Value; break; }
+                    var propRes = SafeRuntimeReader.TryRead(() => cur.GetProperty(step.MemberName, flags), diag, "type", step.MemberName);
+                    if (propRes.Ok && propRes.Value != null)
+                    {
+                        var idxLen = SafeRuntimeReader.TryGetIndexParametersLength(propRes.Value, diag);
+                        if (idxLen.Ok && idxLen.Value == 0) { step.Member = propRes.Value; break; }
+                    }
+                    var baseRes = SafeRuntimeReader.TryGetBaseType(cur, diag);
+                    if (!baseRes.Ok) break;
+                    cur = baseRes.Value;
+                }
+            }
             if (step.Member != null)
             {
                 object nativeVal;
@@ -546,13 +662,21 @@ namespace UnityTools
                         return null;
                     }
                 }
-                var indexer = StatDecoder.FindIndexer(parent.GetType());
+                var indexer = StatDecoder.FindIndexer(parent.GetType(), diag);
                 return indexer == null ? null : indexer.GetValue(parent, new[] { step.DictKey });
             }
             if (step.IsIndex)
             {
                 var ilist = parent as IList;
-                if (ilist != null && step.Index >= 0 && step.Index < ilist.Count) return ilist[step.Index];
+                if (ilist != null)
+                {
+                    var countRes = SafeRuntimeReader.TryReadListCount(ilist, diag);
+                    if (countRes.Ok && step.Index >= 0 && step.Index < countRes.Value)
+                    {
+                        var itemRes = SafeRuntimeReader.TryReadListItem(ilist, step.Index, diag);
+                        return itemRes.Ok ? itemRes.Value : null;
+                    }
+                }
                 if (host != null && host.TryReadList != null && step.Index >= 0)
                 {
                     var nativeItems = host.TryReadList(parent, step.Index + 1);

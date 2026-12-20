@@ -6,6 +6,7 @@
 #include <QCheckBox>
 #include <QLineEdit>
 #include <QPointer>
+#include <QProcessEnvironment>
 #include <QFutureWatcher>
 #include <QLabel>
 #include <functional>
@@ -119,6 +120,7 @@ private:
     void updateSavePanel(const QString &exePath);   // 选择后异步扫描存档位置
     void renderSavePanel(const QStringList &dirs);  // 回填扫描结果（UI 线程）
     void rebuildSavePanelFromCache();               // 仅按 m_saveDirs 缓存原地重译存档列表（0 磁盘 I/O）
+    QProcessEnvironment buildUnityLaunchEnvironment() const;
     bool startGameProcess(const QString &program, const QString &workDir, qint64 *pid);
     void checkBridgeHandshake();
     void trackPlayingSession();

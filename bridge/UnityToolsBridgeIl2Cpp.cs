@@ -1,18 +1,12 @@
 using System;
 using System.Collections.Concurrent;
-using System.IO;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Reflection;
-using System.Text;
 using BepInEx;
 using BepInEx.Logging;
 using BepInEx.Unity.IL2CPP;
-using Il2CppInterop.Runtime;
 using Il2CppInterop.Runtime.InteropTypes;
 using SimpleJSON;
-using UnityEngine;
-using UnityEngine.SceneManagement;
 
 namespace UnityTools
 {
@@ -36,12 +30,11 @@ namespace UnityTools
         private static WorldHost worldHost;
         private static ProgressionHost progressionHost;
         private static CommonRouteDeps commonRoutes;
-        private static Material transparentMaterial;
-        private static readonly Func<float> GetTimeScale = () => Time.timeScale;
+        private static readonly Func<float> GetTimeScale = () => UnityHostReflect.GetTimeScale(1f);
         private static readonly Func<float> GetFixedDelta = () => UnityCoreReflect.GetFixedDeltaTime(0.02f);
-        private static readonly Action<float, float> WriteTime = (ts, fd) => { Time.timeScale = ts; UnityCoreReflect.TrySetFixedDeltaTime(fd); };
+        private static readonly Action<float, float> WriteTime = (ts, fd) => { UnityHostReflect.TrySetTimeScale(ts); UnityCoreReflect.TrySetFixedDeltaTime(fd); };
         internal static readonly Action ApplySpeedAction = ApplySpeed;
-        internal static readonly Action TickDemosaicAction = () => SafeRendererDemosaic.Tick(Time.realtimeSinceStartup);
+        internal static readonly Action TickDemosaicAction = () => SafeRendererDemosaic.Tick(UnityHostReflect.GetRealtimeSinceStartup(0f));
 
         internal static void ApplySpeed()
         {
@@ -59,19 +52,16 @@ namespace UnityTools
         public override void Load()
         {
             NullableValue.NativeBoxedUnwrapper = Il2CppNativeRuntime.TryUnwrapBoxedNullable;
-            SceneLoadedShim.InstallSceneLoadedUnstripShim(typeof(SceneManager), Log.LogInfo, Log.LogWarning);
-            if (TranslationState.HasXuat())
-            {
-                FontFallback.ShouldAttach = () => TranslationState.HasXuat() && (TranslationGate.IsOpen || TranslationSuppressor.AllowCachedApply);
-                FontFallback.Install(Log.LogInfo);
-            }
+            SceneLoadedShim.InstallSceneLoadedUnstripShim(UnityHostReflect.SceneManagerType, Log.LogInfo, Log.LogWarning);
+            FontFallback.EnqueueMainThread = action => Queue.Enqueue(action);
+            FontFallback.Install(Log.LogInfo);
             SafeRendererDemosaic.Install(Log.LogInfo);
             var session = Environment.GetEnvironmentVariable("UNITYTOOLS_SESSION_ID");
             var token = Environment.GetEnvironmentVariable("UNITYTOOLS_TOKEN");
             if (String.IsNullOrEmpty(session) || String.IsNullOrEmpty(token))
             {
                 TranslationState.ApplyStandaloneSuppressionIfConfigured(Paths.GameRootPath, Log.LogInfo, Log.LogWarning);
-                if (SafeRendererDemosaic.IsActive) AddComponent<BridgeDispatcher>();
+                if (SafeRendererDemosaic.IsActive || FontFallback.IsInstalled) AddComponent<BridgeDispatcher>();
                 Log.LogInfo("anonGameTools control inactive: game not launched by anonGameTools");
                 return;
             }
@@ -90,6 +80,7 @@ namespace UnityTools
             protocol = new BridgeProtocol(session, token, System.Diagnostics.Process.GetCurrentProcess().Id,
                 "il2cpp", action => Queue.Enqueue(action), Route);
             protocol.FrameRoute = FrameRoute;
+            protocol.OnFrameError = BridgeRouter.CreateRateLimitedErrorLogger(msg => Log.LogWarning(msg));
             protocol.OnSessionClosed = () => {
                 try { SpeedNode(new JSONObject { ["multiplier"] = 1f }); } catch { }
                 try { Freeze.ClearAll(); } catch { }
@@ -101,7 +92,7 @@ namespace UnityTools
             handshake = Environment.GetEnvironmentVariable("UNITYTOOLS_HANDSHAKE");
             BridgeRouter.WriteHandshakeFile(handshake, session, System.Diagnostics.Process.GetCurrentProcess().Id,
                 "il2cpp", host.Port, "1", msg => Log.LogWarning(msg));
-            FocusGuard.PatchGameHandlers(AppDomain.CurrentDomain.GetAssemblies(), typeof(MonoBehaviour), Log.LogWarning, Log.LogInfo);
+            FocusGuard.PatchGameHandlers(AppDomain.CurrentDomain.GetAssemblies(), UnityHostReflect.MonoBehaviourType, Log.LogWarning, Log.LogInfo);
             Log.LogInfo("anonGameTools session bridge listening on loopback port " + host.Port);
             TranslationSuppressor.Log = Log.LogWarning;
             TranslationSuppressor.EnsurePatched(); // 启动即装开关补丁：默认关闭启动时首个翻译任务前就挡住
@@ -152,20 +143,20 @@ namespace UnityTools
                 IsAlive = Il2CppObjectAccess.Alive,
                 SameObject = Il2CppObjectAccess.Same,
                 IsField = Il2CppObjectAccess.FieldBacked,
-                FindRenderers = () => FindLoadedIl2Cpp(typeof(Renderer), project: false),
+                FindRenderers = () => FindLoadedIl2Cpp(UnityHostReflect.RendererType, project: false),
                 FindGraphics = () => FindLoadedIl2Cpp(Type.GetType("UnityEngine.UI.Graphic, UnityEngine.UI"), project: false),
-                FindCameras = () => FindLoadedIl2Cpp(typeof(Camera), project: false),
-                FindMonoBehaviours = () => FindLoadedIl2Cpp(typeof(MonoBehaviour), gameOnly: true, project: false),
+                FindCameras = () => FindLoadedIl2Cpp(UnityHostReflect.CameraType, project: false),
+                FindMonoBehaviours = () => FindLoadedIl2Cpp(UnityHostReflect.MonoBehaviourType, gameOnly: true, project: false),
                 GetCameraEffects = cam => {
                     var list = new List<object>();
-                    var component = cam as Component;
-                    if (component != null && component.gameObject != null)
-                        foreach (var mb in component.gameObject.GetComponents<MonoBehaviour>())
+                    var go = UnityHostReflect.GetGameObjectOf(cam);
+                    if (go != null)
+                        foreach (var mb in UnityHostReflect.GetGameObjectComponents(go, UnityHostReflect.MonoBehaviourType))
                             if (Il2CppObjectAccess.Alive(mb)) list.Add(mb);
                     return list;
                 },
-                SceneSummary = BuildSceneSummary,
-                CreateTransparentMaterial = GetOrCreateTransparentMaterial
+                SceneSummary = UnityHostReflect.BuildSceneSummary,
+                CreateTransparentMaterial = UnityHostReflect.GetOrCreateTransparentMaterial
             };
         }
 
@@ -187,14 +178,14 @@ namespace UnityTools
                 Project = access.ProjectForBridge,
                 IsAlive = Il2CppObjectAccess.Alive,
                 IsField = Il2CppObjectAccess.FieldBacked,
-                NameOf = value => (value as UnityEngine.Object)?.name ?? (value is Type ? ((Type)value).Name : null),
+                NameOf = SafeNameOfIl2Cpp,
                 ObjectIdentity = value => {
                     var native = value as Il2CppObjectBase;
                     return native != null && !native.WasCollected && native.Pointer != IntPtr.Zero
                         ? (object)native.Pointer.ToInt64()
                         : value;
                 },
-                FindMonoBehaviours = () => FindLoadedIl2Cpp(typeof(MonoBehaviour), gameOnly: true),
+                FindMonoBehaviours = () => FindLoadedIl2Cpp(UnityHostReflect.MonoBehaviourType, gameOnly: true),
                 FindScriptableObjects = FindLoadedScriptableObjectsIl2Cpp,
                 FindStaticTypes = FindReadyStaticTypesIl2Cpp,
                 FindUiTexts = FindActiveUiTextsIl2Cpp,
@@ -213,9 +204,7 @@ namespace UnityTools
 
         private static IEnumerable<object> FindIl2CppUiObjects(Type textType)
         {
-            var nativeType = Il2CppType.From(textType, false);
-            if (object.ReferenceEquals(nativeType, null)) yield break;
-            var items = Resources.FindObjectsOfTypeAll(nativeType);
+            var items = UnityCoreReflect.FindObjectsOfTypeAll(textType);
             if (items == null) yield break;
             for (int i = 0; i < items.Length; ++i)
                 yield return items[i];
@@ -227,24 +216,30 @@ namespace UnityTools
             objectName = "";
             parentName = "";
             parentKey = null;
-            var item = rawItem as UnityEngine.Object;
-            if (!Il2CppObjectAccess.Alive(item)) return false;
-            var comp = item.TryCast<Component>();
-            if (comp == null || !Il2CppObjectAccess.Alive(comp)) return false;
-            var go = comp.gameObject;
-            if (go == null || !Il2CppObjectAccess.Alive(go)) return false;
-            if (!go.activeInHierarchy || !go.scene.isLoaded) return false;
-            component = comp;
-            objectName = go.name ?? "";
+            if (!Il2CppObjectAccess.Alive(rawItem)) return false;
+            object comp;
+            object go;
             try
             {
-                var tr = comp.transform;
-                var parent = tr != null ? tr.parent : null;
+                comp = UnityHostReflect.TryAsComponent(rawItem);
+                if (comp == null || !Il2CppObjectAccess.Alive(comp)) return false;
+                go = UnityHostReflect.GetComponentGameObject(comp);
+                if (go == null || !Il2CppObjectAccess.Alive(go)) return false;
+                if (!UnityHostReflect.IsGameObjectActiveInHierarchy(go) || !UnityHostReflect.IsGameObjectInLoadedScene(go)) return false;
+                objectName = UnityHostReflect.GetObjectName(go) ?? "";
+            }
+            catch { return false; }
+            component = comp;
+            try
+            {
+                var tr = UnityHostReflect.GetComponentTransform(comp);
+                var parent = tr != null ? UnityHostReflect.GetTransformParent(tr) : null;
                 if (parent != null && Il2CppObjectAccess.Alive(parent))
                 {
-                    parentName = parent.name ?? "";
-                    if (!parent.WasCollected && parent.Pointer != IntPtr.Zero)
-                        parentKey = parent.Pointer.ToInt64();
+                    parentName = UnityHostReflect.GetObjectName(parent) ?? "";
+                    var parentNative = parent as Il2CppObjectBase;
+                    if (parentNative != null && !parentNative.WasCollected && parentNative.Pointer != IntPtr.Zero)
+                        parentKey = parentNative.Pointer.ToInt64();
                 }
             }
             catch { }
@@ -253,11 +248,11 @@ namespace UnityTools
 
         private static string ReadIl2CppUiText(object compObj, Type textType, string nativeFieldName, PropertyInfo fallbackProp)
         {
-            var comp = compObj as Component;
-            if (comp == null) return null;
+            var native = compObj as Il2CppObjectBase;
+            if (native == null || native.WasCollected) return null;
             string text = null;
             bool readNative = false;
-            var ptr = comp.Pointer;
+            var ptr = native.Pointer;
             if (ptr != IntPtr.Zero)
             {
                 var klass = Il2CppNativeRuntime.GetObjectClass(ptr);
@@ -275,7 +270,7 @@ namespace UnityTools
             {
                 try
                 {
-                    var projected = access.ProjectForBridge(comp);
+                    var projected = access.ProjectForBridge(native);
                     if (projected != null && textType.IsInstanceOfType(projected))
                         text = fallbackProp.GetValue(projected, null) as string;
                 }
@@ -297,37 +292,33 @@ namespace UnityTools
                 IsAlive = Il2CppObjectAccess.Alive,
                 SameObject = Il2CppObjectAccess.Same,
                 FindGameObjects = FindLoadedGameObjectsIl2Cpp,
-                FindMonoBehaviours = () => FindLoadedIl2Cpp(typeof(MonoBehaviour)),
+                FindMonoBehaviours = () => FindLoadedIl2Cpp(UnityHostReflect.MonoBehaviourType),
                 FindObjectsByTag = tag => {
                     var list = new List<object>();
-                    try
+                    var found = UnityHostReflect.FindGameObjectsWithTag(tag);
+                    for (int i = 0; i < found.Length; ++i)
                     {
-                        var found = GameObject.FindGameObjectsWithTag(tag);
-                        if (found != null)
-                            foreach (var go in found)
-                                if (Il2CppObjectAccess.Alive(go) && go.scene.isLoaded) list.Add(go);
+                        var go = found[i];
+                        if (Il2CppObjectAccess.Alive(go) && UnityHostReflect.IsGameObjectInLoadedScene(go)) list.Add(go);
                     }
-                    catch { }
                     return list;
                 },
                 GetComponents = (goObj, compType, includeChildren) => {
                     var list = new List<object>();
-                    var go = goObj as GameObject;
-                    if (go == null || compType == null || !Il2CppObjectAccess.Alive(go)) return list;
-                    var nativeType = Il2CppType.From(compType, false);
-                    if (object.ReferenceEquals(nativeType, null)) return list;
-                    var comps = includeChildren ? go.GetComponentsInChildren(nativeType, true) : go.GetComponents(nativeType);
-                    if (comps != null)
-                        foreach (var c in comps)
-                            if (Il2CppObjectAccess.Alive(c)) list.Add(access.ProjectForBridge(c));
+                    if (goObj == null || compType == null || !Il2CppObjectAccess.Alive(goObj)) return list;
+                    var comps = includeChildren
+                        ? UnityHostReflect.GetGameObjectComponentsInChildren(goObj, compType, true)
+                        : UnityHostReflect.GetGameObjectComponents(goObj, compType);
+                    for (int i = 0; i < comps.Length; ++i)
+                        if (Il2CppObjectAccess.Alive(comps[i])) list.Add(access.ProjectForBridge(comps[i]));
                     return list;
                 },
                 GetAllComponents = goObj => {
                     var list = new List<object>();
-                    var go = goObj as GameObject;
-                    if (go == null || !Il2CppObjectAccess.Alive(go)) return list;
-                    foreach (var c in go.GetComponents<Component>())
-                        if (Il2CppObjectAccess.Alive(c)) list.Add(access.ProjectForBridge(c));
+                    if (goObj == null || !Il2CppObjectAccess.Alive(goObj)) return list;
+                    var comps = UnityHostReflect.GetGameObjectComponents(goObj, UnityHostReflect.ComponentType);
+                    for (int i = 0; i < comps.Length; ++i)
+                        if (Il2CppObjectAccess.Alive(comps[i])) list.Add(access.ProjectForBridge(comps[i]));
                     return list;
                 },
                 ExecuteWrite = writeArgs => {
@@ -340,7 +331,7 @@ namespace UnityTools
                     writeArgs["snapshotId"] = readRes["snapshotId"].Value ?? "";
                     return access.Execute("write", writeArgs);
                 },
-                SceneSummary = BuildSceneSummary,
+                SceneSummary = UnityHostReflect.BuildSceneSummary,
                 Freezer = Freeze,
                 Noclip = noclip,
                 Teleport = teleport
@@ -358,136 +349,141 @@ namespace UnityTools
                 IsAlive = Il2CppObjectAccess.Alive,
                 SameObject = Il2CppObjectAccess.Same,
                 IsField = Il2CppObjectAccess.FieldBacked,
-                NameOf = value => (value as UnityEngine.Object)?.name ?? (value is Type ? ((Type)value).Name : null),
-                FindMonoBehaviours = () => FindLoadedIl2Cpp(typeof(MonoBehaviour), gameOnly: true),
+                NameOf = SafeNameOfIl2Cpp,
+                FindMonoBehaviours = () => FindLoadedIl2Cpp(UnityHostReflect.MonoBehaviourType, gameOnly: true),
                 FindScriptableObjects = FindLoadedScriptableObjectsIl2Cpp,
                 FindTextAssets = FindLoadedTextAssetsIl2Cpp,
                 FindStaticTypes = FindReadyStaticTypesIl2Cpp,
                 TryReadDictionary = access.TryReadDictionaryForBridge,
                 TryReadList = access.TryReadListForBridge,
                 Entries = entries,
-                SceneSummary = BuildSceneSummary
+                SceneSummary = UnityHostReflect.BuildSceneSummary
             };
+        }
+
+        private static string SafeNameOfIl2Cpp(object value)
+        {
+            if (value == null) return null;
+            try
+            {
+                if (UnityHostReflect.IsUnityObject(value))
+                    return UnityHostReflect.GetObjectName(value);
+                var t = value as Type;
+                return t != null ? t.Name : null;
+            }
+            catch { return null; }
         }
 
         private static IEnumerable<object> FindLoadedTextAssetsIl2Cpp()
         {
-            var nativeType = Il2CppType.From(typeof(TextAsset), false);
-            if (object.ReferenceEquals(nativeType, null)) yield break;
-            foreach (var item in Resources.FindObjectsOfTypeAll(nativeType))
+            object[] items;
+            try { items = UnityCoreReflect.FindObjectsOfTypeAll(UnityHostReflect.TextAssetType); }
+            catch { yield break; }
+            if (items == null) yield break;
+            for (int i = 0; i < items.Length; ++i)
             {
-                if (!Il2CppObjectAccess.Alive(item)) continue;
-                var ta = item.TryCast<TextAsset>();
+                object ta = null;
+                try
+                {
+                    var item = items[i];
+                    if (!Il2CppObjectAccess.Alive(item)) continue;
+                    ta = UnityHostReflect.TryAsTextAsset(item);
+                }
+                catch { ta = null; }
                 if (ta != null) yield return ta;
             }
         }
 
         private static IEnumerable<object> FindLoadedGameObjectsIl2Cpp()
         {
-            var nativeType = Il2CppType.From(typeof(GameObject), false);
-            if (object.ReferenceEquals(nativeType, null)) yield break;
-            foreach (var item in Resources.FindObjectsOfTypeAll(nativeType))
+            object[] items;
+            try { items = UnityCoreReflect.FindObjectsOfTypeAll(UnityHostReflect.GameObjectType); }
+            catch { yield break; }
+            if (items == null) yield break;
+            for (int i = 0; i < items.Length; ++i)
             {
-                if (!Il2CppObjectAccess.Alive(item)) continue;
-                var go = item.TryCast<GameObject>();
-                if (go == null || !go.scene.isLoaded) continue;
-                yield return go;
+                object go = null;
+                try
+                {
+                    var item = items[i];
+                    if (!Il2CppObjectAccess.Alive(item)) continue;
+                    var cand = UnityHostReflect.TryAsGameObject(item);
+                    if (cand != null && UnityHostReflect.IsGameObjectInLoadedScene(cand)) go = cand;
+                }
+                catch { go = null; }
+                if (go != null) yield return go;
             }
         }
 
         private static IEnumerable<object> FindLoadedScriptableObjectsIl2Cpp()
         {
-            var nativeType = Il2CppType.From(typeof(ScriptableObject), false);
-            if (object.ReferenceEquals(nativeType, null)) yield break;
-            foreach (var item in Resources.FindObjectsOfTypeAll(nativeType))
+            object[] items;
+            try { items = UnityCoreReflect.FindObjectsOfTypeAll(UnityHostReflect.ScriptableObjectType); }
+            catch { yield break; }
+            if (items == null) yield break;
+            for (int i = 0; i < items.Length; ++i)
             {
-                if (!Il2CppObjectAccess.Alive(item) || !Il2CppNativeRuntime.IsGameObject(item)) continue;
-                yield return access.ProjectForBridge(item);
+                object projected = null;
+                try
+                {
+                    var item = items[i];
+                    var native = item as Il2CppObjectBase;
+                    if (!Il2CppObjectAccess.Alive(item) || native == null || !Il2CppNativeRuntime.IsGameObject(native)) continue;
+                    projected = access.ProjectForBridge(item);
+                }
+                catch { projected = null; }
+                if (projected != null) yield return projected;
             }
         }
 
         private static IEnumerable<object> FindLoadedIl2Cpp(Type type, bool gameOnly = false, bool project = true)
         {
             if (type == null) yield break;
-            var nativeType = Il2CppType.From(type, false);
-            if (object.ReferenceEquals(nativeType, null)) yield break;
-            foreach (var item in Resources.FindObjectsOfTypeAll(nativeType))
+            object[] items;
+            try { items = UnityCoreReflect.FindObjectsOfTypeAll(type); }
+            catch { yield break; }
+            if (items == null) yield break;
+            for (int i = 0; i < items.Length; ++i)
             {
-                if (!Il2CppObjectAccess.Alive(item)) continue;
-                if (gameOnly && !Il2CppNativeRuntime.IsGameObject(item)) continue;
-                var comp = item.TryCast<Component>();
-                if (comp == null || comp.gameObject == null || !comp.gameObject.scene.isLoaded) continue;
-                yield return project ? access.ProjectForBridge(comp) : (object)comp;
-            }
-        }
-
-        private static JSONObject BuildSceneSummary()
-        {
-            var scenes = new JSONArray();
-            var active = SceneManager.GetActiveScene();
-            for (int i = 0; i < SceneManager.sceneCount; ++i)
-            {
-                var s = SceneManager.GetSceneAt(i);
-                if (s.isLoaded)
+                object found = null;
+                try
                 {
-                    var path = s.path;
-                    scenes.Add(String.IsNullOrEmpty(path) ? UnityCoreReflect.GetSceneName(s, path) : path);
+                    var item = items[i];
+                    if (!Il2CppObjectAccess.Alive(item)) continue;
+                    if (gameOnly)
+                    {
+                        var native = item as Il2CppObjectBase;
+                        if (native == null || !Il2CppNativeRuntime.IsGameObject(native)) continue;
+                    }
+                    var comp = UnityHostReflect.TryAsComponent(item);
+                    if (comp == null || !UnityHostReflect.IsObjectInLoadedScene(comp)) continue;
+                    found = project ? access.ProjectForBridge(comp) : comp;
                 }
+                catch { found = null; }
+                if (found != null) yield return found;
             }
-            return new JSONObject { ["activeScene"] = UnityCoreReflect.GetSceneName(active, active.path), ["loadedScenes"] = scenes };
-        }
-
-        private static object GetOrCreateTransparentMaterial(object originalObj)
-        {
-            if (transparentMaterial != null && Il2CppObjectAccess.Alive(transparentMaterial)) return transparentMaterial;
-            var shader = Shader.Find("Hidden/Internal-Colored")
-                ?? Shader.Find("Sprites/Default")
-                ?? Shader.Find("UI/Default")
-                ?? Shader.Find("Unlit/Transparent")
-                ?? Shader.Find("Standard");
-            if (shader == null)
-            {
-                var orig = originalObj as Material;
-                if (orig != null) shader = orig.shader;
-            }
-            if (shader == null) return null;
-            var mat = new Material(shader);
-            mat.name = "UnityTools_Transparent";
-            mat.hideFlags = HideFlags.HideAndDontSave;
-            if (mat.HasProperty("_Color")) mat.SetColor("_Color", new Color(0f, 0f, 0f, 0f));
-            if (mat.HasProperty("_BaseColor")) mat.SetColor("_BaseColor", new Color(0f, 0f, 0f, 0f));
-            mat.renderQueue = 3000;
-            transparentMaterial = mat;
-            return mat;
         }
 
         private static JSONNode Route(string path, JSONNode args)
         {
             if (path == "/capabilities")
             {
-                var node = new JSONObject();
-                node["runtime"] = "il2cpp";
-                node["pid"] = System.Diagnostics.Process.GetCurrentProcess().Id;
-                node["bridgeVersion"] = "1.0.0";
-                node["protocolVersion"] = "1";
-                foreach (var name in new[] {"objects", "members.read", "members.write", "methods.invoke"})
-                    node[name] = BridgeRouter.Capability("available", "Il2CppInterop generated projections; unsupported members reported individually");
-                node["types.search"] = BridgeRouter.Capability("available", "loaded interop assembly metadata only; no getters executed");
                 var providers = entries.ProviderRows();
                 var consoles = entries.DiscoverConsoles(AppDomain.CurrentDomain.GetAssemblies());
-                node["playDataProviders"] = providers;
-                node["gameConsoles"] = consoles;
-                node["playData"] = BridgeRouter.Capability(providers.Count > 0 ? "available" : "unavailable", "explicit observed provider; snapshot only");
-                node["gameConsole"] = BridgeRouter.Capability(consoles.Count > 0 ? "available" : "unavailable", "identified IngameDebugConsole / Quantum Console API only; output is logs captured during the call");
-                node["translation.control"] = BridgeRouter.Capability(TranslationSuppressor.EnsurePatched() ? "available" : "unavailable", TranslationSuppressor.ControlReason);
-                node["mosaic"] = BridgeRouter.Capability("available", "read-only name match on renderer/UI graphic materials and camera effects");
-                node["demosaic.actions"] = BridgeRouter.Capability(DemosaicBridge.ActionsAvailable ? "available" : "unavailable", DemosaicBridge.ActionsReason);
-                node["timeScale"] = BridgeRouter.Capability("available", "game speed multiplier re-applied every frame; game pause preserved");
-                node["values.search"] = BridgeRouter.Capability("available", "read-only scan of field-backed interop properties of live MonoBehaviours, ScriptableObjects and game statics, up to two levels deep; no getters");
-                node["methods.hook"] = BridgeRouter.Capability("available", "Harmony skip prefix and constant return value via Il2CppInterop detour; inlined or native callers may bypass it; cleared on session close");
-                node["cheats"] = BridgeRouter.Capability("available", "player/world inspection, value freeze, noclip, safe teleport, and constant-return-value method hooks; cleared on session close");
-                node["progression"] = BridgeRouter.Capability("available", "read-only progression/story/achievement/condition state, ScriptableObject and TextAsset inspection");
-                return node;
+                return BridgeRouter.BuildCapabilities(new CapabilitiesInput
+                {
+                    Runtime = "il2cpp",
+                    Pid = System.Diagnostics.Process.GetCurrentProcess().Id,
+                    BridgeVersion = "1.0.0",
+                    ProtocolVersion = "1",
+                    PlayDataProviders = providers,
+                    GameConsoles = consoles,
+                    TranslationControlAvailable = TranslationSuppressor.EnsurePatched(),
+                    TranslationControlReason = TranslationSuppressor.ControlReason,
+                    DemosaicActionsAvailable = DemosaicBridge.ActionsAvailable,
+                    DemosaicActionsReason = DemosaicBridge.ActionsReason,
+                    IncludeCodeInspector = false
+                });
             }
             if (path == "/objects/release" && args["all"].AsBool) { entries.Clear(); statFinder.Clear(); }
             if (path.StartsWith("/objects/", StringComparison.Ordinal)) return access.Execute(path.Substring(9), args);
@@ -594,7 +590,7 @@ namespace UnityTools
         }
     }
 
-    public sealed class BridgeDispatcher : MonoBehaviour
+    public sealed class BridgeDispatcher : UnityEngine.MonoBehaviour
     {
         private static int _tickCount;
 

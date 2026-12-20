@@ -11,46 +11,76 @@ namespace UnityTools
     // Strip-proof cached reflection helpers for UnityEngine.CoreModule APIs
     // frequently removed by managed code stripping in retail Unity games:
     //   Application.runInBackground, Application.quitting, Time.fixedDeltaTime,
-    //   Resources.FindObjectsOfTypeAll<T>/Resources.FindObjectsOfTypeAll(Type),
+    //   Resources.FindObjectsOfTypeAll<T>/Resources.FindObjectsOfTypeAll(Type|Il2CppSystem.Type),
     //   Renderer.sharedMaterials, Scene.name.
-    // Strict BCL-only (zero compile-time UnityEngine references), shared by Mono & IL2CPP bridges.
+    // Strict BCL-only (zero compile-time UnityEngine / Il2CppInterop references), shared by Mono & IL2CPP bridges.
     public static class UnityCoreReflect
     {
         private const BindingFlags StaticFlags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+        private const BindingFlags InstanceFlags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
         private static readonly object[] EmptyObjects = new object[0];
         private static readonly object[] BoxedTrue = new object[] { true };
         private static readonly object[] BoxedFalse = new object[] { false };
         private static readonly string[] CoreAssemblyCandidates = new[] { "UnityEngine.CoreModule", "UnityEngine" };
+        private static readonly object NullSentinel = new object();
 
         private static readonly object _initLock = new object();
         private static readonly ConcurrentDictionary<string, Type> _typeCache = new ConcurrentDictionary<string, Type>(StringComparer.Ordinal);
         private static readonly ConcurrentDictionary<Type, MethodInfo> _genericFindCache = new ConcurrentDictionary<Type, MethodInfo>();
+        private static readonly ConcurrentDictionary<Type, object> _il2cppTypeCache = new ConcurrentDictionary<Type, object>();
 
         private static Type _appTypeOverride;
         private static Type _timeTypeOverride;
         private static Type _resourcesTypeOverride;
         private static Type _objectTypeOverride;
+        private static Type _rendererTypeOverride;
+        private static Type _il2cppTypeClassOverride;
+        private static Type _il2cppSystemTypeOverride;
 
         private static volatile bool _appResolved;
         private static MethodInfo _getRunInBg;
         private static MethodInfo _setRunInBg;
         private static MethodInfo _addQuitting;
+        private static MethodInfo _addLogReceived;
+        private static MethodInfo _removeLogReceived;
+        private static PropertyInfo _logReceivedProp;
+        private static Type _logHandlerType;
+        private static Type _logTypeArg;
+        private static readonly object _logLock = new object();
+        private static readonly List<Action<string, string, int>> _logCallbacks = new List<Action<string, string, int>>();
+        private static bool _logHookInstalled;
+        private static object _installedLogHandler;
 
         private static volatile bool _timeResolved;
         private static MethodInfo _getFixedDelta;
         private static MethodInfo _setFixedDelta;
 
+        private static volatile bool _il2cppTypeResolved;
+        private static Type _il2cppSystemType;
+        private static MethodInfo _il2cppTypeFromWithThrow;
+        private static MethodInfo _il2cppTypeFromBasic;
+
         private static volatile bool _findResolved;
         private static MethodInfo _resFindNonGeneric;
+        private static MethodInfo _resFindIl2Cpp;
         private static MethodInfo _resFindGenericDef;
+        private static MethodInfo _objFindAllIl2Cpp;
         private static MethodInfo _objFindWithInactive;
+        private static MethodInfo _objFindIl2CppWithInactive;
         private static MethodInfo _objFindBasic;
+        private static MethodInfo _objFindIl2CppBasic;
+
+        private static volatile bool _rendererResolved;
+        private static bool _hasRendererSharedMaterials;
 
         public static void ConfigureOverridesForTests(
             Type appType = null,
             Type timeType = null,
             Type resourcesType = null,
-            Type objectType = null)
+            Type objectType = null,
+            Type rendererType = null,
+            Type il2cppTypeClass = null,
+            Type il2cppSystemType = null)
         {
             lock (_initLock)
             {
@@ -58,26 +88,98 @@ namespace UnityTools
                 _timeTypeOverride = timeType;
                 _resourcesTypeOverride = resourcesType;
                 _objectTypeOverride = objectType;
+                _rendererTypeOverride = rendererType;
+                _il2cppTypeClassOverride = il2cppTypeClass;
+                _il2cppSystemTypeOverride = il2cppSystemType;
                 _typeCache.Clear();
                 _genericFindCache.Clear();
+                _il2cppTypeCache.Clear();
+                DetachLogHookLocked();
                 _appResolved = false;
                 _getRunInBg = null;
                 _setRunInBg = null;
                 _addQuitting = null;
+                _addLogReceived = null;
+                _removeLogReceived = null;
+                _logReceivedProp = null;
+                _logHandlerType = null;
+                _logTypeArg = null;
                 _timeResolved = false;
                 _getFixedDelta = null;
                 _setFixedDelta = null;
+                _il2cppTypeResolved = false;
+                _il2cppSystemType = null;
+                _il2cppTypeFromWithThrow = null;
+                _il2cppTypeFromBasic = null;
                 _findResolved = false;
                 _resFindNonGeneric = null;
+                _resFindIl2Cpp = null;
                 _resFindGenericDef = null;
+                _objFindAllIl2Cpp = null;
                 _objFindWithInactive = null;
+                _objFindIl2CppWithInactive = null;
                 _objFindBasic = null;
+                _objFindIl2CppBasic = null;
+                _rendererResolved = false;
+                _hasRendererSharedMaterials = false;
             }
         }
 
         public static void ResetForTests()
         {
-            ConfigureOverridesForTests(null, null, null, null);
+            ConfigureOverridesForTests(null, null, null, null, null, null, null);
+        }
+
+        public static bool HasRunInBackground
+        {
+            get { EnsureAppMembers(); return _getRunInBg != null || _setRunInBg != null; }
+        }
+
+        public static bool HasApplicationQuitting
+        {
+            get { EnsureAppMembers(); return _addQuitting != null; }
+        }
+
+        public static bool HasApplicationLogMessageReceived
+        {
+            get
+            {
+                EnsureAppMembers();
+                return _logHandlerType != null
+                    && _logTypeArg != null
+                    && (_addLogReceived != null || (_logReceivedProp != null && _logReceivedProp.CanWrite));
+            }
+        }
+
+        public static bool HasFixedDeltaTime
+        {
+            get { EnsureTimeMembers(); return _getFixedDelta != null && _setFixedDelta != null; }
+        }
+
+        public static bool HasFindObjectsOfTypeAll
+        {
+            get
+            {
+                EnsureFindMembers();
+                bool hasIl2CppConv = _il2cppTypeFromWithThrow != null || _il2cppTypeFromBasic != null;
+                return _resFindNonGeneric != null
+                    || _resFindGenericDef != null
+                    || _objFindWithInactive != null
+                    || _objFindBasic != null
+                    || (hasIl2CppConv && (_resFindIl2Cpp != null
+                        || _objFindAllIl2Cpp != null
+                        || _objFindIl2CppWithInactive != null
+                        || _objFindIl2CppBasic != null));
+            }
+        }
+
+        public static bool HasRendererSharedMaterials
+        {
+            get
+            {
+                EnsureRendererMembers();
+                return _hasRendererSharedMaterials;
+            }
         }
 
         internal static Type FindUnityType(string fullName)
@@ -109,6 +211,76 @@ namespace UnityTools
             return found;
         }
 
+        private static void EnsureIl2CppTypeConverter()
+        {
+            if (_il2cppTypeResolved) return;
+            lock (_initLock)
+            {
+                if (_il2cppTypeResolved) return;
+                _il2cppSystemType = _il2cppSystemTypeOverride ?? FindUnityType("Il2CppSystem.Type");
+                var convType = _il2cppTypeClassOverride ?? FindUnityType("Il2CppInterop.Runtime.Il2CppType");
+                if (convType != null)
+                {
+                    _il2cppTypeFromWithThrow = convType.GetMethod("From", StaticFlags, null, new[] { typeof(Type), typeof(bool) }, null);
+                    _il2cppTypeFromBasic = convType.GetMethod("From", StaticFlags, null, new[] { typeof(Type) }, null);
+                    if (_il2cppSystemType == null)
+                    {
+                        var sample = _il2cppTypeFromWithThrow ?? _il2cppTypeFromBasic;
+                        if (sample != null) _il2cppSystemType = sample.ReturnType;
+                    }
+                }
+                _il2cppTypeResolved = true;
+            }
+        }
+
+        internal static Type Il2CppSystemType
+        {
+            get { EnsureIl2CppTypeConverter(); return _il2cppSystemType; }
+        }
+
+        internal static object ToIl2CppType(Type managedType)
+        {
+            if (managedType == null) return null;
+            EnsureIl2CppTypeConverter();
+            if (_il2cppTypeFromWithThrow == null && _il2cppTypeFromBasic == null) return null;
+
+            object cached;
+            if (_il2cppTypeCache.TryGetValue(managedType, out cached))
+                return ReferenceEquals(cached, NullSentinel) ? null : cached;
+
+            object converted = null;
+            try
+            {
+                if (_il2cppTypeFromWithThrow != null)
+                    converted = _il2cppTypeFromWithThrow.Invoke(null, new object[] { managedType, false });
+                else if (_il2cppTypeFromBasic != null)
+                    converted = _il2cppTypeFromBasic.Invoke(null, new object[] { managedType });
+            }
+            catch
+            {
+                converted = null;
+            }
+            _il2cppTypeCache.TryAdd(managedType, converted ?? NullSentinel);
+            return converted;
+        }
+
+        private static void EnsureRendererMembers()
+        {
+            if (_rendererResolved) return;
+            lock (_initLock)
+            {
+                if (_rendererResolved) return;
+                var rType = _rendererTypeOverride ?? FindUnityType("UnityEngine.Renderer");
+                if (rType != null)
+                {
+                    var pArr = rType.GetProperty("sharedMaterials", InstanceFlags);
+                    var pSingle = rType.GetProperty("sharedMaterial", InstanceFlags);
+                    _hasRendererSharedMaterials = (pArr != null && pArr.CanRead) || (pSingle != null && pSingle.CanRead);
+                }
+                _rendererResolved = true;
+            }
+        }
+
         private static void EnsureAppMembers()
         {
             if (_appResolved) return;
@@ -137,8 +309,189 @@ namespace UnityTools
                         }
                     }
                     _addQuitting = addQ;
+
+                    MethodInfo addLog = null;
+                    MethodInfo removeLog = null;
+                    var logEv = appType.GetEvent("logMessageReceived", StaticFlags);
+                    if (logEv != null)
+                    {
+                        addLog = logEv.GetAddMethod(true);
+                        removeLog = logEv.GetRemoveMethod(true);
+                    }
+                    if (addLog == null) addLog = appType.GetMethod("add_logMessageReceived", StaticFlags);
+                    if (removeLog == null) removeLog = appType.GetMethod("remove_logMessageReceived", StaticFlags);
+                    var logProp = appType.GetProperty("logMessageReceived", StaticFlags);
+
+                    Type logHandlerType = null;
+                    if (addLog != null && addLog.GetParameters().Length == 1)
+                        logHandlerType = addLog.GetParameters()[0].ParameterType;
+                    else if (logProp != null && logProp.CanWrite)
+                        logHandlerType = logProp.PropertyType;
+
+                    Type logTypeArg = null;
+                    if (logHandlerType != null)
+                    {
+                        var invoke = logHandlerType.GetMethod("Invoke", InstanceFlags);
+                        if (invoke != null)
+                        {
+                            var ps = invoke.GetParameters();
+                            if (ps.Length == 3 && ps[0].ParameterType == typeof(string) && ps[1].ParameterType == typeof(string))
+                                logTypeArg = ps[2].ParameterType;
+                        }
+                    }
+
+                    _addLogReceived = addLog;
+                    _removeLogReceived = removeLog;
+                    _logReceivedProp = logProp;
+                    _logHandlerType = logTypeArg != null ? logHandlerType : null;
+                    _logTypeArg = logTypeArg;
                 }
                 _appResolved = true;
+            }
+        }
+
+        private static void DetachLogHookLocked()
+        {
+            object handler;
+            MethodInfo removeMethod;
+            lock (_logLock)
+            {
+                handler = _installedLogHandler;
+                removeMethod = _removeLogReceived;
+                _installedLogHandler = null;
+                _logHookInstalled = false;
+                _logCallbacks.Clear();
+            }
+            if (handler != null && removeMethod != null)
+            {
+                try { removeMethod.Invoke(null, new[] { handler }); } catch { }
+            }
+        }
+
+        private static void OnApplicationLogMessageReceived<TLogType>(string condition, string stackTrace, TLogType type)
+        {
+            Action<string, string, int>[] snapshot;
+            lock (_logLock)
+            {
+                if (_logCallbacks.Count == 0) return;
+                snapshot = _logCallbacks.ToArray();
+            }
+            int typeCode = 0;
+            try { typeCode = Convert.ToInt32(type, CultureInfo.InvariantCulture); } catch { }
+            for (int i = 0; i < snapshot.Length; ++i)
+            {
+                try { snapshot[i](condition, stackTrace, typeCode); } catch { }
+            }
+        }
+
+        private static object ConvertLogDelegateForIl2Cpp(Type targetHandlerType, Delegate clrDelegate)
+        {
+            var delegateSupport = FindUnityType("Il2CppInterop.Runtime.DelegateSupport");
+            if (delegateSupport != null)
+            {
+                foreach (var method in delegateSupport.GetMethods(StaticFlags))
+                {
+                    if (method.Name == "ConvertDelegate" && method.IsGenericMethodDefinition && method.GetParameters().Length == 1)
+                    {
+                        try { return method.MakeGenericMethod(targetHandlerType).Invoke(null, new object[] { clrDelegate }); }
+                        catch { }
+                    }
+                }
+            }
+            var implicitOp = targetHandlerType.GetMethod("op_Implicit", StaticFlags, null, new[] { clrDelegate.GetType() }, null);
+            if (implicitOp != null)
+            {
+                try { return implicitOp.Invoke(null, new object[] { clrDelegate }); } catch { }
+            }
+            return null;
+        }
+
+        public static bool TryHookApplicationLogMessageReceived(Action<string, string, int> callback)
+        {
+            if (callback == null) return false;
+            EnsureAppMembers();
+            var handlerType = _logHandlerType;
+            var logTypeArg = _logTypeArg;
+            var addMethod = _addLogReceived;
+            var prop = _logReceivedProp;
+            if (handlerType == null || logTypeArg == null || (addMethod == null && (prop == null || !prop.CanWrite)))
+                return false;
+
+            lock (_logLock)
+            {
+                if (!_logHookInstalled)
+                {
+                    object handlerArg;
+                    try
+                    {
+                        var open = typeof(UnityCoreReflect).GetMethod("OnApplicationLogMessageReceived", StaticFlags);
+                        var closed = open.MakeGenericMethod(logTypeArg);
+                        if (typeof(Delegate).IsAssignableFrom(handlerType))
+                        {
+                            handlerArg = Delegate.CreateDelegate(handlerType, closed);
+                        }
+                        else
+                        {
+                            var clrActionType = typeof(Action<,,>).MakeGenericType(typeof(string), typeof(string), logTypeArg);
+                            var clrDelegate = Delegate.CreateDelegate(clrActionType, closed);
+                            handlerArg = ConvertLogDelegateForIl2Cpp(handlerType, clrDelegate);
+                        }
+                    }
+                    catch
+                    {
+                        return false;
+                    }
+                    if (handlerArg == null) return false;
+
+                    bool subscribed = false;
+                    if (addMethod != null)
+                    {
+                        try
+                        {
+                            addMethod.Invoke(null, new[] { handlerArg });
+                            subscribed = true;
+                        }
+                        catch { }
+                    }
+                    if (!subscribed && prop != null && prop.CanWrite)
+                    {
+                        try
+                        {
+                            var current = prop.CanRead ? prop.GetValue(null, null) : null;
+                            object combined = null;
+                            if (current == null) combined = handlerArg;
+                            else if (current is Delegate && handlerArg is Delegate) combined = Delegate.Combine((Delegate)current, (Delegate)handlerArg);
+                            else
+                            {
+                                var addOp = handlerType.GetMethod("op_Addition", StaticFlags, null, new[] { handlerType, handlerType }, null);
+                                if (addOp != null) combined = addOp.Invoke(null, new[] { current, handlerArg });
+                                if (combined == null)
+                                {
+                                    var il2cppDel = FindUnityType("Il2CppSystem.Delegate");
+                                    var combine = il2cppDel != null ? il2cppDel.GetMethod("Combine", StaticFlags, null, new[] { il2cppDel, il2cppDel }, null) : null;
+                                    if (combine != null)
+                                    {
+                                        var merged = combine.Invoke(null, new[] { current, handlerArg });
+                                        combined = merged != null && handlerType.IsInstanceOfType(merged) ? merged : null;
+                                    }
+                                }
+                            }
+                            if (combined != null)
+                            {
+                                prop.SetValue(null, combined, null);
+                                subscribed = true;
+                            }
+                        }
+                        catch { }
+                    }
+                    if (!subscribed) return false;
+                    _installedLogHandler = handlerArg;
+                    _logHookInstalled = true;
+                }
+
+                if (!_logCallbacks.Contains(callback))
+                    _logCallbacks.Add(callback);
+                return true;
             }
         }
 
@@ -257,22 +610,38 @@ namespace UnityTools
             }
         }
 
+        private static bool IsIl2CppTypeParam(Type paramType, Type il2cppSysType)
+        {
+            if (paramType == null) return false;
+            if (il2cppSysType != null && paramType == il2cppSysType) return true;
+            return String.Equals(paramType.FullName, "Il2CppSystem.Type", StringComparison.Ordinal);
+        }
+
         private static void EnsureFindMembers()
         {
             if (_findResolved) return;
+            EnsureIl2CppTypeConverter();
             lock (_initLock)
             {
                 if (_findResolved) return;
+                var il2cppSys = _il2cppSystemType;
                 var resType = _resourcesTypeOverride ?? FindUnityType("UnityEngine.Resources");
                 if (resType != null)
                 {
                     _resFindNonGeneric = resType.GetMethod("FindObjectsOfTypeAll", StaticFlags, null, new[] { typeof(Type) }, null);
                     foreach (var m in resType.GetMethods(StaticFlags))
                     {
-                        if (m.Name == "FindObjectsOfTypeAll" && m.IsGenericMethodDefinition && m.GetParameters().Length == 0)
+                        if (m.Name != "FindObjectsOfTypeAll") continue;
+                        if (m.IsGenericMethodDefinition && m.GetParameters().Length == 0 && _resFindGenericDef == null)
                         {
                             _resFindGenericDef = m;
-                            break;
+                            continue;
+                        }
+                        if (!m.IsGenericMethodDefinition)
+                        {
+                            var ps = m.GetParameters();
+                            if (ps.Length == 1 && IsIl2CppTypeParam(ps[0].ParameterType, il2cppSys) && _resFindIl2Cpp == null)
+                                _resFindIl2Cpp = m;
                         }
                     }
                 }
@@ -281,12 +650,23 @@ namespace UnityTools
                 {
                     _objFindWithInactive = objType.GetMethod("FindObjectsOfType", StaticFlags, null, new[] { typeof(Type), typeof(bool) }, null);
                     _objFindBasic = objType.GetMethod("FindObjectsOfType", StaticFlags, null, new[] { typeof(Type) }, null);
+                    foreach (var m in objType.GetMethods(StaticFlags))
+                    {
+                        if (m.IsGenericMethodDefinition) continue;
+                        var ps = m.GetParameters();
+                        if (m.Name == "FindObjectsOfTypeAll" && ps.Length == 1 && IsIl2CppTypeParam(ps[0].ParameterType, il2cppSys) && _objFindAllIl2Cpp == null)
+                            _objFindAllIl2Cpp = m;
+                        else if (m.Name == "FindObjectsOfType" && ps.Length == 2 && IsIl2CppTypeParam(ps[0].ParameterType, il2cppSys) && ps[1].ParameterType == typeof(bool) && _objFindIl2CppWithInactive == null)
+                            _objFindIl2CppWithInactive = m;
+                        else if (m.Name == "FindObjectsOfType" && ps.Length == 1 && IsIl2CppTypeParam(ps[0].ParameterType, il2cppSys) && _objFindIl2CppBasic == null)
+                            _objFindIl2CppBasic = m;
+                    }
                 }
                 _findResolved = true;
             }
         }
 
-        private static object[] MaterializeCollection(object raw)
+        internal static object[] MaterializeCollection(object raw)
         {
             if (raw == null) return EmptyObjects;
             var objArr = raw as object[];
@@ -325,6 +705,26 @@ namespace UnityTools
                 catch { }
             }
 
+            if (_resFindIl2Cpp != null)
+            {
+                var nativeType = ToIl2CppType(targetType);
+                if (nativeType != null)
+                {
+                    try { return MaterializeCollection(_resFindIl2Cpp.Invoke(null, new object[] { nativeType })); }
+                    catch { }
+                }
+            }
+
+            if (_objFindAllIl2Cpp != null)
+            {
+                var nativeType = ToIl2CppType(targetType);
+                if (nativeType != null)
+                {
+                    try { return MaterializeCollection(_objFindAllIl2Cpp.Invoke(null, new object[] { nativeType })); }
+                    catch { }
+                }
+            }
+
             if (_resFindGenericDef != null)
             {
                 MethodInfo closed;
@@ -347,10 +747,30 @@ namespace UnityTools
                 catch { }
             }
 
+            if (_objFindIl2CppWithInactive != null)
+            {
+                var nativeType = ToIl2CppType(targetType);
+                if (nativeType != null)
+                {
+                    try { return MaterializeCollection(_objFindIl2CppWithInactive.Invoke(null, new object[] { nativeType, true })); }
+                    catch { }
+                }
+            }
+
             if (_objFindBasic != null)
             {
                 try { return MaterializeCollection(_objFindBasic.Invoke(null, new object[] { targetType })); }
                 catch { }
+            }
+
+            if (_objFindIl2CppBasic != null)
+            {
+                var nativeType = ToIl2CppType(targetType);
+                if (nativeType != null)
+                {
+                    try { return MaterializeCollection(_objFindIl2CppBasic.Invoke(null, new object[] { nativeType })); }
+                    catch { }
+                }
             }
 
             return EmptyObjects;

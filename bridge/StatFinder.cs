@@ -31,6 +31,7 @@ namespace UnityTools
         public Func<IEnumerable<object>> FindScriptableObjects;
         public Func<IEnumerable<Type>> FindStaticTypes;
         public Func<IEnumerable<UiTextEntry>> FindUiTexts;
+        public Func<IEnumerable<Assembly>> FindStoreAssemblies;
         public Func<Type, bool> IsStaticClassReady;
         public TryReadMemberFunc TryReadMember;
         public Func<object, int, List<KeyValuePair<object, object>>> TryReadDictionary;
@@ -92,8 +93,9 @@ namespace UnityTools
             var previousId = args == null ? "" : (args["previousSearchId"].Value ?? args["searchId"].Value ?? "").Trim();
             var spec = StatDecoder.ParseSpec(args, !String.IsNullOrEmpty(previousId));
             var hits = new List<StatHitRecord>();
+            var diag = new ScanDiagnostics();
             JSONArray uiMatches = null;
-            var checkDeadline = host.IsNearDeadline ?? (() => BridgeProtocol.IsNearActiveDeadline(1000));
+            var checkDeadline = host.IsNearDeadline ?? (() => BridgeProtocol.IsNearActiveDeadline(1500));
             var clock = Stopwatch.StartNew();
             bool narrowed = false;
             bool truncated = false;
@@ -108,21 +110,99 @@ namespace UnityTools
                 {
                     if (checkDeadline()) { truncated = true; break; }
                     if (clock.ElapsedMilliseconds >= 4) { yield return null; clock = Stopwatch.StartNew(); }
-                    _traversal.RecheckHit(previous[i], spec, host, hits);
+                    _traversal.RecheckHit(previous[i], spec, host, hits, diag);
                 }
             }
             else
             {
                 var seenRoots = new HashSet<object>(StatObjectIdentityComparer.Instance);
 
+                // Stage 0: 引擎内置变量库（如 Naninovel CustomVariableManager）— O(V) 快速发现，优先于大规模对象图扫描，无 128 截断与 ui-text 惩罚
+                if (!truncated && !checkDeadline())
+                {
+                    var storeEntries = new List<VariableStoreEntry>();
+                    VariableStoreRegistry.DiscoverAll(host.FindStoreAssemblies, storeEntries, diag, checkDeadline);
+                    if (checkDeadline()) truncated = true;
+
+                    var mapMemberCache = new Dictionary<string, MemberInfo>(StringComparer.Ordinal);
+                    var mapDictCache = new Dictionary<object, Dictionary<string, object>>(StatObjectIdentityComparer.Instance);
+
+                    for (int i = 0; i < storeEntries.Count && !truncated; ++i)
+                    {
+                        if ((i & 15) == 0 && checkDeadline()) { truncated = true; break; }
+                        if (clock.ElapsedMilliseconds >= 4) { yield return null; clock = Stopwatch.StartNew(); }
+                        var entry = storeEntries[i];
+                        if (entry == null || entry.Owner == null || String.IsNullOrEmpty(entry.VariableName)) continue;
+
+                        object owner;
+                        try
+                        {
+                            owner = host.Project(entry.Owner);
+                            if (owner == null || !host.IsAlive(owner)) continue;
+                        }
+                        catch (Exception error)
+                        {
+                            diag.RecordRootFault(error, entry.StoreName ?? "variable-store");
+                            continue;
+                        }
+
+                        var ownerKey = StatDecoder.IdentityOf(owner, host);
+                        if (ownerKey != null) seenRoots.Add(ownerKey);
+
+                        var mapField = entry.MapFieldName ?? "";
+                        var ownerType = owner.GetType();
+                        var memberCacheKey = (ownerType.FullName ?? ownerType.Name ?? "") + "|" + mapField;
+                        MemberInfo mapMember;
+                        if (!mapMemberCache.TryGetValue(memberCacheKey, out mapMember))
+                        {
+                            mapMember = ResolveMapMember(ownerType, mapField, diag);
+                            mapMemberCache[memberCacheKey] = mapMember;
+                        }
+                        var dictOwnerKey = ownerKey ?? owner;
+                        Dictionary<string, object> perOwnerMaps;
+                        if (!mapDictCache.TryGetValue(dictOwnerKey, out perOwnerMaps))
+                        {
+                            perOwnerMaps = new Dictionary<string, object>(StringComparer.Ordinal);
+                            mapDictCache[dictOwnerKey] = perOwnerMaps;
+                        }
+                        object siblingMap;
+                        if (!perOwnerMaps.TryGetValue(mapField, out siblingMap))
+                        {
+                            siblingMap = ReadMapObject(owner, mapMember, host, diag);
+                            perOwnerMaps[mapField] = siblingMap;
+                        }
+
+                        var path = new List<StatPathStep>(2)
+                        {
+                            mapMember != null ? StatPathStep.ForMember(mapMember) : StatPathStep.ForMemberName(mapField),
+                            StatPathStep.ForKey(entry.VariableName, entry.VariableName)
+                        };
+                        var sourceName = String.IsNullOrEmpty(entry.StoreName) ? "store-variable" : (entry.StoreName + "-variable");
+                        StatScorer.EvaluateCandidate(
+                            root: owner,
+                            source: sourceName,
+                            siblingOwner: siblingMap ?? owner,
+                            siblingExcludeKey: entry.VariableName,
+                            path: path,
+                            value: entry.RawValue ?? "",
+                            valueType: typeof(string),
+                            writable: entry.Writable,
+                            isObscured: false,
+                            obscuredLabel: null,
+                            unwrappedLabel: null,
+                            spec: spec,
+                            hits: hits);
+                    }
+                }
+
                 // Stage 1: 活体 MonoBehaviour（优先级最高）
                 if (!truncated && host.FindMonoBehaviours != null)
                 {
-                    foreach (var raw in host.FindMonoBehaviours())
+                    foreach (var raw in SafeRuntimeReader.SafeEnumerate(host.FindMonoBehaviours, diag, "root"))
                     {
                         if (checkDeadline()) { truncated = true; break; }
                         if (clock.ElapsedMilliseconds >= 4) { yield return null; clock = Stopwatch.StartNew(); }
-                        _traversal.ScanRoot(raw, "component", spec, host, seenRoots, hits, checkDeadline, ref truncated);
+                        _traversal.ScanRoot(raw, "component", spec, host, seenRoots, hits, checkDeadline, ref truncated, diag);
                         if (truncated) break;
                     }
                 }
@@ -130,11 +210,11 @@ namespace UnityTools
                 // Stage 2: 加载中的 ScriptableObject
                 if (!truncated && host.FindScriptableObjects != null)
                 {
-                    foreach (var raw in host.FindScriptableObjects())
+                    foreach (var raw in SafeRuntimeReader.SafeEnumerate(host.FindScriptableObjects, diag, "root"))
                     {
                         if (checkDeadline()) { truncated = true; break; }
                         if (clock.ElapsedMilliseconds >= 4) { yield return null; clock = Stopwatch.StartNew(); }
-                        _traversal.ScanRoot(raw, "asset", spec, host, seenRoots, hits, checkDeadline, ref truncated);
+                        _traversal.ScanRoot(raw, "asset", spec, host, seenRoots, hits, checkDeadline, ref truncated, diag);
                         if (truncated) break;
                     }
                 }
@@ -142,13 +222,13 @@ namespace UnityTools
                 // Stage 3: 命中关键词的游戏静态类（先用纯元数据过滤，严禁触发无关类型的静态构造函数）
                 if (!truncated)
                 {
-                    var staticTypes = host.FindStaticTypes != null ? host.FindStaticTypes() : DefaultStaticTypes();
-                    foreach (var type in staticTypes)
+                    Func<IEnumerable<Type>> staticProducer = host.FindStaticTypes ?? DefaultStaticTypes;
+                    foreach (var type in SafeRuntimeReader.SafeEnumerate(staticProducer, diag, "type"))
                     {
                         if (checkDeadline()) { truncated = true; break; }
                         if (clock.ElapsedMilliseconds >= 4) { yield return null; clock = Stopwatch.StartNew(); }
-                        if (type == null || !StatScorer.ShouldScanStaticType(type, spec, host, _traversal)) continue;
-                        _traversal.ScanRoot(type, "static-type", spec, host, seenRoots, hits, checkDeadline, ref truncated);
+                        if (type == null || !StatScorer.ShouldScanStaticType(type, spec, host, _traversal, diag)) continue;
+                        _traversal.ScanRoot(type, "static-type", spec, host, seenRoots, hits, checkDeadline, ref truncated, diag);
                         if (truncated) break;
                     }
                 }
@@ -157,16 +237,12 @@ namespace UnityTools
                 if (!truncated && spec.HasKeywords && !spec.HasCurrentValue && host.FindUiTexts != null && !StatScorer.HasDataCandidate(hits) && !checkDeadline())
                 {
                     var uiList = new List<UiTextEntry>();
-                    try
+                    foreach (var entry in SafeRuntimeReader.SafeEnumerate(host.FindUiTexts, diag, "entry"))
                     {
-                        foreach (var entry in host.FindUiTexts())
-                        {
-                            if (checkDeadline()) { truncated = true; break; }
-                            if (entry != null && !String.IsNullOrEmpty(entry.Text))
-                                uiList.Add(entry);
-                        }
+                        if (checkDeadline()) { truncated = true; break; }
+                        if (entry != null && !String.IsNullOrEmpty(entry.Text))
+                            uiList.Add(entry);
                     }
-                    catch { }
 
                     if (uiList.Count > 0 && !truncated)
                     {
@@ -200,35 +276,35 @@ namespace UnityTools
 
                                 if (host.FindMonoBehaviours != null)
                                 {
-                                    foreach (var raw in host.FindMonoBehaviours())
+                                    foreach (var raw in SafeRuntimeReader.SafeEnumerate(host.FindMonoBehaviours, diag, "root"))
                                     {
                                         if (checkDeadline()) { truncated = true; break; }
                                         if (clock.ElapsedMilliseconds >= 4) { yield return null; clock = Stopwatch.StartNew(); }
-                                        _traversal.ScanRoot(raw, "component", valueSpec, host, subSeen, subHits, checkDeadline, ref truncated);
+                                        _traversal.ScanRoot(raw, "component", valueSpec, host, subSeen, subHits, checkDeadline, ref truncated, diag);
                                         if (truncated) break;
                                     }
                                 }
 
                                 if (!truncated && host.FindScriptableObjects != null)
                                 {
-                                    foreach (var raw in host.FindScriptableObjects())
+                                    foreach (var raw in SafeRuntimeReader.SafeEnumerate(host.FindScriptableObjects, diag, "root"))
                                     {
                                         if (checkDeadline()) { truncated = true; break; }
                                         if (clock.ElapsedMilliseconds >= 4) { yield return null; clock = Stopwatch.StartNew(); }
-                                        _traversal.ScanRoot(raw, "asset", valueSpec, host, subSeen, subHits, checkDeadline, ref truncated);
+                                        _traversal.ScanRoot(raw, "asset", valueSpec, host, subSeen, subHits, checkDeadline, ref truncated, diag);
                                         if (truncated) break;
                                     }
                                 }
 
                                 if (!truncated)
                                 {
-                                    var staticTypes = host.FindStaticTypes != null ? host.FindStaticTypes() : DefaultStaticTypes();
-                                    foreach (var type in staticTypes)
+                                    Func<IEnumerable<Type>> staticProducer = host.FindStaticTypes ?? DefaultStaticTypes;
+                                    foreach (var type in SafeRuntimeReader.SafeEnumerate(staticProducer, diag, "type"))
                                     {
                                         if (checkDeadline()) { truncated = true; break; }
                                         if (clock.ElapsedMilliseconds >= 4) { yield return null; clock = Stopwatch.StartNew(); }
-                                        if (type == null || !StatScorer.ShouldScanStaticType(type, valueSpec, host, _traversal)) continue;
-                                        _traversal.ScanRoot(type, "static-type", valueSpec, host, subSeen, subHits, checkDeadline, ref truncated);
+                                        if (type == null || !StatScorer.ShouldScanStaticType(type, valueSpec, host, _traversal, diag)) continue;
+                                        _traversal.ScanRoot(type, "static-type", valueSpec, host, subSeen, subHits, checkDeadline, ref truncated, diag);
                                         if (truncated) break;
                                     }
                                 }
@@ -269,7 +345,8 @@ namespace UnityTools
             for (int i = 0; i < count; ++i)
             {
                 if (clock.ElapsedMilliseconds >= 4) { yield return null; clock = Stopwatch.StartNew(); }
-                candidates.Add(StatScorer.BuildCandidateRow(hits[i], host, _traversal));
+                try { candidates.Add(StatScorer.BuildCandidateRow(hits[i], host, _traversal, diag)); }
+                catch (Exception error) { diag.RecordRootFault(error, "BuildCandidateRow"); }
             }
 
             var result = new JSONObject();
@@ -278,6 +355,7 @@ namespace UnityTools
             result["narrowed"] = narrowed;
             if (truncated) result["truncated"] = true;
             if (uiMatches != null && uiMatches.Count > 0) result["uiMatches"] = uiMatches;
+            if (diag.HasFaults) result["diagnostics"] = diag.ToJson();
             result["candidates"] = candidates;
             yield return result;
         }
@@ -288,6 +366,40 @@ namespace UnityTools
             _searchOrder.Enqueue(id);
             while (_searchOrder.Count > MaxCachedSearches)
                 _searches.Remove(_searchOrder.Dequeue());
+        }
+
+        private static MemberInfo ResolveMapMember(Type ownerType, string mapFieldName, ScanDiagnostics diag)
+        {
+            if (ownerType == null || String.IsNullOrEmpty(mapFieldName)) return null;
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+            for (var cur = ownerType; cur != null; )
+            {
+                var fRes = SafeRuntimeReader.TryRead(() => cur.GetField(mapFieldName, flags), diag, "type", mapFieldName);
+                if (fRes.Ok && fRes.Value != null) return fRes.Value;
+                var pRes = SafeRuntimeReader.TryRead(() => cur.GetProperty(mapFieldName, flags), diag, "type", mapFieldName);
+                if (pRes.Ok && pRes.Value != null)
+                {
+                    var idxLen = SafeRuntimeReader.TryGetIndexParametersLength(pRes.Value, diag);
+                    if (idxLen.Ok && idxLen.Value == 0) return pRes.Value;
+                }
+                var baseRes = SafeRuntimeReader.TryGetBaseType(cur, diag);
+                if (!baseRes.Ok) break;
+                cur = baseRes.Value;
+            }
+            return null;
+        }
+
+        private static object ReadMapObject(object owner, MemberInfo mapMember, StatHost host, ScanDiagnostics diag)
+        {
+            if (owner == null || mapMember == null) return null;
+            var res = SafeRuntimeReader.TryRead(() =>
+            {
+                object val;
+                if (host != null && host.TryReadMember != null && host.TryReadMember(owner, mapMember, out val))
+                    return val;
+                return StatDecoder.ReadMember(mapMember, owner);
+            }, diag, "member", mapMember.Name);
+            return res.Ok ? res.Value : null;
         }
 
         private static IEnumerable<Type> DefaultStaticTypes()

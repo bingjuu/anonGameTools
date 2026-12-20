@@ -16,8 +16,16 @@
     <Compile Include="core/BepInExLogCapture.cs" />
     <Compile Include="core/UiTextCollector.cs" />
     <Compile Include="core/BridgeRouter.cs" />
+    <Compile Include="core/SafeRuntimeReader.cs" />
+    <Compile Include="core/VariableStoreAdapter.cs" />
+    <Compile Include="core/NaninovelVariableStoreAdapter.cs" />
     <Compile Include="core/UnityCoreReflect.cs" />
+    <Compile Include="core/UnityHostReflect.cs" />
+    <Compile Include="core/FontProviders.cs" />
+    <Compile Include="core/FontHooks.cs" />
+    <Compile Include="core/FontSelfHealer.cs" />
     <Compile Include="BridgeProtocol.cs" />
+    <Compile Include="ValueSearch.cs" />
     <Compile Include="Il2CppNativeRuntime.cs" />
     <Compile Include="Il2CppMetadataReader.cs" />
     <Compile Include="Il2CppNativeCollections.cs" />

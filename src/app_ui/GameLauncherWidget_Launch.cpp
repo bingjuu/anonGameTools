@@ -32,10 +32,8 @@
 
 using namespace gamelauncher_detail;
 
-bool GameLauncherWidget::startGameProcess(const QString &program, const QString &workDir, qint64 *pid)
+QProcessEnvironment GameLauncherWidget::buildUnityLaunchEnvironment() const
 {
-    QFile::remove(m_handshakePath);
-    QDir().mkpath(QFileInfo(m_handshakePath).absolutePath());
     QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
     environment.insert("UNITYTOOLS_SESSION_ID", m_session.sessionId);
     environment.insert("UNITYTOOLS_TOKEN", m_session.token);
@@ -44,7 +42,20 @@ bool GameLauncherWidget::startGameProcess(const QString &program, const QString 
     environment.insert("UNITYTOOLS_TRANSLATION_TOKEN", m_translationToken); // 独立于 UNITYTOOLS_TOKEN 的翻译身份
     // 当前会话翻译初始状态：Bridge/端点据此初始化实时闸门（默认启动翻译偏好）
     environment.insert("UNITYTOOLS_TRANSLATION_DEFAULT", m_launchTranslationEnabled ? "1" : "0");
+    const QString preferredFont = m_launchConfig.font_name.trimmed();
+    if (!preferredFont.isEmpty())
+        environment.insert("UNITYTOOLS_FONT_NAME", preferredFont);
+    else
+        environment.remove("UNITYTOOLS_FONT_NAME");
     deployment::applyProxyEnvironment(environment, m_launchConfig);
+    return environment;
+}
+
+bool GameLauncherWidget::startGameProcess(const QString &program, const QString &workDir, qint64 *pid)
+{
+    QFile::remove(m_handshakePath);
+    QDir().mkpath(QFileInfo(m_handshakePath).absolutePath());
+    const QProcessEnvironment environment = buildUnityLaunchEnvironment();
     // 独占全屏失焦必定最小化：全屏改用无边框窗口（Unity 命令行参数，仅全屏时生效，窗口化不受影响）
     QStringList launchArgs{QStringLiteral("-window-mode"), QStringLiteral("borderless")};
     // BepInEx 6 原生识别 --enable-console false，避免首启 BepInEx.cfg 尚未生成时黑框闪烁

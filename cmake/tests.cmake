@@ -327,6 +327,7 @@ agt_register_test(NAME cheat_client TARGET unityToolsCheatClientTests MODE OFFSC
 add_executable(unityToolsBridgeContractTests
     tests/test_bridge_contract_fixture.h
     tests/test_bridge_contract.cpp
+    tests/test_bridge_contract_algebra.cpp
     tests/test_bridge_contract_security.cpp
 )
 target_link_libraries(unityToolsBridgeContractTests PRIVATE
@@ -338,6 +339,15 @@ target_compile_definitions(unityToolsBridgeContractTests PRIVATE
     BRIDGE_PROTOCOL_CS_PATH="${CMAKE_CURRENT_SOURCE_DIR}/bridge/BridgeProtocol.cs"
     HTTP_LISTENER_HOST_CS_PATH="${CMAKE_CURRENT_SOURCE_DIR}/bridge/HttpListenerHost.cs"
 )
+if(TARGET bridge AND CSC_EXE)
+    add_dependencies(unityToolsBridgeContractTests bridge)
+    target_compile_definitions(unityToolsBridgeContractTests PRIVATE
+        CSC_EXE_PATH="${CSC_EXE}"
+        UNITY_BRIDGE_DLL_PATH="${CMAKE_CURRENT_BINARY_DIR}/bridge/UnityToolsBridge.dll"
+        BRIDGE_BEPINEX_DLL_PATH="${CMAKE_CURRENT_SOURCE_DIR}/bridge/refs/BepInEx.dll"
+        BRIDGE_TESTS_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests"
+    )
+endif()
 agt_register_test(NAME bridge_contract TARGET unityToolsBridgeContractTests MODE HIDDEN_MUTED)
 
 # ---------------------------------------------------------------------------
@@ -579,6 +589,7 @@ if(WIN32)
     set_target_properties(native_text_probe_x64 PROPERTIES AUTOMOC OFF AUTORCC OFF AUTOUIC OFF)
     target_compile_definitions(native_text_probe_x64 PRIVATE UNICODE _UNICODE _WIN32_WINNT=0x0A00 WIN32_LEAN_AND_MEAN NOMINMAX)
     target_link_libraries(native_text_probe_x64 PRIVATE kernel32 user32 gdi32)
+    add_dependencies(unityToolsAgentTests native_text_probe_x64)
 
     set(_ut_ntext_probe_x86_exe "$<TARGET_FILE_DIR:anonGameTools>/native_text_probe_x86.exe")
     if(MSVC AND MSVC_VCVARS_X86)

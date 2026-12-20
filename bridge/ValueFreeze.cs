@@ -433,12 +433,24 @@ namespace UnityTools
                     ? entry.TargetScalar
                     : WrapIl2CppNullable(entry.LeafType, entry.TargetScalar, entry.TargetScalar == null))
                 : entry.TargetValue;
-            SetStep(leafParent, leafStep, valueToWrite);
-            object current = leafParent;
-            for (int i = lastIdx - 1; i >= 0 && MustWriteBack(current); --i)
+            bool handledByStore = entry.Steps.Length == 2
+                && entry.Steps[0].Kind == StepKind.Member
+                && entry.Steps[1].Kind == StepKind.DictKey
+                && entry.Steps[1].CachedKey != null
+                && VariableStoreRegistry.TryWrite(
+                    entry.Root,
+                    entry.Steps[0].MemberName,
+                    Convert.ToString(entry.Steps[1].CachedKey, CultureInfo.InvariantCulture),
+                    valueToWrite);
+            if (!handledByStore)
             {
-                SetStep(entry.Chain[i], entry.Steps[i], current);
-                current = entry.Chain[i];
+                SetStep(leafParent, leafStep, valueToWrite);
+                object current = leafParent;
+                for (int i = lastIdx - 1; i >= 0 && MustWriteBack(current); --i)
+                {
+                    SetStep(entry.Chain[i], entry.Steps[i], current);
+                    current = entry.Chain[i];
+                }
             }
             if (readAfter)
                 ResolveChain(entry.Root, entry.Steps, entry.Chain, out after, out declared);

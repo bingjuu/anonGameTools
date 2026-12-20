@@ -2,6 +2,7 @@
 #include "detail/DeploymentInternal.h"
 
 #include "foundation/ConfigManager.h"
+#include "foundation/LogManager.h"
 #include "foundation/SafeFs.h"
 #include <QDir>
 #include <QDirIterator>
@@ -699,7 +700,12 @@ bool ensureXUATIl2Cpp(const QString &gameDir, const AppConfig &config, QString *
         && QFile::exists(gameDir + "/BepInEx/config/AutoTranslatorConfig.ini");
     if (complete) {
         if (!ensureSmartXuatIni(gameDir, config, err)) return false;
-        ensureFont(gameDir, config, nullptr);
+        QString fontErr;
+        if (!ensureFont(gameDir, config, &fontErr)) {
+            LogManager::instance().addLog(
+                QStringLiteral("⚠ ensureFont: ")
+                + (fontErr.isEmpty() ? detail::text("字体部署失败", "Font deployment failed") : fontErr));
+        }
         return configureTranslationLaunch(gameDir, config, true, err)
             && ensureBridge(gameDir, true, err);
     }
@@ -719,8 +725,13 @@ bool ensureXUATIl2Cpp(const QString &gameDir, const AppConfig &config, QString *
                     QString::number(config.max_concurrency), nullptr);
     setXuatIniValue(gameDir, "General", "MaxTranslationsPerRequest",
                     QString::number(config.max_batch_lines), nullptr);
-    // TMP 中文字体回退（IL2CPP 游戏同样可能用 TMP 渲染中文）+ IL2CPP Bridge（提供通用 TMP 字体回退）
-    ensureFont(gameDir, config, nullptr);
+    // 字体：复制/安装内置字体并清理工具托管的 XUAT 字体键（运行时多引擎字体回退由 UnityToolsBridge 提供）
+    QString fontErr;
+    if (!ensureFont(gameDir, config, &fontErr)) {
+        LogManager::instance().addLog(
+            QStringLiteral("⚠ ensureFont: ")
+            + (fontErr.isEmpty() ? detail::text("字体部署失败", "Font deployment failed") : fontErr));
+    }
     // IL2CPP 变体端点插件部署成功才切端点
     return configureTranslationLaunch(gameDir, config, true, err)
         && ensureBridge(gameDir, true, err);

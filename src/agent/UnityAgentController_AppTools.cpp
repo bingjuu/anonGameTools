@@ -193,15 +193,26 @@ void UnityAgentController::handleBridge(const QString &id, const QString &path, 
     if (!sameSession()) { fail(QStringLiteral("session-changed")); return; }
     m_bridgeId.clear();
     const auto result = envelope["result"].toObject(); const auto state = envelope["state"].toString();
+    const auto isFailureState = [](const QString &s) {
+        return s == QLatin1String("not-executed")
+            || s == QLatin1String("faulted")
+            || s == QLatin1String("error")
+            || s == QLatin1String("failed")
+            || s == QLatin1String("cancelled");
+    };
     rememberReferences(result);
     if (m_stage == "demosaic-get" || m_stage == "demosaic-set") {
-        const bool failed = !errorIn(envelope).isEmpty() || state == "not-executed" || state == "unknown" || state == "executed-unverified";
+        const bool failed = !errorIn(envelope).isEmpty() || isFailureState(state) || state == "unknown" || state == "executed-unverified";
         const auto configs = failed ? QJsonObject{} : result.value("configs").toObject();
         if (m_stage == "demosaic-set") {
             const auto guid = m_demosaic.value("guid").toString();
             const auto reloadError = result.value("reloadErrors").toObject().value(guid).toString();
             if (state == "unknown" || state == "executed-unverified") completeDemosaicConfig({}, "unknown", errorIn(envelope).isEmpty() ? state : errorIn(envelope));
             else if (!reloadError.isEmpty()) completeDemosaicConfig({}, "reload-failed", reloadError);
+            else if (isFailureState(state) || !errorIn(envelope).isEmpty()) {
+                const auto err = errorIn(envelope);
+                completeDemosaicConfig({}, "reload-failed", err.isEmpty() ? state : err);
+            }
             else completeDemosaicConfig(configs.value(guid).toObject(), configs.contains(guid) ? "read-back" : "not-loaded");
             return;
         }
@@ -235,17 +246,17 @@ void UnityAgentController::handleBridge(const QString &id, const QString &path, 
             completeTool(result);
             return;
         }
-        if (state == "not-executed" || (!errorIn(envelope).isEmpty() && state != "unknown")) {
+        if (isFailureState(state) || (!errorIn(envelope).isEmpty() && state != "unknown")) {
             QString err = errorIn(envelope);
-            if (err.isEmpty()) {
+            if (err.isEmpty() || err == state) {
                 for (const auto &item : result.value("results").toArray()) {
                     const auto rowErr = item.toObject().value("error").toString();
                     if (!rowErr.isEmpty()) { err = rowErr; break; }
                 }
             }
-            if (err.isEmpty()) err = QStringLiteral("all-actions-failed");
+            if (err.isEmpty()) err = (state.isEmpty() || state == QLatin1String("not-executed")) ? QStringLiteral("all-actions-failed") : state;
             QJsonObject extra;
-            for (const char *field : {"results", "applied", "verified", "failed", "undoStackDepth", "activeCheats"})
+            for (const char *field : {"results", "applied", "verified", "failed", "undoStackDepth", "activeCheats", "exceptionType", "route"})
                 if (result.contains(field)) extra[field] = result.value(field);
             toolError(err, state.isEmpty() ? QStringLiteral("not-executed") : state, extra);
             return;
@@ -279,7 +290,15 @@ void UnityAgentController::handleBridge(const QString &id, const QString &path, 
         }
         fail(errorIn(envelope).isEmpty() ? state : errorIn(envelope), "unknown"); return;
     }
-    if (!errorIn(envelope).isEmpty() || state == "not-executed") { toolError(errorIn(envelope), state); return; }
+    if (!errorIn(envelope).isEmpty() || isFailureState(state)) {
+        const QString rawErr = errorIn(envelope);
+        const QString err = rawErr.isEmpty() ? (state.isEmpty() ? QStringLiteral("bridge-fault") : state) : rawErr;
+        QJsonObject extra;
+        for (const char *field : {"exceptionType", "route"})
+            if (result.contains(field)) extra[field] = result.value(field);
+        toolError(err, state.isEmpty() ? QStringLiteral("faulted") : state, extra);
+        return;
+    }
     if (m_stage == "mosaic-inspect") {
         const auto cacheMember = [this](const QString &objId, const QString &type, const QString &memberName, bool writable) {
             if (objId.isEmpty() || memberName.isEmpty()) return;

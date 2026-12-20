@@ -211,7 +211,7 @@ bool hasPluginDll(const QString &gameDir, const QString &nameContains); // BepIn
 QString findToolFile(const QString &relPath); // 从 applicationDirPath 向上找随包工具文件（如 bridge/UnityToolsBridge.dll）
 bool setConsoleEnabled(const QString &gameDir, bool enabled, QString *err); // BepInEx.cfg [Logging.Console] Enabled=true/false
 bool writeConsoleEnabled(const QString &gameDir, QString *err); // 兼容旧测试：等价于 setConsoleEnabled(gameDir, true, err)
-bool ensureFont(const QString &gameDir, const AppConfig &config, QString *err); // 内置字体部署（复制+安装+ini 写 OverrideFont/FallbackFontTextMeshPro）
+bool ensureFont(const QString &gameDir, const AppConfig &config, QString *err); // 内置字体部署（复制+安装+清理工具管理的 XUAT 字体键；运行时回退由 Bridge 接管）
 QString pickMachineFontName(const QString &fontsDir);  // 机器级字体名选择（Unity 只枚举机器级；测试用可传自定义目录）
 bool installFontMachineWide(); // Maple 机器级安装（需管理员；--install-font 提权模式与部署时静默尝试共用）
 bool setXuatIniValue(const QString &gameDir, const QString &section, const QString &key,

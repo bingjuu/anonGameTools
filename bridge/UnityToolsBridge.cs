@@ -4,7 +4,6 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using UnityEngine;
 using BepInEx;
 using BepInEx.Logging;
 using SimpleJSON;
@@ -37,11 +36,11 @@ namespace UnityTools
         private static ProgressionHost _progressionHost;
         private static CommonRouteDeps _commonRoutes;
         private static readonly CodeInspector _codeInspector = new CodeInspector();
-        private static readonly Func<float> _getTimeScale = () => Time.timeScale;
+        private static readonly Func<float> _getTimeScale = () => UnityHostReflect.GetTimeScale(1f);
         private static readonly Func<float> _getFixedDelta = () => UnityCoreReflect.GetFixedDeltaTime(0.02f);
-        private static readonly Action<float, float> _writeTime = (ts, fd) => { Time.timeScale = ts; UnityCoreReflect.TrySetFixedDeltaTime(fd); };
+        private static readonly Action<float, float> _writeTime = (ts, fd) => { UnityHostReflect.TrySetTimeScale(ts); UnityCoreReflect.TrySetFixedDeltaTime(fd); };
         private static readonly Action _applySpeedAction = ApplySpeed;
-        private static readonly Action _tickDemosaicAction = () => SafeRendererDemosaic.Tick(Time.realtimeSinceStartup);
+        private static readonly Action _tickDemosaicAction = () => SafeRendererDemosaic.Tick(UnityHostReflect.GetRealtimeSinceStartup(0f));
 
         private int _tickCount;
 
@@ -67,23 +66,20 @@ namespace UnityTools
         private void Awake()
         {
             _log = Logger;
-            if (TranslationState.HasXuat())
-            {
-                FontFallback.ShouldAttach = () => TranslationState.HasXuat() && (TranslationGate.IsOpen || TranslationSuppressor.AllowCachedApply);
-                FontFallback.Install(_log.LogInfo);
-            }
+            FontFallback.EnqueueMainThread = action => _mainQueue.Enqueue(action);
+            FontFallback.Install(_log.LogInfo);
             SafeRendererDemosaic.Install(_log.LogInfo);
             if (_objectAccess == null)
             {
                 _objectAccess = new ObjectAccess();
                 _objectAccess.IsAlive = MonoBridgeHosts.IsAlive;
                 _objectAccess.SceneGraph = (target, result, offset) => MonoBridgeHosts.SceneGraph(_objectAccess, target, result, offset);
-                _objectAccess.NameOf = value => value is UnityEngine.Object ? ((UnityEngine.Object)value).name : null;
+                _objectAccess.NameOf = value => UnityHostReflect.GetObjectName(value);
             }
             if (_entries == null)
             {
                 _entries = new GameEntries();
-                _entries.IsAlive = value => MonoBridgeHosts.IsAlive(value) && (!(value is Component) || ((Component)value).gameObject != null && ((Component)value).gameObject.scene.isLoaded);
+                _entries.IsAlive = value => MonoBridgeHosts.IsAlive(value) && (!UnityHostReflect.IsComponent(value) || UnityHostReflect.IsObjectInLoadedScene(value));
                 _entries.ResolveObject = id => _objectAccess.ResolveForBridge(id);
                 _entries.RegisterObject = _objectAccess.Register;
                 _entries.CaptureOutput = BepInExLogCapture.CaptureOutput;
@@ -116,6 +112,7 @@ namespace UnityTools
                 _protocol = new BridgeProtocol(_sessionId, _token, ProcessId(), "mono",
                     action => _mainQueue.Enqueue(action), Route);
                 _protocol.FrameRoute = FrameRoute;
+                _protocol.OnFrameError = BridgeRouter.CreateRateLimitedErrorLogger(msg => _log?.LogWarning(msg));
                 _protocol.OnSessionClosed = () => {
                     try { SpeedNode(new JSONObject { ["multiplier"] = 1f }); } catch { }
                     try { _valueFreeze.ClearAll(); } catch { }
@@ -126,7 +123,7 @@ namespace UnityTools
                 BridgeRouter.WriteHandshakeFile(_handshakePath, _sessionId, ProcessId(), "mono", _host.Port, "1",
                     msg => _log?.LogWarning(msg));
                 UnityCoreReflect.TrySetRunInBackground(true);
-                FocusGuard.PatchGameHandlers(AppDomain.CurrentDomain.GetAssemblies(), typeof(MonoBehaviour), _log.LogWarning, _log.LogInfo);
+                FocusGuard.PatchGameHandlers(AppDomain.CurrentDomain.GetAssemblies(), UnityHostReflect.MonoBehaviourType, _log.LogWarning, _log.LogInfo);
                 System.Threading.Interlocked.Exchange(ref _quittingRan, 0);
                 if (!_quittingHooked)
                 {
@@ -143,7 +140,7 @@ namespace UnityTools
                     if (String.Equals(guid, SafeRendererDemosaic.PluginGuid, StringComparison.OrdinalIgnoreCase))
                         return SafeRendererDemosaic.Config;
                     PluginInfo info;
-                    return BepInEx.Bootstrap.Chainloader.PluginInfos.TryGetValue(guid, out info) && info.Instance != null ? info.Instance.Config : null;
+                    return BepInEx.Bootstrap.Chainloader.PluginInfos.TryGetValue(guid, out info) && !ReferenceEquals(info.Instance, null) ? info.Instance.Config : null;
                 };
                 _mosaicHost = MonoBridgeHosts.BuildMosaicHost(_objectAccess);
                 _commonRoutes.MosaicHost = _mosaicHost;
@@ -211,38 +208,28 @@ namespace UnityTools
 
         private static JSONNode CapabilitiesNode()
         {
-            foreach (var component in UnityCoreReflect.FindObjectsOfTypeAll<MonoBehaviour>())
+            foreach (var component in UnityCoreReflect.FindObjectsOfTypeAll(UnityHostReflect.MonoBehaviourType))
             {
-                if (component != null && component.gameObject != null && component.gameObject.scene.isLoaded)
+                if (UnityHostReflect.IsObjectInLoadedScene(component))
                     _entries.RegisterProvider(component, null);
             }
             var providers = _entries.ProviderRows();
             var consoles = _entries.DiscoverConsoles(AppDomain.CurrentDomain.GetAssemblies());
-            var result = new JSONObject();
-            result["runtime"] = "mono";
-            result["pid"] = ProcessId();
-            result["bridgeVersion"] = "1.0.0";
-            result["protocolVersion"] = "1";
-            result["port"] = _host == null ? 0 : _host.Port;
-            result["objects"] = BridgeRouter.Capability("available", "UnityEngine reflection/object bridge");
-            result["types.search"] = BridgeRouter.Capability("available", "loaded game assembly metadata only; no getters executed");
-            result["members.read"] = BridgeRouter.Capability("available", "Mono reflection");
-            result["members.write"] = BridgeRouter.Capability("available", "Mono reflection with read-back");
-            result["methods.invoke"] = BridgeRouter.Capability("available", "inspected non-generic non-ref/out methods");
-            result["playDataProviders"] = providers;
-            result["gameConsoles"] = consoles;
-            result["playData"] = BridgeRouter.Capability(providers.Count > 0 ? "available" : "unavailable", "explicit GetCurrentPlayData provider selection; snapshot only");
-            result["gameConsole"] = BridgeRouter.Capability(consoles.Count > 0 ? "available" : "unavailable", "identified IngameDebugConsole / Quantum Console API only; output is logs captured during the call; submission is not verification");
-            result["translation.control"] = BridgeRouter.Capability(TranslationSuppressor.EnsurePatched() ? "available" : "unavailable", TranslationSuppressor.ControlReason);
-            result["mosaic"] = BridgeRouter.Capability("available", "read-only name match on renderer/UI graphic materials and camera effects");
-            result["demosaic.actions"] = BridgeRouter.Capability(DemosaicBridge.ActionsAvailable ? "available" : "unavailable", DemosaicBridge.ActionsReason);
-            result["timeScale"] = BridgeRouter.Capability("available", "game speed multiplier re-applied every frame; game pause preserved");
-            result["values.search"] = BridgeRouter.Capability("available", "read-only field scan of live MonoBehaviours, ScriptableObjects and game statics, up to two levels deep; no getters");
-            result["methods.hook"] = BridgeRouter.Capability("available", "Harmony skip prefix and constant return value on inspected game methods; inlined callers may bypass it; cleared on session close");
-            result["cheats"] = BridgeRouter.Capability("available", "player/world inspection, value freeze, noclip, safe teleport, and constant-return-value method hooks; cleared on session close");
-            result["progression"] = BridgeRouter.Capability("available", "read-only progression/story/achievement/condition state, ScriptableObject and TextAsset inspection");
-            result["code"] = BridgeRouter.Capability("available", "Mono.Cecil in-memory cross-reference and compact pseudo-IL reader; no disk locks");
-            return result;
+            return BridgeRouter.BuildCapabilities(new CapabilitiesInput
+            {
+                Runtime = "mono",
+                Pid = ProcessId(),
+                BridgeVersion = "1.0.0",
+                ProtocolVersion = "1",
+                Port = _host == null ? 0 : _host.Port,
+                PlayDataProviders = providers,
+                GameConsoles = consoles,
+                TranslationControlAvailable = TranslationSuppressor.EnsurePatched(),
+                TranslationControlReason = TranslationSuppressor.ControlReason,
+                DemosaicActionsAvailable = DemosaicBridge.ActionsAvailable,
+                DemosaicActionsReason = DemosaicBridge.ActionsReason,
+                IncludeCodeInspector = true
+            });
         }
 
         private static JSONNode FindObjectsNode(JSONNode args)
@@ -264,12 +251,16 @@ namespace UnityTools
 
         private static string ErrorEnvelope(string requestId, string state, string reason)
         {
+            var effectiveState = String.IsNullOrEmpty(state) ? "faulted" : state;
             var result = new JSONObject();
+            result["protocolVersion"] = "2";
+            result["ok"] = false;
             result["sessionId"] = _sessionId ?? "";
             result["pid"] = ProcessId();
+            result["runtime"] = "mono";
             result["requestId"] = requestId ?? "";
-            result["state"] = state;
-            result["error"] = reason;
+            result["state"] = effectiveState;
+            result["error"] = String.IsNullOrEmpty(reason) ? effectiveState : reason;
             return result.ToString();
         }
     }

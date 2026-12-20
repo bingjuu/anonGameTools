@@ -37,7 +37,7 @@ namespace UnityTools
         // 纯渲染/序列化/补间/音频/异步第三方库程序集：不含玩家游戏状态（保留 Naninovel/Utage/Fungus/Yarn/PlayMaker/TkCommon 等游戏框架）
         private static readonly string[] ThirdPartyLibraryPrefixes =
         {
-            "MessagePack", "UniTask", "DOTween", "DG.Tweening", "Live2D", "ShapesRuntime", "ChocDino",
+            "MessagePack", "UniTask", "UniRx", "DOTween", "DG.Tweening", "Live2D", "ShapesRuntime", "ChocDino",
             "Newtonsoft", "Cysharp", "Spine", "MemoryPack", "ZString", "VContainer", "FMOD",
             "CriWare", "LitJson", "Google.Protobuf", "FlatBuffers", "Sirenix", "OdinSerializer"
         };
@@ -52,7 +52,9 @@ namespace UnityTools
                 var list = new List<CachedAssembly>();
                 foreach (var assembly in assemblies)
                 {
-                    var assemblyName = assembly.GetName().Name ?? "";
+                    string assemblyName;
+                    try { assemblyName = assembly.GetName().Name ?? ""; }
+                    catch { continue; }
                     if (Excluded(assemblyName)) continue;
                     Type[] types;
                     try { types = assembly.GetTypes(); }
@@ -106,8 +108,14 @@ namespace UnityTools
                         checkedInSlice = 0;
                     }
                     ++checkedInSlice;
-                    if (type == null || type.IsInterface || type.IsPointer || type.IsByRef) continue;
-                    var fullName = type.FullName ?? "";
+                    if (type == null) continue;
+                    string fullName;
+                    try
+                    {
+                        if (type.IsInterface || type.IsPointer || type.IsByRef) continue;
+                        fullName = type.FullName ?? "";
+                    }
+                    catch { continue; }
                     if (fullName.Length == 0) continue;
                     JSONArray members, methods;
                     MatchingMembersAndMethods(type, needle, out members, out methods);
@@ -145,18 +153,22 @@ namespace UnityTools
         // 遇到 System.Object / UnityEngine.Object / Il2Cpp 基类即停。供 inspect_object 及后续扫描器复用。
         public static List<MemberInfo> CollectHierarchyMembers(Type type, bool staticOnly = false)
         {
+            return CollectHierarchyMembers(type, staticOnly, null);
+        }
+
+        internal static List<MemberInfo> CollectHierarchyMembers(Type type, bool staticOnly, ScanDiagnostics diag)
+        {
             var result = new List<MemberInfo>();
             if (type == null) return result;
             var seenMembers = new HashSet<string>(StringComparer.Ordinal);
             var seenMethods = new HashSet<MethodInfo>();
             var flags = (staticOnly ? BindingFlags.Static : BindingFlags.Instance | BindingFlags.Static)
                 | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
-            for (var current = type; current != null && !IsHierarchyStop(current); current = current.BaseType)
+            for (var current = type; current != null && !IsHierarchyStop(current); )
             {
-                MemberInfo[] declared;
-                try { declared = current.GetMembers(flags); }
-                catch { break; }
-                foreach (var member in declared)
+                var membersRes = SafeRuntimeReader.TryGetMembers(current, flags, diag);
+                if (!membersRes.Ok) break;
+                foreach (var member in membersRes.Value)
                 {
                     var field = member as FieldInfo;
                     var property = member as PropertyInfo;
@@ -166,7 +178,8 @@ namespace UnityTools
                     }
                     else if (property != null)
                     {
-                        if (property.GetIndexParameters().Length == 0 && seenMembers.Add(property.Name)) result.Add(property);
+                        var idxLen = SafeRuntimeReader.TryGetIndexParametersLength(property, diag);
+                        if (idxLen.Ok && idxLen.Value == 0 && seenMembers.Add(property.Name)) result.Add(property);
                     }
                     else
                     {
@@ -179,6 +192,9 @@ namespace UnityTools
                         }
                     }
                 }
+                var baseRes = SafeRuntimeReader.TryGetBaseType(current, diag);
+                if (!baseRes.Ok) break;
+                current = baseRes.Value;
             }
             return result;
         }
@@ -187,26 +203,39 @@ namespace UnityTools
         // 本类型自己声明了非 const 静态字段或静态属性（IL2CPP 投影把静态字段变成属性）→ "static-members"。只看元数据，不调用 getter。
         public static JSONArray Hints(Type type)
         {
+            return Hints(type, null);
+        }
+
+        internal static JSONArray Hints(Type type, ScanDiagnostics diag)
+        {
             var hints = new JSONArray();
             var staticMembers = false;
             var seenSingletons = new HashSet<string>(StringComparer.Ordinal);
             const BindingFlags staticFlags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.DeclaredOnly;
-            for (var current = type; current != null && !IsHierarchyStop(current); current = current.BaseType)
+            for (var current = type; current != null && !IsHierarchyStop(current); )
             {
-                MemberInfo[] members;
-                try { members = current.GetMembers(staticFlags); }
-                catch { break; }
-                foreach (var member in members)
+                var membersRes = SafeRuntimeReader.TryGetMembers(current, staticFlags, diag);
+                if (!membersRes.Ok) break;
+                foreach (var member in membersRes.Value)
                 {
                     var field = member as FieldInfo;
                     var property = member as PropertyInfo;
                     var name = member.Name ?? "";
                     if (field == null && property == null || name.IndexOf('<') >= 0 || name.StartsWith("Native", StringComparison.Ordinal) && name.Contains("Ptr")) continue;
-                    if (property != null && property.GetIndexParameters().Length > 0) continue;
-                    var memberType = field != null ? field.FieldType : property.PropertyType;
+                    if (property != null)
+                    {
+                        var idxLen = SafeRuntimeReader.TryGetIndexParametersLength(property, diag);
+                        if (!idxLen.Ok || idxLen.Value > 0) continue;
+                    }
+                    var memberTypeRes = SafeRuntimeReader.TryGetMemberType(member, diag);
+                    if (!memberTypeRes.Ok) continue;
+                    var memberType = memberTypeRes.Value;
                     if (memberType == type && (field == null || !field.IsLiteral) && seenSingletons.Add(name)) hints.Add("singleton:" + name);
                     if (current == type && (field == null || !field.IsLiteral)) staticMembers = true;
                 }
+                var baseRes = SafeRuntimeReader.TryGetBaseType(current, diag);
+                if (!baseRes.Ok) break;
+                current = baseRes.Value;
             }
             if (staticMembers) hints.Add("static-members");
             return hints;
@@ -248,7 +277,13 @@ namespace UnityTools
                 var name = member.Name ?? "";
                 var field = member as FieldInfo;
                 var property = member as PropertyInfo;
-                if (field != null || (property != null && property.GetIndexParameters().Length == 0))
+                bool isNonIndexedProp = false;
+                if (property != null)
+                {
+                    var idxLen = SafeRuntimeReader.TryGetIndexParametersLength(property, null);
+                    isNonIndexedProp = idxLen.Ok && idxLen.Value == 0;
+                }
+                if (field != null || isNonIndexedProp)
                 {
                     if (members.Count < 12 && name.ToLowerInvariant().Contains(needle))
                         members.Add(name);
@@ -268,235 +303,13 @@ namespace UnityTools
         }
     }
 
-    // 数值搜索（Ruling 29）：只读根对象的基元/字符串/枚举/decimal/Nullable 字段，以及字段所指游戏对象的同类字段（最深两层，带环保护），不调用 getter。
-    // 带已知 searchId 只复查那次的命中；每满 4 ms 让出一帧（Task 25 帧预算）。两个运行时共用：IL2CPP 用 IsField 只认字段投影属性。
-    public sealed class ValueSearch
-    {
-        private sealed class Hit { public object root; public MemberInfo[] path; }
-        private sealed class ReferenceEqualityComparer : IEqualityComparer<object>
-        {
-            public static readonly ReferenceEqualityComparer Instance = new ReferenceEqualityComparer();
-            public new bool Equals(object x, object y) { return ReferenceEquals(x, y); }
-            public int GetHashCode(object obj) { return obj == null ? 0 : RuntimeHelpers.GetHashCode(obj); }
-        }
-        private const BindingFlags Declared = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
-        private readonly Dictionary<string, List<Hit>> searches = new Dictionary<string, List<Hit>>();
-        private readonly Dictionary<Type, List<MemberInfo>> instanceMembers = new Dictionary<Type, List<MemberInfo>>();
-        private readonly Dictionary<Type, List<MemberInfo>> staticMembers = new Dictionary<Type, List<MemberInfo>>();
-        public Func<MemberInfo, bool> IsField = member => member is FieldInfo && !((FieldInfo)member).IsLiteral;
-        public Func<object, object> Project = value => value;
-        public Func<object, bool> IsAlive = value => value != null;
-        public Func<object, string> NameOf = value => null;
-        public Func<object, string> Register;
-        public Func<Type, bool> StaticReady;
-
-        private string lastFresh;
-        public void Clear() { searches.Clear(); lastFresh = null; }
-
-        // 静态根：已加载的游戏程序集里的非泛型、非枚举定义类型（排除系统/引擎/纯第三方库程序集）。
-        // 跳过编译器生成的 <PrivateImplementationDetails>：其静态字段是 RVA 常量块，IL2CPP 投影读取会使游戏崩溃（be.788 实测）
-        public static IEnumerable<object> StaticRoots()
-        {
-            foreach (var entry in TypeSearch.GetGameAssemblies())
-            {
-                if (TypeSearch.IsThirdPartyLibraryAssembly(entry.Name)) continue;
-                foreach (var type in entry.Types)
-                    if (type != null && !type.IsInterface && !type.IsEnum && !type.ContainsGenericParameters && !type.Name.Contains("PrivateImplementationDetails"))
-                        yield return type;
-            }
-        }
-
-        public IEnumerable<JSONNode> Search(JSONNode args, IEnumerable<object> roots)
-        {
-            return Search(args, roots, null);
-        }
-
-        public IEnumerable<JSONNode> Search(JSONNode args, IEnumerable<object> roots, Func<bool> nearDeadline)
-        {
-            var text = args["text"].Value ?? "";
-            var searchId = args["searchId"].Value;
-            List<Hit> previous = null;
-            var narrowing = !String.IsNullOrEmpty(searchId) && searches.TryGetValue(searchId, out previous);
-            if (!narrowing)
-            {
-                // 新的首次搜索释放上一次首次搜索（及其缩小链）保存的命中，只占一份内存
-                if (lastFresh != null) searches.Remove(lastFresh);
-                lastFresh = searchId = Guid.NewGuid().ToString("N");
-            }
-            var hits = new List<Hit>();
-            var rows = new JSONArray();
-            var checkDeadline = nearDeadline ?? (() => BridgeProtocol.IsNearActiveDeadline(1000));
-            var truncated = false;
-            var clock = Stopwatch.StartNew();
-            foreach (var item in narrowing ? (IEnumerable<object>)previous : roots)
-            {
-                if (!narrowing && checkDeadline()) { truncated = true; break; }
-                if (narrowing) Recheck((Hit)item, text, hits, rows); else Scan(item, text, hits, rows);
-                if (clock.ElapsedMilliseconds >= 4) { yield return null; clock = Stopwatch.StartNew(); }
-            }
-            searches[searchId] = hits;
-            var result = new JSONObject { ["searchId"] = searchId, ["candidates"] = rows, ["total"] = rows.Count, ["narrowed"] = narrowing };
-            if (truncated) result["truncated"] = true;
-            yield return result;
-        }
-
-        private void Scan(object root, string text, List<Hit> hits, JSONArray rows)
-        {
-            List<MemberInfo> members;
-            var staticRoot = root as Type;
-            try
-            {
-                if (staticRoot != null)
-                {
-                    if (staticRoot.IsEnum || staticRoot.IsInterface || staticRoot.ContainsGenericParameters) return;
-                    if (StaticReady != null && !StaticReady(staticRoot)) return;
-                    members = StaticMembers(staticRoot);
-                }
-                else
-                {
-                    root = Project(root);
-                    if (!IsAlive(root)) return;
-                    members = Members(root.GetType());
-                }
-            }
-            catch { return; }
-            var visited = new HashSet<object>(ReferenceEqualityComparer.Instance);
-            if (staticRoot == null && !root.GetType().IsValueType) visited.Add(root);
-            ScanMembers(root, staticRoot != null ? null : root, members, new List<MemberInfo>(3), 0, visited, text, hits, rows);
-        }
-
-        private void ScanMembers(object root, object owner, List<MemberInfo> members, List<MemberInfo> path, int depth, HashSet<object> visited, string text, List<Hit> hits, JSONArray rows)
-        {
-            for (int i = 0; i < members.Count; ++i)
-            {
-                var member = members[i];
-                path.Add(member);
-                try
-                {
-                    var declared = MemberType(member);
-                    if (Plain(declared)) { Match(root, path, Read(member, owner), declared, text, hits, rows); continue; }
-                    if (depth >= 2 || !Nested(declared)) continue;
-                    var child = Project(Read(member, owner));
-                    if (!IsAlive(child) || !Nested(child.GetType())) continue;
-                    if (!child.GetType().IsValueType && !visited.Add(child)) continue;
-                    ScanMembers(root, child, Members(child.GetType()), path, depth + 1, visited, text, hits, rows);
-                }
-                catch { }
-                finally { path.RemoveAt(path.Count - 1); }
-            }
-        }
-
-        private void Recheck(Hit hit, string text, List<Hit> hits, JSONArray rows)
-        {
-            try
-            {
-                if (!IsAlive(hit.root)) return;
-                var current = hit.root is Type ? null : hit.root;
-                object value = null;
-                for (int i = 0; i < hit.path.Length; ++i)
-                {
-                    value = Read(hit.path[i], current);
-                    if (i < hit.path.Length - 1)
-                    {
-                        value = Project(value);
-                        if (!IsAlive(value)) return;
-                        current = value;
-                    }
-                }
-                Match(hit.root, hit.path, value, MemberType(hit.path[hit.path.Length - 1]), text, hits, rows);
-            }
-            catch { }
-        }
-
-        private void Match(object root, IList<MemberInfo> path, object value, Type declaredType, string text, List<Hit> hits, JSONArray rows)
-        {
-            if (value == null) return;
-            object unwrapped;
-            Type unwrappedType;
-            bool hasNullable;
-            if (NullableValue.TryUnwrap(value, declaredType, out unwrapped, out unwrappedType, out hasNullable))
-            {
-                if (!hasNullable || unwrapped == null) return;
-                value = unwrapped;
-            }
-            if (Convert.ToString(value, CultureInfo.InvariantCulture) != text) return;
-            var type = root as Type ?? root.GetType();
-            var pathArray = new MemberInfo[path.Count];
-            var member = new JSONArray();
-            for (int i = 0; i < path.Count; ++i) { pathArray[i] = path[i]; member.Add(path[i].Name); }
-            var row = new JSONObject { ["objectId"] = Register(root), ["type"] = type.AssemblyQualifiedName,
-                ["name"] = NameOf(root) ?? type.Name, ["member"] = member, ["value"] = text };
-            if (root is Type) row["source"] = "static-type";
-            hits.Add(new Hit { root = root, path = pathArray });
-            rows.Add(row);
-        }
-
-        // 实例字段：沿基类链收集，遇到引擎/系统基类（MonoBehaviour 等）即停；按类型缓存
-        private List<MemberInfo> Members(Type type)
-        {
-            List<MemberInfo> members;
-            if (instanceMembers.TryGetValue(type, out members)) return members;
-            members = new List<MemberInfo>();
-            for (var current = type; current != null && GameType(current); current = current.BaseType)
-                members.AddRange(current.GetMembers(BindingFlags.Instance | Declared).Where(IsField));
-            return instanceMembers[type] = members;
-        }
-
-        // 静态字段：按类型缓存，避免每次扫描重复反射 4,000+ 类型与数万 NativeFieldInfoPtr_*
-        private List<MemberInfo> StaticMembers(Type type)
-        {
-            List<MemberInfo> members;
-            if (staticMembers.TryGetValue(type, out members)) return members;
-            members = type.GetMembers(BindingFlags.Static | Declared).Where(IsField).ToList();
-            return staticMembers[type] = members;
-        }
-
-        private static Type MemberType(MemberInfo member) { return member is FieldInfo ? ((FieldInfo)member).FieldType : ((PropertyInfo)member).PropertyType; }
-        private static object Read(MemberInfo member, object owner) { return member is FieldInfo ? ((FieldInfo)member).GetValue(owner) : ((PropertyInfo)member).GetValue(owner, null); }
-        private static bool Plain(Type type)
-        {
-            if (type == null) return false;
-            var underlying = NullableValue.UnderlyingType(type);
-            if (underlying != null) type = underlying;
-            return NullableValue.IsPlainScalar(type);
-        }
-
-        // 只下钻到普通游戏对象/结构体：不进集合、不进 UnityEngine.Object（它们本身就是根）、不进系统/引擎/第三方库类型
-        private static bool Nested(Type type)
-        {
-            if (Plain(type) || !GameType(type) || typeof(IEnumerable).IsAssignableFrom(type)) return false;
-            for (var current = type; current != null; current = current.BaseType)
-                if (current.FullName == "UnityEngine.Object") return false;
-            return true;
-        }
-
-        private static bool GameType(Type type)
-        {
-            if (type == null) return false;
-            var name = type.FullName ?? "";
-            if (name.Length == 0) return false;
-            if (name.StartsWith("System.", StringComparison.Ordinal)
-                || name.StartsWith("Microsoft.", StringComparison.Ordinal)
-                || name.StartsWith("Il2CppSystem.", StringComparison.Ordinal)
-                || name.StartsWith("UnityEngine.", StringComparison.Ordinal)
-                || name.StartsWith("Unity.", StringComparison.Ordinal)
-                || name.StartsWith("TMPro.", StringComparison.Ordinal)
-                || name.StartsWith("Il2CppInterop.", StringComparison.Ordinal)
-                || name.StartsWith("BepInEx.", StringComparison.Ordinal)
-                || name.StartsWith("SimpleJSON.", StringComparison.Ordinal)
-                || name.StartsWith("UnityTools.", StringComparison.Ordinal))
-                return false;
-            var asmName = type.Assembly != null ? (type.Assembly.GetName().Name ?? "") : "";
-            return !TypeSearch.ExcludedFromValueScan(asmName);
-        }
-    }
-
     public sealed class BridgeProtocol
     {
         private sealed class RequestRecord
         {
             public string fingerprint;
             public long deadline;
+            public long budgetMs;
             public string state = "queued";
             public string response;
             public string outcome;
@@ -520,6 +333,42 @@ namespace UnityTools
         public bool HasPendingFrames { get { return Thread.VolatileRead(ref _pendingFrames) > 0; } }
         public Func<string, JSONNode, IEnumerable<JSONNode>> FrameRoute;
         public Action OnSessionClosed;
+        public Action<string, Exception> OnFrameError;
+
+        private static readonly HashSet<string> ValidationRejectionCodes = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "arguments-must-be-object", "search-id-not-found", "stale-reference", "member-path-required",
+            "object-not-found", "method-inspection-required", "game-method-required", "game-type-required",
+            "candidate-selection-mismatch", "method-signature-required", "method-signature-mismatch",
+            "readonly-member", "stale-value", "unknown-operation", "query-required", "query-or-value-required"
+        };
+
+        public static bool IsSuccessState(string state)
+        {
+            return state == "completed" || state == "verified" || state == "executed"
+                || state == "submitted" || state == "partial";
+        }
+
+        internal static string FormatError(Exception error, string fallback)
+        {
+            var inner = error == null ? null : (error.InnerException ?? error);
+            if (inner != null)
+            {
+                var msg = inner.Message;
+                if (!String.IsNullOrEmpty(msg) && msg.Trim().Length > 0) return msg;
+                if (!String.IsNullOrEmpty(inner.GetType().Name)) return inner.GetType().Name;
+            }
+            return !String.IsNullOrEmpty(fallback) ? fallback : "bridge-fault";
+        }
+
+        internal static bool IsValidationRejection(Exception error)
+        {
+            if (error == null) return false;
+            var inner = error.InnerException ?? error;
+            var msg = inner.Message ?? "";
+            if (msg.Length == 0) return false;
+            return ValidationRejectionCodes.Contains(msg) || msg.StartsWith("unknown-freeze-mode:", StringComparison.Ordinal);
+        }
 
         public BridgeProtocol(string sessionId, string token, int pid, string runtime,
                               Action<Action> enqueue, Func<string, JSONNode, JSONNode> route)
@@ -536,11 +385,21 @@ namespace UnityTools
 
         [ThreadStatic]
         internal static long ActiveDeadlineMs;
+        [ThreadStatic]
+        internal static long ActiveBudgetMs;
 
-        internal static bool IsNearActiveDeadline(long marginMs = 1000)
+        internal static bool IsNearActiveDeadline(long marginMs = 1500)
         {
             var deadline = ActiveDeadlineMs;
-            return deadline > 0 && Now >= deadline - marginMs;
+            if (deadline <= 0) return false;
+            var effectiveMargin = marginMs;
+            var budget = ActiveBudgetMs;
+            if (budget > 0 && budget < marginMs * 2)
+            {
+                var floor = Math.Min(200L, budget / 2);
+                effectiveMargin = Math.Min(marginMs, Math.Max(floor, budget / 5));
+            }
+            return Now >= deadline - effectiveMargin;
         }
 
         public static bool ConstantTimeEquals(string a, string b)
@@ -568,11 +427,13 @@ namespace UnityTools
                 return Envelope(requestId, "not-executed", null, "unauthorized");
 
             var control = path == "/requests/cancel" || path == "/requests/status" || path == "/requests/ack";
-            var readOnly = path == "/capabilities" || path == "/playdata" || path == "/translation/state" || path == "/types/search" || path == "/mosaic/candidates" || path == "/mosaic/inspect" || path == "/world/inspect" || path == "/progression/inspect" || path == "/time/scale" || path == "/hooks";
+            var readOnly = path == "/capabilities" || path == "/playdata" || path == "/translation/state" || path == "/font/status" || path == "/types/search" || path == "/mosaic/candidates" || path == "/mosaic/inspect" || path == "/world/inspect" || path == "/progression/inspect" || path == "/time/scale" || path == "/hooks";
             if ((control && method != "POST") || (!control && method != "POST" && !(readOnly && method == "GET")))
                 return Envelope(requestId, "not-executed", null, "method-not-allowed");
+            var now = Now;
             long deadline;
-            if (!Int64.TryParse(Header(headers, "X-UnityTools-Deadline"), out deadline)) deadline = Now + 15000;
+            if (!Int64.TryParse(Header(headers, "X-UnityTools-Deadline"), out deadline)) deadline = now + 15000;
+            var budgetMs = deadline > now ? (deadline - now) : 0L;
             var fingerprint = method + "\n" + path + "\n" + body;
             RequestRecord record;
             bool dispatch = false;
@@ -592,7 +453,7 @@ namespace UnityTools
                 }
                 else
                 {
-                    record = new RequestRecord { fingerprint = fingerprint, deadline = deadline };
+                    record = new RequestRecord { fingerprint = fingerprint, deadline = deadline, budgetMs = budgetMs };
                     requests.Add(requestId, record);
                     if (path == "/requests/cancel")
                         record.response = Cancel(body, requestId);
@@ -611,7 +472,7 @@ namespace UnityTools
                     lock (gate)
                     {
                         if (!record.executing && record.response == null)
-                            Finish(record, Envelope(requestId, "not-executed", null, error.Message), "not-executed");
+                            Finish(record, Envelope(requestId, "not-executed", null, FormatError(error, "enqueue-failed")), "not-executed");
                     }
                 }
             }
@@ -657,29 +518,32 @@ namespace UnityTools
             }
             catch (Exception error)
             {
-                response = Envelope(requestId, "not-executed", null, error.Message);
+                response = Envelope(requestId, "not-executed", null, FormatError(error, "arguments-must-be-object"));
                 lock (gate) { record.executing = false; record.outcome = response; if (record.response == null) Finish(record, response, "not-executed"); }
                 return;
             }
             if (FrameRoute != null && (path == "/objects/find" || path == "/objects/inspect" || path == "/types/search" || path == "/mosaic/candidates" || path == "/mosaic/inspect" || path == "/values/search" || path == "/stats/find" || path == "/world/inspect" || path == "/progression/inspect"))
             {
                 Interlocked.Increment(ref _pendingFrames);
-                try { ContinueFrames(requestId, record, FrameRoute(path, args).GetEnumerator(), null); }
-                catch (Exception error) { Interlocked.Decrement(ref _pendingFrames); CompleteFrames(requestId, record, null, error); }
+                try { ContinueFrames(requestId, record, FrameRoute(path, args).GetEnumerator(), null, path); }
+                catch (Exception error) { Interlocked.Decrement(ref _pendingFrames); CompleteFrames(requestId, record, null, error, path); }
                 return;
             }
             try
             {
                 var result = route(path, args);
                 state = result == null || String.IsNullOrEmpty(result["state"].Value) ? "completed" : result["state"].Value;
-                response = Envelope(requestId, state, result, null);
+                var routeErr = result != null && result.IsObject ? result["error"].Value : null;
+                response = Envelope(requestId, state, result, String.IsNullOrEmpty(routeErr) ? null : routeErr);
             }
             catch (Exception error)
             {
                 // A route may already have entered a game setter/method. Only the
                 // object accessor can prove a failure occurred before its side effect.
                 state = "executed-unverified";
-                response = Envelope(requestId, state, null, (error.InnerException ?? error).Message);
+                var msg = FormatError(error, "route-fault");
+                InvokeFrameError(path, error);
+                response = Envelope(requestId, state, BuildFaultInfo(path, error, msg), msg);
             }
             lock (gate)
             {
@@ -690,7 +554,7 @@ namespace UnityTools
             }
         }
 
-        private void ContinueFrames(string id, RequestRecord record, IEnumerator<JSONNode> iterator, JSONNode snapshot)
+        private void ContinueFrames(string id, RequestRecord record, IEnumerator<JSONNode> iterator, JSONNode snapshot, string path)
         {
             bool cancelled = false;
             lock (gate)
@@ -711,7 +575,9 @@ namespace UnityTools
             bool done = false;
             Exception failure = null;
             var previousDeadline = ActiveDeadlineMs;
+            var previousBudget = ActiveBudgetMs;
             ActiveDeadlineMs = record.deadline;
+            ActiveBudgetMs = record.budgetMs;
             try
             {
                 if (!iterator.MoveNext())
@@ -722,7 +588,7 @@ namespace UnityTools
                 {
                     if (iterator.Current != null) snapshot = iterator.Current;
                     var nextSnapshot = snapshot;
-                    enqueue(() => ContinueFrames(id, record, iterator, nextSnapshot));
+                    enqueue(() => ContinueFrames(id, record, iterator, nextSnapshot, path));
                 }
             }
             catch (Exception error)
@@ -730,12 +596,16 @@ namespace UnityTools
                 failure = error;
                 done = true;
             }
-            finally { ActiveDeadlineMs = previousDeadline; }
+            finally
+            {
+                ActiveDeadlineMs = previousDeadline;
+                ActiveBudgetMs = previousBudget;
+            }
             if (done)
             {
                 Interlocked.Decrement(ref _pendingFrames);
                 DisposeQuietly(iterator);
-                CompleteFrames(id, record, failure == null ? (snapshot ?? new JSONObject()) : null, failure);
+                CompleteFrames(id, record, failure == null ? (snapshot ?? new JSONObject()) : null, failure, path);
             }
         }
 
@@ -745,17 +615,49 @@ namespace UnityTools
             try { iterator.Dispose(); } catch { }
         }
 
-        private void CompleteFrames(string id, RequestRecord record, JSONNode snapshot, Exception error)
+        private void CompleteFrames(string id, RequestRecord record, JSONNode snapshot, Exception error, string path)
         {
+            string state;
+            JSONNode payload = snapshot;
+            string msg = null;
+            if (error != null)
+            {
+                state = IsValidationRejection(error) ? "not-executed" : "faulted";
+                msg = FormatError(error, state);
+                payload = BuildFaultInfo(path, error, msg);
+                InvokeFrameError(path, error);
+            }
+            else
+            {
+                state = snapshot != null && snapshot.IsObject && !String.IsNullOrEmpty(snapshot["state"].Value)
+                    ? snapshot["state"].Value
+                    : "completed";
+            }
             lock (gate)
             {
                 record.executing = false;
-                var state = error == null ? "completed" : "not-executed";
-                var response = Envelope(id, state, snapshot, error == null ? null : (error.InnerException ?? error).Message);
+                var response = Envelope(id, state, payload, msg);
                 record.outcome = response;
                 if (record.response == null) Finish(record, response, state);
                 Monitor.PulseAll(gate);
             }
+        }
+
+        private static JSONObject BuildFaultInfo(string path, Exception error, string message)
+        {
+            var inner = error == null ? null : (error.InnerException ?? error);
+            var info = new JSONObject();
+            info["exceptionType"] = inner != null ? (inner.GetType().FullName ?? inner.GetType().Name) : "";
+            info["route"] = path ?? "";
+            info["message"] = message ?? "";
+            return info;
+        }
+
+        private void InvokeFrameError(string path, Exception error)
+        {
+            var handler = OnFrameError;
+            if (handler == null || error == null) return;
+            try { handler(path ?? "", error); } catch { }
         }
 
         private string Cancel(string body, string requestId)
@@ -840,16 +742,27 @@ namespace UnityTools
 
         private string Envelope(string requestId, string state, JSONNode result, string error)
         {
+            var effectiveError = error;
+            if (String.IsNullOrEmpty(effectiveError) && result != null && result.IsObject)
+            {
+                var nested = result["error"].Value;
+                if (!String.IsNullOrEmpty(nested)) effectiveError = nested;
+            }
+            var ok = IsSuccessState(state) && String.IsNullOrEmpty(effectiveError);
+            if (!ok && String.IsNullOrEmpty(effectiveError))
+                effectiveError = String.IsNullOrEmpty(state) ? "bridge-fault" : state;
+
             var envelope = new JSONObject();
             envelope["protocolVersion"] = "2";
-            envelope["ok"] = String.IsNullOrEmpty(error);
+            envelope["ok"] = ok;
             envelope["sessionId"] = sessionId;
             envelope["pid"] = pid;
             envelope["runtime"] = runtime;
             envelope["requestId"] = requestId ?? "";
-            envelope["state"] = state;
-            if (!String.IsNullOrEmpty(error)) envelope["error"] = error;
-            else envelope["result"] = result ?? new JSONObject();
+            envelope["state"] = String.IsNullOrEmpty(state) ? "faulted" : state;
+            if (!String.IsNullOrEmpty(effectiveError)) envelope["error"] = effectiveError;
+            if (ok) envelope["result"] = result ?? new JSONObject();
+            else if (result != null && result.IsObject && result.Count > 0) envelope["result"] = result;
             return envelope.ToString();
         }
 
