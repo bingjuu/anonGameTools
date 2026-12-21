@@ -72,66 +72,18 @@ namespace UnityTools
             var result = new List<object>();
             if (env == null || targetType == null) return result;
 
-            object raw = null;
-            bool invoked = false;
-            if (env.ResourcesType != null)
-            {
-                var monoMethod = env.ResourcesType.GetMethod("FindObjectsOfTypeAll", StaticFlags, null, new[] { typeof(Type) }, null);
-                if (monoMethod != null)
-                {
-                    invoked = true;
-                    try { raw = monoMethod.Invoke(null, new object[] { targetType }); } catch { raw = null; }
-                }
-                else if (env.Il2CppTypeHelper != null)
-                {
-                    var fromMethod = env.Il2CppTypeHelper.GetMethod("From", StaticFlags, null, new[] { typeof(Type) }, null);
-                    if (fromMethod != null)
-                    {
-                        var il2cppType = fromMethod.Invoke(null, new object[] { targetType });
-                        if (il2cppType != null)
-                        {
-                            var il2cppMethod = env.ResourcesType.GetMethod("FindObjectsOfTypeAll", StaticFlags, null, new[] { il2cppType.GetType() }, null);
-                            if (il2cppMethod == null)
-                            {
-                                foreach (var m in env.ResourcesType.GetMethods(StaticFlags))
-                                {
-                                    if (m.Name != "FindObjectsOfTypeAll" || m.IsGenericMethodDefinition) continue;
-                                    var mp = m.GetParameters();
-                                    if (mp.Length == 1 && mp[0].ParameterType.IsInstanceOfType(il2cppType)) { il2cppMethod = m; break; }
-                                }
-                            }
-                            if (il2cppMethod != null)
-                            {
-                                invoked = true;
-                                try { raw = il2cppMethod.Invoke(null, new[] { il2cppType }); } catch { raw = null; }
-                            }
-                        }
-                    }
-                }
+            bool isCustomResources = env.ResourcesType != null
+                && env.ResourcesType != UnityCoreReflect.FindUnityType("UnityEngine.Resources");
+            var rawItems = RuntimeIndex.Shared.ByType(
+                targetType,
+                refresh: isCustomResources,
+                resourcesTypeOverride: isCustomResources ? env.ResourcesType : null,
+                il2cppTypeHelperOverride: isCustomResources ? env.Il2CppTypeHelper : null,
+                checkMonoAliveOnResolve: false);
 
-                if (raw == null && !invoked)
-                {
-                    foreach (var m in env.ResourcesType.GetMethods(StaticFlags))
-                    {
-                        if (m.Name == "FindObjectsOfTypeAll" && m.IsGenericMethodDefinition && m.GetParameters().Length == 0)
-                        {
-                            invoked = true;
-                            try { raw = m.MakeGenericMethod(targetType).Invoke(null, null); } catch { raw = null; }
-                            break;
-                        }
-                    }
-                }
-            }
-
-            if (raw == null)
+            for (int i = 0; i < rawItems.Count; ++i)
             {
-                raw = UnityCoreReflect.FindObjectsOfTypeAll(targetType);
-            }
-
-            if (raw == null) return result;
-            foreach (var item in EnumerateAny(raw))
-            {
-                var projected = CastToType(item, targetType);
+                var projected = CastToType(rawItems[i], targetType);
                 if (!IsUnityNull(projected) && targetType.IsInstanceOfType(projected))
                     result.Add(projected);
             }
@@ -148,7 +100,7 @@ namespace UnityTools
                 clearMethod = type.GetMethod("Clear", InstanceFlags, null, Type.EmptyTypes, null);
                 _clearMethodCache[type] = clearMethod;
             }
-            if (clearMethod == null) return false;
+            if (clearMethod == null || !UnsafeInteropGuard.IsSafe(clearMethod)) return false;
             try
             {
                 clearMethod.Invoke(collection, null);
@@ -172,7 +124,7 @@ namespace UnityTools
                     ?? type.GetMethod("Remove", InstanceFlags, null, new[] { typeof(int) }, null);
                 _removeUintMethodCache[type] = removeMethod;
             }
-            if (removeMethod == null) return false;
+            if (removeMethod == null || !UnsafeInteropGuard.IsSafe(removeMethod)) return false;
             methodFound = true;
             try
             {
@@ -199,6 +151,8 @@ namespace UnityTools
                 _countPropCache[type] = countProp;
             }
             if (countProp == null || !countProp.CanRead) return -1;
+            var countGetter = countProp.GetGetMethod(true);
+            if (countGetter == null || !UnsafeInteropGuard.IsSafe(countGetter)) return -1;
             try { return Convert.ToInt32(countProp.GetValue(collection, null)); }
             catch { return -1; }
         }
@@ -214,7 +168,7 @@ namespace UnityTools
                 method = type.GetMethod("HasProperty", InstanceFlags, null, new[] { typeof(string) }, null);
                 _hasPropMethodCache[type] = method;
             }
-            if (method == null) return false;
+            if (method == null || !UnsafeInteropGuard.IsSafe(method)) return false;
             hasMethod = true;
             try
             {
@@ -247,7 +201,9 @@ namespace UnityTools
             if (tmpSettingsType == null || IsUnityNull(settingsInstance) || IsUnityNull(fallbackAsset)) return false;
             object list = null;
             var staticProp = tmpSettingsType.GetProperty("fallbackFontAssets", StaticFlags);
-            if (staticProp != null && staticProp.CanRead) list = staticProp.GetValue(null, null);
+            var staticGet = staticProp != null ? staticProp.GetGetMethod(true) : null;
+            if (staticProp != null && staticProp.CanRead && staticGet != null && UnsafeInteropGuard.IsSafe(staticGet))
+                list = staticProp.GetValue(null, null);
             if (list == null) list = GetMemberValue(settingsInstance, "m_fallbackFontAssets") ?? GetMemberValue(settingsInstance, "fallbackFontAssets");
             if (list == null)
             {
@@ -264,7 +220,9 @@ namespace UnityTools
                             if (!SetMemberValue(settingsInstance, "fallbackFontAssets", list)
                                 && staticProp != null && staticProp.CanWrite)
                             {
-                                try { staticProp.SetValue(null, list, null); } catch { }
+                                var staticSet = staticProp.GetSetMethod(true);
+                                if (staticSet != null && UnsafeInteropGuard.IsSafe(staticSet))
+                                    try { staticProp.SetValue(null, list, null); } catch { }
                             }
                         }
                     }
@@ -306,6 +264,10 @@ namespace UnityTools
                 _listAccessCache[key] = acc;
             }
             if (acc == null) return false;
+            var countGet = acc.CountProp.GetGetMethod(true);
+            if (countGet == null || !UnsafeInteropGuard.IsSafe(countGet)
+                || !UnsafeInteropGuard.IsSafe(acc.GetItem) || !UnsafeInteropGuard.IsSafe(acc.AddMethod))
+                return false;
 
             var count = (int)acc.CountProp.GetValue(list, null);
             for (int i = 0; i < count; ++i)
@@ -333,7 +295,7 @@ namespace UnityTools
                         var p = m.GetParameters();
                         if (p.Length == 1 && p[0].ParameterType.IsInstanceOfType(obj)) { dontDestroy = m; break; }
                     }
-                    if (dontDestroy != null) dontDestroy.Invoke(null, new[] { obj });
+                    if (dontDestroy != null && UnsafeInteropGuard.IsSafe(dontDestroy)) dontDestroy.Invoke(null, new[] { obj });
                 }
                 catch { }
             }
@@ -346,6 +308,9 @@ namespace UnityTools
             {
                 var prop = obj.GetType().GetProperty("hideFlags", InstanceFlags);
                 if (prop == null || !prop.CanRead || !prop.CanWrite) return;
+                var getM = prop.GetGetMethod(true);
+                var setM = prop.GetSetMethod(true);
+                if (getM == null || setM == null || !UnsafeInteropGuard.IsSafe(getM) || !UnsafeInteropGuard.IsSafe(setM)) return;
                 var current = Convert.ToInt32(prop.GetValue(obj, null));
                 var updated = current | HideFlagsDontUnloadUnusedAsset;
                 prop.SetValue(obj, prop.PropertyType.IsEnum ? Enum.ToObject(prop.PropertyType, updated) : (object)updated, null);
@@ -359,7 +324,8 @@ namespace UnityTools
             try
             {
                 var prop = tmpSettingsType.GetProperty("instance", StaticFlags);
-                if (prop != null && prop.CanRead) return prop.GetValue(null, null);
+                var getM = prop != null ? prop.GetGetMethod(true) : null;
+                if (prop != null && prop.CanRead && getM != null && UnsafeInteropGuard.IsSafe(getM)) return prop.GetValue(null, null);
                 var field = tmpSettingsType.GetField("s_Instance", StaticFlags) ?? tmpSettingsType.GetField("instance", StaticFlags);
                 if (field != null) return field.GetValue(null);
             }
@@ -373,7 +339,7 @@ namespace UnityTools
             foreach (var ctor in materialType.GetConstructors(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance))
             {
                 var p = ctor.GetParameters();
-                if (p.Length == 1 && p[0].ParameterType.IsInstanceOfType(shader))
+                if (p.Length == 1 && p[0].ParameterType.IsInstanceOfType(shader) && UnsafeInteropGuard.IsSafe(ctor))
                     return ctor.Invoke(new[] { shader });
             }
             return null;
@@ -399,7 +365,7 @@ namespace UnityTools
             {
                 if (m.Name != methodName) continue;
                 var p = m.GetParameters();
-                if (p.Length == 2 && p[0].ParameterType == typeof(string) && p[1].ParameterType.IsInstanceOfType(value))
+                if (p.Length == 2 && p[0].ParameterType == typeof(string) && p[1].ParameterType.IsInstanceOfType(value) && UnsafeInteropGuard.IsSafe(m))
                 {
                     try { m.Invoke(material, new[] { propName, value }); } catch { }
                     return;
@@ -419,7 +385,7 @@ namespace UnityTools
             if (target == null) return null;
             var type = target.GetType();
             var prop = type.GetProperty(name, InstanceFlags);
-            if (prop != null && prop.CanRead && prop.GetIndexParameters().Length == 0)
+            if (prop != null && prop.CanRead && prop.GetIndexParameters().Length == 0 && UnsafeInteropGuard.IsSafe(prop.GetGetMethod(true)))
             {
                 try { return prop.GetValue(target, null); } catch { return null; }
             }
@@ -436,7 +402,7 @@ namespace UnityTools
             if (target == null) return false;
             var type = target.GetType();
             var prop = type.GetProperty(name, InstanceFlags);
-            if (prop != null && prop.CanWrite && prop.GetIndexParameters().Length == 0)
+            if (prop != null && prop.CanWrite && prop.GetIndexParameters().Length == 0 && UnsafeInteropGuard.IsSafe(prop.GetSetMethod(true)))
             {
                 prop.SetValue(target, value, null);
                 return true;
@@ -478,7 +444,7 @@ namespace UnityTools
                 }
                 _castMethodCache[key] = closed;
             }
-            if (closed == null) return obj;
+            if (closed == null || !UnsafeInteropGuard.IsSafe(closed)) return obj;
             try { return closed.Invoke(obj, null); } catch { return obj; }
         }
 
@@ -493,8 +459,9 @@ namespace UnityTools
             }
             var type = collection.GetType();
             var countProp = type.GetProperty("Count", InstanceFlags) ?? type.GetProperty("Length", InstanceFlags);
+            var countGet = countProp != null ? countProp.GetGetMethod(true) : null;
             var getItem = type.GetMethod("get_Item", InstanceFlags, null, new[] { typeof(int) }, null);
-            if (countProp == null || getItem == null) yield break;
+            if (countGet == null || !UnsafeInteropGuard.IsSafe(countGet) || getItem == null || !UnsafeInteropGuard.IsSafe(getItem)) yield break;
             var count = Convert.ToInt32(countProp.GetValue(collection, null));
             for (int i = 0; i < count; ++i) yield return getItem.Invoke(collection, new object[] { i });
         }
@@ -504,7 +471,8 @@ namespace UnityTools
             if (obj == null) return true;
             var type = obj.GetType();
             var ptrProp = GetPointerProperty(type);
-            if (ptrProp != null)
+            var ptrGet = ptrProp != null ? ptrProp.GetGetMethod(true) : null;
+            if (ptrProp != null && ptrGet != null && UnsafeInteropGuard.IsSafe(ptrGet))
             {
                 try
                 {
@@ -518,7 +486,7 @@ namespace UnityTools
                 eq = FindUnityEqualityOperator(type);
                 _unityEqCache[type] = eq;
             }
-            if (eq != null)
+            if (eq != null && UnsafeInteropGuard.IsSafe(eq))
             {
                 try { return (bool)eq.Invoke(null, new object[] { obj, null }); } catch { }
             }
@@ -566,7 +534,8 @@ namespace UnityTools
         {
             if (obj == null) return IntPtr.Zero;
             var prop = GetPointerProperty(obj.GetType());
-            if (prop != null)
+            var ptrGet = prop != null ? prop.GetGetMethod(true) : null;
+            if (prop != null && ptrGet != null && UnsafeInteropGuard.IsSafe(ptrGet))
             {
                 try { return (IntPtr)prop.GetValue(obj, null); } catch { }
             }
@@ -792,7 +761,8 @@ namespace UnityTools
                 if (pathsType != null)
                 {
                     var prop = pathsType.GetProperty("GameRootPath", FontReflectionOps.StaticFlags);
-                    var val = prop != null ? prop.GetValue(null, null) as string : null;
+                    var getM = prop != null ? prop.GetGetMethod(true) : null;
+                    var val = (prop != null && getM != null && UnsafeInteropGuard.IsSafe(getM)) ? prop.GetValue(null, null) as string : null;
                     if (!String.IsNullOrEmpty(val)) return val;
                 }
             }

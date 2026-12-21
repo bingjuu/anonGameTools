@@ -121,6 +121,7 @@ endif()
 # 将 src/bridges/web/runtime/*.js 按序拼接为生成脚本并嵌入 C++ 字节数组头文件，避免 MSVC C2026 16KB 字面量上限
 set(WEB_BRIDGE_RUNTIME_PARTS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/web/runtime/00_prelude_collections.js"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/web/runtime/05_vocab.g.js"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/web/runtime/10_stats_and_freeze.js"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/web/runtime/20_demosaic.js"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/web/runtime/30_speed_and_translation.js"
@@ -158,6 +159,7 @@ add_custom_command(
 # 将 src/bridges/renpy/parts/*.rpy 按序拼接为生成脚本并嵌入 C++ 字节数组头文件
 set(RENPY_BRIDGE_RPY_PARTS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/renpy/parts/00_header_compat.rpy"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/renpy/parts/05_vocab.g.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/renpy/parts/10_state_and_introspect.rpy"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/renpy/parts/20_demosaic_and_speed.rpy"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/bridges/renpy/parts/30_translation_hooks.rpy"

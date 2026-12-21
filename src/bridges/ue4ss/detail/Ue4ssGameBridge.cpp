@@ -36,11 +36,18 @@ bool Ue4ssGameBridge::isAttached(qint64 pid) const
 
 bool Ue4ssGameBridge::attachSync(const agt::spi::BridgeAttachParams &params, QString *errorOut)
 {
+    m_lastAttachSkippedOptional = false;
     if (m_mount.has_value()) {
         detach(0);
     }
     if (params.profile.gameDir.isEmpty()) {
         if (errorOut) *errorOut = QStringLiteral("UE4SS bridge requires a valid game directory");
+        setState(agt::spi::BridgeState::Disconnected);
+        return false;
+    }
+    if (!params.hasAntiCheat && !Ue4ssLiveBridge::hasExistingUe4ss(params.profile.gameDir)) {
+        m_lastAttachSkippedOptional = true;
+        if (errorOut) *errorOut = QStringLiteral("No existing UE4SS installation found in %1").arg(params.profile.gameDir);
         setState(agt::spi::BridgeState::Disconnected);
         return false;
     }

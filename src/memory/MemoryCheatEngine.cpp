@@ -137,57 +137,31 @@ QString MemoryCheatEngine::detectEngineHint(const QString &exePath)
 QList<MemoryCheatEngine::ValueType> MemoryCheatEngine::autoScanTypesForEngine(const QString &engineHint)
 {
     const auto *desc = agt::detect::findEngineDescriptorByHint(engineHint);
-    if (!desc) {
+    if (!desc || !desc->memoryScanTypes || desc->memoryScanTypes[0] == '\0') {
         return {ValueType::I32, ValueType::F32, ValueType::F64, ValueType::I64};
     }
-    if (desc->family == engine::RuntimeFamily::WebCdp) {
-        return {ValueType::V8Smi, ValueType::F64, ValueType::I32};
+    QList<ValueType> result;
+    const QStringList parts = QString::fromUtf8(desc->memoryScanTypes).split(QLatin1Char(','), Qt::SkipEmptyParts);
+    result.reserve(parts.size());
+    for (const QString &part : parts) {
+        ValueType vt = ValueType::I32;
+        if (parseValueType(part.trimmed(), &vt) && !result.contains(vt)) {
+            result.append(vt);
+        }
     }
-    const QLatin1String id(desc->kindId);
-    if (id == QLatin1String("rpgmaker-ruby")) {
-        return {ValueType::RubyFixnum, ValueType::I32, ValueType::F64};
+    if (result.isEmpty()) {
+        return {ValueType::I32, ValueType::F32, ValueType::F64, ValueType::I64};
     }
-    if (id == QLatin1String("gamemaker") || id == QLatin1String("love-lua")) {
-        return {ValueType::F64, ValueType::I32};
-    }
-    if (id == QLatin1String("godot")) {
-        return {ValueType::I64, ValueType::F64, ValueType::I32, ValueType::F32};
-    }
-    if (id == QLatin1String("java")) {
-        return {ValueType::I32, ValueType::F64};
-    }
-    if (desc->family == engine::RuntimeFamily::NativeMemory && id != QLatin1String("native")) {
-        return {ValueType::I32, ValueType::F32, ValueType::F64};
-    }
-    return {ValueType::I32, ValueType::F32, ValueType::F64, ValueType::I64};
+    return result;
 }
 
 QString MemoryCheatEngine::encodingHintForEngine(const QString &engineHint)
 {
     const auto *desc = agt::detect::findEngineDescriptorByHint(engineHint);
-    if (!desc) {
+    if (!desc || !desc->memoryEncodingHint || desc->memoryEncodingHint[0] == '\0') {
         return QStringLiteral("standard (i32 / f32 / f64 / i64)");
     }
-    if (desc->family == engine::RuntimeFamily::WebCdp) {
-        return QStringLiteral("v8_smi (2*n) / f64 / i32 (handled automatically by type=\"auto\")");
-    }
-    const QLatin1String id(desc->kindId);
-    if (id == QLatin1String("rpgmaker-ruby")) {
-        return QStringLiteral("ruby_fixnum (2*n+1) / i32 / f64 (handled automatically by type=\"auto\")");
-    }
-    if (id == QLatin1String("gamemaker") || id == QLatin1String("love-lua")) {
-        return QStringLiteral("f64 (double) / i32 (handled automatically by type=\"auto\")");
-    }
-    if (id == QLatin1String("godot")) {
-        return QStringLiteral("i64 / f64 / i32 / f32 (handled automatically by type=\"auto\")");
-    }
-    if (id == QLatin1String("java")) {
-        return QStringLiteral("i32 / f64 (handled automatically by type=\"auto\")");
-    }
-    if (desc->family == engine::RuntimeFamily::NativeMemory && id != QLatin1String("native")) {
-        return QStringLiteral("i32 / f32 / f64 (handled automatically by type=\"auto\")");
-    }
-    return QStringLiteral("standard (i32 / f32 / f64 / i64)");
+    return QString::fromUtf8(desc->memoryEncodingHint);
 }
 
 // ============================================================================
@@ -235,6 +209,17 @@ bool MemoryCheatEngine::attach(qint64 pid, QString *err, const QString &engineHi
 
     m_processHandle = hProc;
     m_hasSynchronize = hasSync;
+    {
+        HANDLE dupRead = nullptr;
+        if (DuplicateHandle(GetCurrentProcess(), hProc, GetCurrentProcess(), &dupRead,
+                            PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, 0) && dupRead) {
+            std::shared_ptr<void> ownedDup(dupRead, [](void *h) {
+                if (h) CloseHandle(static_cast<HANDLE>(h));
+            });
+            std::lock_guard<std::mutex> rlk(m_detachedReadMutex);
+            m_detachedReadHandle = std::move(ownedDup);
+        }
+    }
 
     // Resolve process metadata
     m_attached = ProcessInfo{};
@@ -307,6 +292,10 @@ bool MemoryCheatEngine::attach(qint64 pid, QString *err, const QString &engineHi
 void MemoryCheatEngine::detach()
 {
     std::lock_guard<std::recursive_mutex> lk(m_engineMutex);
+    {
+        std::lock_guard<std::mutex> rlk(m_detachedReadMutex);
+        m_detachedReadHandle.reset();
+    }
     stopFreezeWorker();
     clearUndoStack();
     resetScanState();
@@ -414,6 +403,33 @@ void MemoryCheatEngine::resetScanState()
     m_unknownSnapshotFile.reset();
     m_unknownSnapshotChunkCount = 0;
     m_unknownSnapshotBytes = 0;
+}
+
+bool MemoryCheatEngine::hasDetachedReadHandle() const
+{
+    std::lock_guard<std::mutex> rlk(m_detachedReadMutex);
+    return m_detachedReadHandle != nullptr;
+}
+
+bool MemoryCheatEngine::readProcessBytesDetached(quint64 address, void *buffer, size_t size, size_t *bytesRead) const
+{
+#ifdef Q_OS_WIN
+    if (!buffer || size == 0) return false;
+    std::shared_ptr<void> dupHandle;
+    {
+        std::lock_guard<std::mutex> rlk(m_detachedReadMutex);
+        dupHandle = m_detachedReadHandle;
+    }
+    if (!dupHandle) return false;
+    SIZE_T got = 0;
+    const BOOL ok = ReadProcessMemory(static_cast<HANDLE>(dupHandle.get()),
+                                      reinterpret_cast<LPCVOID>(address), buffer, size, &got);
+    if (bytesRead) *bytesRead = size_t(got);
+    return ok != FALSE && got == size;
+#else
+    Q_UNUSED(address); Q_UNUSED(buffer); Q_UNUSED(size); Q_UNUSED(bytesRead);
+    return false;
+#endif
 }
 
 bool MemoryCheatEngine::readProcessBytes(quint64 address, void *buffer, size_t size, size_t *bytesRead) const

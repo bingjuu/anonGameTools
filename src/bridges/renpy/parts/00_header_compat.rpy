@@ -132,21 +132,7 @@ init -999 python:
         translation_enabled = (_env_str("ANONGAMETOOLS_TRANSLATION_ENABLED", u"0") == u"1")
         demosaic_enabled = (_env_str("ANONGAMETOOLS_DEMOSAIC_ENABLED", u"0") == u"1")
 
-        _STAT_SYNONYMS = [
-            [u"gold", u"money", u"coin", u"coins", u"yen", u"cash", u"currency", u"okane", u"kane", u"所持金", u"金钱", u"金币", u"钱", u"資金", u"お金"],
-            [u"hp", u"health", u"life", u"vitality", u"tairyoku", u"体力", u"生命", u"血量", u"生命值"],
-            [u"mp", u"mana", u"sp", u"magic", u"maryoku", u"魔力", u"蓝量", u"魔法值"],
-            [u"exp", u"xp", u"experience", u"keiken", u"经验", u"经验值", u"経験", u"経験値"],
-            [u"level", u"lv", u"lvl", u"rank", u"等级", u"レベル"],
-            [u"atk", u"attack", u"str", u"strength", u"power", u"攻击", u"攻击力", u"攻撃"],
-            [u"def", u"defense", u"vit", u"armor", u"防御", u"防御力", u"守備"],
-            [u"agi", u"agility", u"speed", u"dex", u"敏捷", u"速度"],
-            [u"stamina", u"energy", u"fatigue", u"tiredness", u"精力", u"耐力", u"疲劳"],
-            [u"stress", u"trauma", u"pain", u"arousal", u"purity", u"lewd", u"corrupt", u"corruption", u"压力", u"创伤", u"纯洁", u"淫乱", u"堕落"],
-            [u"affection", u"love", u"trust", u"favor", u"likability", u"intimacy", u"koukando", u"好感", u"好感度", u"亲密", u"亲密度", u"恋愛"],
-            [u"day", u"days", u"time", u"hour", u"turn", u"turns", u"date", u"天数", u"日期", u"时间", u"回合"],
-            [u"score", u"point", u"points", u"pts", u"分数", u"积分", u"点数"],
-        ]
+        # _STAT_SYNONYMS & _MOSAIC_* regexes are generated into 05_vocab.g.py from resources/vocab/game_vocab.json.
 
         _SKIP_STORE_KEYS = _PY_SET([
             u"renpy", u"config", u"store", u"persistent", u"gui", u"style", u"build",
@@ -178,19 +164,6 @@ init -999 python:
             u"list", u"dict", u"set", u"object",
         ])
 
-        _MOSAIC_STRONG_RE = re.compile(u"mosaic|mozaic|censor|uncensor|decensor|demosaic|モザイク|無修正|无修正|馬賽克|马赛克|去码|去马|无码", re.IGNORECASE)
-        _UI_BLUR_NOISE_RE = re.compile(u"dialogue_blur|dialog_blur|bg_blur|background_blur|ui_blur|menu_blur|screen_blur|fade_blur|motion_blur|背景ぼかし|shop背景", re.IGNORECASE)
-        _MOSAIC_RE = re.compile(u"mosaic|mozaic|censor(?:ed)?_blur|censor|uncensor|decensor|demosaic|pixelat|blurfilter|モザイク|無修正|无修正|局部修正|局部ぼかし|ぼかし|馬賽克|马赛克|去码|去马|无码|反和谐|圣光|聖光|黒海苔|白消し", re.IGNORECASE)
-        _UNCENSOR_POSITIVE_RE = re.compile(
-            u"uncensor|decensor|demosaic|no[\\s_\\-]?mosaic|no[\\s_\\-]?censor|"
-            u"(?:mosaic|mozaic|censor)[\\s_\\-]?(?:off|disabled?|cut|remove)|"
-            u"(?:disable|remove|cut)[\\s_\\-]?(?:mosaic|mozaic|censor)|"
-            u"(?:^|[\\s_\\-])(?:cut|remove|disable)(?:$|[\\s_\\-])|"
-            u"無修正|无修正|无码|去码|去马|反和谐|緩和|缓解|薄く|無し|カット|"
-            u"(?:モザイク|马赛克|馬賽克)[\\s_\\-]?(?:off|なし|無し|無|消|切|オフ|解除|除去|無効|カット|緩和|缓解|薄く|cut|remove|disable)",
-            re.IGNORECASE,
-        )
-        _MOSAIC_HIGH_CONF_RE = _MOSAIC_STRONG_RE
         _TAG_INTERP_RE = re.compile(u"(\\{\\{|\\[\\[|\\{[^{}]*\\}|\\[[^\\[\\]]*\\])")
         _NO_TEXT_RE = re.compile(u"^[\\s\\W_]*$", re.UNICODE)
 
@@ -220,6 +193,8 @@ init -999 python:
             search_seq=0,
             search_sessions=_PY_DICT(),
             search_order=_PY_LIST(),
+            inspect_cursor_seq=0,
+            inspect_cursors=collections.OrderedDict(),
             hidden_mosaics=_PY_DICT(),
             restored_mosaics=_PY_SET(),
             mosaic_var_undo=_PY_DICT(),
@@ -269,6 +244,12 @@ init -999 python:
 
         def _is_scalar(val):
             return val is None or isinstance(val, (_py_builtins.bool, _py_builtins.float) + _INT_TYPES + _STRING_TYPES)
+
+        def _iter_dict_items(d):
+            it = getattr(d, "iteritems", None)
+            if callable(it):
+                return it()
+            return d.items()
 
         def _is_skippable_value(val):
             if val is None:
@@ -444,7 +425,71 @@ init -999 python:
                         out.append(u"['%s']" % escaped)
             return u"".join(out)
 
-        def _get_child(parent, seg):
+        def _read_instance_dict(obj):
+            classic_inst_type = getattr(types, "InstanceType", None)
+            if classic_inst_type is not None and isinstance(obj, classic_inst_type):
+                try:
+                    return obj.__dict__
+                except Exception:
+                    return None
+            try:
+                return object.__getattribute__(obj, "__dict__")
+            except Exception:
+                return None
+
+        def _iter_object_data_fields(obj):
+            out = _PY_LIST()
+            seen = _PY_SET()
+            d = _read_instance_dict(obj)
+            if isinstance(d, _PY_DICT):
+                try:
+                    for k, v in _iter_dict_items(d):
+                        ks = _to_text(k)
+                        seen.add(ks)
+                        out.append((ks, v))
+                except Exception:
+                    pass
+            try:
+                cls = type(obj)
+                mro = getattr(cls, "__mro__", (cls,))
+            except Exception:
+                cls = None
+                mro = ()
+            for base in mro:
+                try:
+                    cdict = getattr(base, "__dict__", None)
+                    if cdict is None:
+                        continue
+                    slots = cdict.get("__slots__")
+                except Exception:
+                    continue
+                if not slots:
+                    continue
+                if isinstance(slots, _STRING_TYPES):
+                    slot_names = (slots,)
+                else:
+                    try:
+                        slot_names = _PY_TUPLE(slots)
+                    except Exception:
+                        continue
+                for sname in slot_names:
+                    ks = _to_text(sname)
+                    if not ks or ks in seen or ks == u"__dict__" or ks == u"__weakref__":
+                        continue
+                    try:
+                        desc = cdict.get(sname)
+                        if desc is None and sys.version_info[0] < 3:
+                            desc = cdict.get(_to_utf8_bytes(ks))
+                        if desc is None or type(desc).__name__ != "member_descriptor":
+                            continue
+                        val = desc.__get__(obj, cls)
+                        seen.add(ks)
+                        out.append((ks, val))
+                    except Exception:
+                        continue
+            return out
+
+        def _get_child(parent, seg, fields_only=False):
             if isinstance(parent, _PY_DICT):
                 if seg in parent:
                     return True, parent[seg]
@@ -461,12 +506,45 @@ init -999 python:
                 attr = _to_text(seg)
                 if attr.startswith(u"__") and attr.endswith(u"__"):
                     return False, None
-                if hasattr(parent, attr):
-                    return True, getattr(parent, attr)
+                if fields_only:
+                    d = _read_instance_dict(parent)
+                    if isinstance(d, _PY_DICT):
+                        if attr in d:
+                            return True, d[attr]
+                        if sys.version_info[0] < 3:
+                            attr_b = _to_utf8_bytes(attr)
+                            if attr_b in d:
+                                return True, d[attr_b]
+                    try:
+                        cls = type(parent)
+                        mro = getattr(cls, "__mro__", (cls,))
+                    except Exception:
+                        cls = None
+                        mro = ()
+                    for base in mro:
+                        try:
+                            cdict = getattr(base, "__dict__", None)
+                            if cdict is None:
+                                continue
+                            desc = cdict.get(attr)
+                            if desc is None and sys.version_info[0] < 3:
+                                desc = cdict.get(_to_utf8_bytes(attr))
+                            if desc is not None:
+                                if type(desc).__name__ == "member_descriptor":
+                                    return True, desc.__get__(parent, cls)
+                                return False, None
+                        except Exception:
+                            return False, None
+                    return False, None
+                _missing = _py_builtins.object()
+                _val = getattr(parent, attr, _missing)
+                if _val is not _missing:
+                    return True, _val
                 if sys.version_info[0] < 3:
                     attr_b = _to_utf8_bytes(attr)
-                    if hasattr(parent, attr_b):
-                        return True, getattr(parent, attr_b)
+                    _val_b = getattr(parent, attr_b, _missing)
+                    if _val_b is not _missing:
+                        return True, _val_b
             return False, None
 
         def _set_child(parent, seg, value):
@@ -504,7 +582,7 @@ init -999 python:
                 return _get_persistent()
             return _get_store()
 
-        def _resolve_parsed_path(root_name, segments):
+        def _resolve_parsed_path(root_name, segments, fields_only=False):
             cur = _resolve_root(root_name)
             if cur is None:
                 return False, None, None, None
@@ -512,18 +590,18 @@ init -999 python:
                 return True, None, None, cur
             parent = cur
             for seg in segments[:-1]:
-                ok, nxt = _get_child(parent, seg)
+                ok, nxt = _get_child(parent, seg, fields_only=fields_only)
                 if not ok:
                     return False, None, None, None
                 parent = nxt
             last = segments[-1]
-            ok, val = _get_child(parent, last)
+            ok, val = _get_child(parent, last, fields_only=fields_only)
             return ok, parent, last, val
 
-        def _resolve_path(path_str):
+        def _resolve_path(path_str, fields_only=False):
             root_name, segments = _parse_path(path_str)
             canonical = _format_path(root_name, segments)
-            ok, parent, last, val = _resolve_parsed_path(root_name, segments)
+            ok, parent, last, val = _resolve_parsed_path(root_name, segments, fields_only=fields_only)
             return ok, parent, last, val, canonical
 
         def _set_freeze_entry(canonical, target, root_name=None, segments=None):

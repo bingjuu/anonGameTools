@@ -56,11 +56,14 @@ file(REMOVE "${OUTPUT}.tmp")
 if(DEFINED CONCAT_OUT AND NOT "${CONCAT_OUT}" STREQUAL "")
     get_filename_component(_concat_dir "${CONCAT_OUT}" DIRECTORY)
     file(MAKE_DIRECTORY "${_concat_dir}")
-    file(WRITE "${CONCAT_OUT}.tmp" "")
-    foreach(_f IN LISTS _inputs)
-        file(READ "${_f}" _part_raw)
-        file(APPEND "${CONCAT_OUT}.tmp" "${_part_raw}")
-    endforeach()
+    execute_process(
+        COMMAND "${CMAKE_COMMAND}" -E cat ${_inputs}
+        OUTPUT_FILE "${CONCAT_OUT}.tmp"
+        RESULT_VARIABLE _cat_rc
+    )
+    if(NOT _cat_rc EQUAL 0)
+        message(FATAL_ERROR "embed_file.cmake failed to concatenate inputs into ${CONCAT_OUT}.tmp (rc=${_cat_rc})")
+    endif()
     execute_process(COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CONCAT_OUT}.tmp" "${CONCAT_OUT}")
     file(REMOVE "${CONCAT_OUT}.tmp")
 endif()

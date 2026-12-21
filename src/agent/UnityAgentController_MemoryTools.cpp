@@ -52,7 +52,8 @@ void UnityAgentController::execMemAttachGame()
         if (pid <= 0) {
             const auto filter = m_arguments.value("name_filter").toString().trimmed();
             if (filter.isEmpty()) {
-                if (m_activeEnginePid > 0 && m_activeEngineProfile.family == engine::RuntimeFamily::NativeMemory) {
+                const auto *desc = agt::detect::findEngineDescriptorForProfile(m_activeEngineProfile);
+                if (m_activeEnginePid > 0 && desc && desc->usesNativeMemoryConsoleMode) {
                     pid = m_activeEnginePid;
                 } else {
                     toolError("pid-or-filter-required"); return;
@@ -499,11 +500,15 @@ void UnityAgentController::applyMemoryCheat()
         result["result"] = r;
     }
 
-    result["ok"] = anySuccess;
-    result["executed"] = anySuccess;
-    result["state"] = (action == "set" || action == "freeze" || action == "revert")
+    const QString finalState = (action == "set" || action == "freeze" || action == "revert")
         ? (allVerified ? QStringLiteral("verified") : QStringLiteral("executed-unverified"))
         : QStringLiteral("completed");
+    result["ok"] = anySuccess;
+    result["executed"] = anySuccess;
+    result["state"] = finalState;
+    if (finalState == QLatin1String("executed-unverified")) {
+        m_hasUncertainWrite = true;
+    }
     m_mwState.roundReset = qMax(m_mwState.roundReset, 1);
     m_evidence["result"] = result;
     m_evidence["state"] = result.value("state");
@@ -524,10 +529,14 @@ void UnityAgentController::applyMemoryCodePatch()
 
     const bool hasVerified = res.contains("verified");
     const bool verified = res.value("verified").toBool();
-    res["executed"] = true;
-    res["state"] = hasVerified
+    const QString finalState = hasVerified
         ? (verified ? QStringLiteral("verified") : QStringLiteral("executed-unverified"))
         : QStringLiteral("completed");
+    res["executed"] = true;
+    res["state"] = finalState;
+    if (finalState == QLatin1String("executed-unverified")) {
+        m_hasUncertainWrite = true;
+    }
     m_mwState.roundReset = qMax(m_mwState.roundReset, 1);
     m_evidence["result"] = res;
     m_evidence["state"] = res.value("state");

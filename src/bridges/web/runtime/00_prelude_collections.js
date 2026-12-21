@@ -379,27 +379,7 @@
     'undefined', 'NaN', 'Infinity', 'process', 'Buffer', 'global', 'nw', 'require'
   ]);
 
-  var STAT_SYNONYMS = [
-    ['gold', 'money', 'coin', 'coins', 'yen', 'cash', 'currency', 'okane', 'kane', '所持金', '金钱', '金币', '钱', '資金', 'お金'],
-    ['hp', 'health', 'life', 'vitality', 'tairyoku', '体力', '生命', '血量', '生命值'],
-    ['mp', 'mana', 'sp', 'magic', 'maryoku', '魔力', '蓝量', '魔法值'],
-    ['exp', 'xp', 'experience', 'keiken', '经验', '经验值', '経験', '経験値'],
-    ['level', 'lv', 'lvl', 'rank', '等级', 'レベル'],
-    ['atk', 'attack', 'str', 'strength', 'power', '攻击', '攻击力', '攻撃'],
-    ['def', 'defense', 'vit', 'armor', '防御', '防御力', '守備'],
-    ['agi', 'agility', 'speed', 'dex', '敏捷', '速度'],
-    ['stamina', 'energy', 'fatigue', 'tiredness', '精力', '耐力', '疲劳'],
-    ['stress', 'trauma', 'pain', 'arousal', 'purity', 'lewd', 'corrupt', 'corruption', '压力', '创伤', '纯洁', '淫乱', '堕落'],
-    ['affection', 'love', 'trust', 'favor', 'likability', 'intimacy', 'koukando', '好感', '好感度', '亲密', '亲密度', '恋愛'],
-    ['day', 'days', 'time', 'hour', 'turn', 'turns', 'date', '天数', '日期', '时间', '回合'],
-    ['score', 'point', 'points', 'pts', '分数', '积分', '点数']
-  ];
-
-  var MOSAIC_STRONG_RE = /mosaic|mozaic|censor|uncensor|decensor|demosaic|モザイク|無修正|无修正|馬賽克|马赛克|去码|去马|无码/i;
-  var UI_BLUR_NOISE_RE = /dialogue_blur|dialog_blur|bg_blur|background_blur|ui_blur|menu_blur|screen_blur|fade_blur|motion_blur|背景ぼかし|shop背景/i;
-  var MOSAIC_RE = /mosaic|mozaic|censor(?:ed)?_blur|censor|uncensor|decensor|demosaic|pixelat|blurfilter|モザイク|無修正|无修正|局部修正|局部ぼかし|ぼかし|馬賽克|马赛克|去码|去马|无码|反和谐|圣光|聖光|黒海苔|白消し/i;
-  var UNCENSOR_POSITIVE_RE = /uncensor|decensor|demosaic|no[\s_-]?mosaic|no[\s_-]?censor|(?:mosaic|mozaic|censor)[\s_-]?(?:off|disabled?|cut|remove)|(?:disable|remove|cut)[\s_-]?(?:mosaic|mozaic|censor)|(?:^|[\s_-])(?:cut|remove|disable)(?:$|[\s_-])|無修正|无修正|无码|去码|去马|反和谐|緩和|缓解|薄く|無し|カット|(?:モザイク|马赛克|馬賽克)[\s_-]?(?:off|なし|無し|無|消|切|オフ|解除|除去|無効|カット|緩和|缓解|薄く|cut|remove|disable)/i;
-  var FILTER_MOSAIC_RE = /pixelat|mosaic|mozaic|censor|blur/i;
+  // STAT_SYNONYMS & MOSAIC_* regexes are generated into 05_vocab.g.js from resources/vocab/game_vocab.json.
   var NUMERIC_ONLY_RE = /^[\d\s.,:%\/+\-()]+$/;
 
   function isMosaicMatch(text) {
@@ -410,12 +390,18 @@
   }
 
   function detectAdapter() {
-    if ((root.$gameParty && root.$gameVariables) ||
-        (root.SceneManager && root.DataManager && root.Window_Base)) {
+    var party = readDataValueSafe(root, '$gameParty', null);
+    var vars = readDataValueSafe(root, '$gameVariables', null);
+    if ((party && vars) ||
+        (readDataValueSafe(root, 'SceneManager', null) &&
+         readDataValueSafe(root, 'DataManager', null) &&
+         readDataValueSafe(root, 'Window_Base', null))) {
       return 'rpgmaker';
     }
-    if (root.SugarCube && root.SugarCube.State) return 'sugarcube';
-    if (root.TYRANO && root.TYRANO.kag) return 'tyrano';
+    var sc = readDataValueSafe(root, 'SugarCube', null);
+    if (sc && readDataValueSafe(sc, 'State', null)) return 'sugarcube';
+    var tyrano = readDataValueSafe(root, 'TYRANO', null);
+    if (tyrano && readDataValueSafe(tyrano, 'kag', null)) return 'tyrano';
     return 'generic-web';
   }
 
@@ -440,7 +426,9 @@
     if (t === 'string') return v.length > 200 ? v.slice(0, 200) + '...' : v;
     if (Array.isArray(v)) return '[Array(' + v.length + ')]';
     if (t === 'object') {
-      var ctor = v.constructor && v.constructor.name ? v.constructor.name : 'Object';
+      var ctorVal = readDataValueSafe(v, 'constructor', null);
+      var ctorName = ctorVal ? readDataValueSafe(ctorVal, 'name', '') : '';
+      var ctor = (typeof ctorName === 'string' && ctorName) ? ctorName : 'Object';
       return '[' + ctor + ']';
     }
     return '[' + t + ']';

@@ -4,6 +4,7 @@
 #pragma once
 
 #include "bridge_spi/IGameBridge.h"
+#include "detect/EngineDescriptor.h"
 #include "detect/EngineDetector.h"
 #include "foundation/ConfigManager.h"
 
@@ -11,6 +12,7 @@
 #include <QJsonValue>
 #include <QMetaObject>
 #include <QObject>
+#include <QPair>
 #include <QPointer>
 #include <QString>
 
@@ -28,11 +30,15 @@ struct TranslationStateSnapshot {
     QString bridgeKind = QStringLiteral("none");
     QJsonValue currentGame;
     QString liveBackend = QStringLiteral("none");
+    bool hasLiveTranslation = false;
+    bool usesLazyAttach = false;
+    bool reportsConfigFailure = false;
+    bool usesAgentRpcLiveToggle = false;
 };
 
-// Headless Layer 3 owner for multi-engine bridge lifecycle, PID redirection,
-// WebCDP -> NativeSpeedhack degradation, universal speed & translation routing,
-// and mid-session local model readiness gating. ZERO Qt6::Widgets dependency.
+// Headless Layer 3 owner for multi-engine orthogonal facet binding (AgentRpc, LiveTranslation,
+// SpeedControl, MemoryOop), PID redirection, native speedhack fallback, universal speed &
+// translation routing, and mid-session local model readiness gating. ZERO Qt6::Widgets dependency.
 class SessionOrchestrator : public QObject
 {
     Q_OBJECT
@@ -95,23 +101,34 @@ public:
     void onGameFinished();
     void shutdownSync();
 
+    // Orthogonal bridge facet accessors
+    agt::spi::IGameBridge *agentRpcBridge() const;
+    agt::spi::IGameBridge *translationBridge() const;
+    agt::spi::IGameBridge *speedBridge() const;
+    agt::spi::IGameBridge *memoryOopBridge() const { return m_memoryOopBridge.get(); }
+    agt::spi::IGameBridge *ensureMemoryOopBridge();
+
+    // Compatibility / direct lifecycle accessors
     agt::spi::IGameBridge *activeBridge() const { return m_activeBridge.get(); }
-    agt::spi::IGameBridge *activeSpeedBridge() const;
+    agt::spi::IGameBridge *activeSpeedBridge() const { return speedBridge(); }
     agt::spi::IGameBridge *fallbackSpeedBridge() const { return m_fallbackSpeedBridge.get(); }
     agt::spi::IGameBridge *unityBridge() const { return m_unityBridge.data(); }
 
     const engine::EngineProfile &activeProfile() const { return m_activeProfile; }
     qint64 activeNonUnityPid() const { return m_activeNonUnityPid; }
     QString activeSessionId() const { return currentSessionId(); }
-    bool isWebCdpSpeedFallbackNative() const { return m_webCdpSpeedFallbackNative; }
+    bool isWebCdpSpeedFallbackNative() const { return m_speedFallbackNative; }
     bool isNativeTranslationDesired() const { return m_nativeTranslationDesired; }
     void setNativeTranslationDesired(bool desired) { m_nativeTranslationDesired = desired; }
 
     bool isBridgeConnected(const QString &bridgeKey) const;
-    bool isUe4ssMounted() const;
-    bool isRgssHooksReady() const;
-    bool isNativeTextHooksReady() const;
+    bool isActiveBridgeReady() const;
     bool isActiveBridgeAttaching() const;
+    bool isLiveTranslationAttachedAndEnabled() const;
+    QPair<QString, QString> activeLiveHookBadge() const;
+    bool resolveInitialUniversalTranslationOn(const engine::EngineProfile &profile,
+                                              bool launchTranslation,
+                                              const QString &sessionId);
 
     TranslationStateSnapshot translationSnapshot(bool unityConnected, const QString &unityActual) const;
 
@@ -123,7 +140,7 @@ signals:
     void bridgeBoundForAgent(agt::spi::IGameBridge *bridge, const QJsonObject &capabilities);
     void universalBridgeConnectedChanged(bool connected);
     void universalTranslationStateChanged(bool enabled, bool active);
-    void nativeLiveHookKindChanged(const QString &kindKey);
+    void liveHookBadgeChanged(const QString &zhBadge, const QString &enBadge);
     void speedModeInfoChanged(const QString &zhBadge,
                               const QString &enBadge,
                               bool speedEnabled,
@@ -139,31 +156,36 @@ private:
     QString currentSessionToken() const;
     QString currentTranslationToken() const;
     qint64 currentEffectivePid() const;
+    QString lazyTranslationBridgeKeyForProfile(const engine::EngineProfile &profile) const;
+    bool isPreLaunchLiveBridgeMounted() const;
+    bool isActiveBridgeLiveForTranslation() const;
 
     agt::spi::IGameBridge *ensureFallbackSpeedBridge();
     void wireActiveBridgeSignals(agt::spi::IGameBridge *bridge);
     void cleanupActiveNonUnitySession();
     void applyUniversalTranslationImpl(bool enabled);
-    void activateWebCdpNativeSpeedFallback(qint64 pid, const engine::EngineProfile &profile);
-    void rollbackFailedNativeTranslation(const QString &sid, const QString &reason, bool showUiToast = false);
-    void attachNativeTextAndSync(qint64 pid,
-                                 const QString &sid,
+    void activateNativeSpeedFallback(qint64 pid, const engine::EngineProfile &profile);
+    void rollbackFailedLazyTranslation(const QString &sid, const QString &reason, bool showUiToast = false);
+    void attachLazyTranslationBridge(const QString &bridgeKey,
+                                     qint64 pid,
+                                     const QString &sid,
+                                     const QString &translationToken,
+                                     bool initiallyEnabled,
+                                     bool hasAntiCheat,
+                                     bool showUiToast = false,
+                                     std::function<void(bool ok)> onDone = {});
+    void startShippingPidPolling(const engine::EngineProfile &profile,
+                                 qint64 rootPid,
+                                 const QString &sessionId,
                                  const QString &translationToken,
-                                 bool initiallyEnabled,
-                                 bool hasAntiCheat,
-                                 bool showUiToast = false,
-                                 std::function<void(bool ok)> onDone = {});
-    void startUnrealShippingPidPolling(const engine::EngineProfile &profile,
-                                       qint64 rootPid,
-                                       const QString &sessionId,
-                                       const QString &translationToken,
-                                       bool attachNativeTextIfNoUe4ss);
+                                 bool attachFallbackIfNotPreMounted);
 
     QPointer<GameSessionCoordinator> m_sessions;
     QPointer<LocalModelServer> m_localModel;
     QPointer<agt::spi::IGameBridge> m_unityBridge;
     std::unique_ptr<agt::spi::IGameBridge> m_activeBridge;
     std::unique_ptr<agt::spi::IGameBridge> m_fallbackSpeedBridge;
+    std::unique_ptr<agt::spi::IGameBridge> m_memoryOopBridge;
 
     PidResolver m_pidResolver;
     ConfigProvider m_configProvider;
@@ -176,12 +198,13 @@ private:
     qint64 m_activeNonUnityPid = 0;
     QString m_activeSessionId;
     QString m_activeTranslationToken;
-    bool m_webCdpSpeedFallbackNative = false;
+    bool m_speedFallbackNative = false;
     bool m_nativeTranslationDesired = false;
     bool m_isClosing = false;
     int m_lang = 1;
     quint64 m_bridgeGen = 0;
-    quint64 m_unrealPidPollGen = 0;
+    quint64 m_activeBridgeWiredGen = 0;
+    quint64 m_shippingPidPollGen = 0;
     quint64 m_pendingLocalModelEnableGen = 0;
     QMetaObject::Connection m_pendingLocalModelConn;
     QMetaObject::Connection m_pendingLocalModelTimeoutConn;

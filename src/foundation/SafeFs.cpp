@@ -25,6 +25,8 @@
 #include <io.h>
 #include <windows.h>
 #include <winioctl.h>
+#else
+#include <unistd.h>
 #endif
 
 namespace agt::fs {
@@ -822,6 +824,23 @@ bool removeFileIfExists(const QString &path)
         return true;
     QFile::setPermissions(path, fi.permissions() | QFileDevice::ReadOwner | QFileDevice::WriteOwner);
     return QFile::remove(path) || !QFileInfo::exists(path);
+}
+
+bool flushFileDescriptor(int fd)
+{
+    if (fd < 0)
+        return false;
+#ifdef Q_OS_WIN
+    const intptr_t raw = _get_osfhandle(fd);
+    if (raw == -1)
+        return false;
+    HANDLE h = reinterpret_cast<HANDLE>(raw);
+    if (h == INVALID_HANDLE_VALUE || h == nullptr)
+        return false;
+    return FlushFileBuffers(h) != 0;
+#else
+    return ::fsync(fd) == 0;
+#endif
 }
 
 } // namespace agt::fs

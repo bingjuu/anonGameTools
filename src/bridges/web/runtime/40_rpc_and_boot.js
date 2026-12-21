@@ -125,6 +125,7 @@
   root.__agtRuntimeInstalled = true;
   root.__agtUpdateConfig = updateConfig;
   root.__agtDispatch = dispatch;
+  root.__agtResolveObject = resolveObjectForCdp;
   root.__agtRequestTranslate = requestTranslate;
   root.__agtResolveTranslate = resolveTranslate;
 

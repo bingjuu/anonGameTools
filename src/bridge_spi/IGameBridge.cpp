@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "bridge_spi/IGameBridge.h"
+#include "bridge_spi/BridgeRpcCodec.h"
+#include "detect/EngineDescriptor.h"
 
 namespace agt::spi {
 
@@ -17,6 +19,84 @@ bool IGameBridge::isAttached(qint64 pid) const
 {
     if (!isConnected()) return false;
     return pid <= 0 || session().pid == pid;
+}
+
+engine::BridgeFacets IGameBridge::facets() const
+{
+    const EngineCapabilities caps = capabilities();
+    engine::BridgeFacets out = engine::BridgeFacet::None;
+    if (caps.scriptObjects || caps.methodHooks || caps.demosaic || !caps.raw.isEmpty()) {
+        out |= engine::BridgeFacet::AgentRpc;
+    }
+    if (caps.translationLive) {
+        out |= engine::BridgeFacet::LiveTranslation;
+    }
+    if (caps.speedhack) {
+        out |= engine::BridgeFacet::SpeedControl;
+    }
+    if (caps.memoryInspect && !engine::hasFacet(out, engine::BridgeFacet::AgentRpc)) {
+        out |= engine::BridgeFacet::MemoryOop;
+    }
+    if (out == engine::BridgeFacet::None) {
+        const QString key = bridgeKey().trimmed().toLower();
+        for (const auto &desc : agt::detect::allEngineDescriptors()) {
+            if (QString::fromUtf8(desc.bridgeKey).compare(key, Qt::CaseInsensitive) == 0) {
+                out |= (desc.facets & ~engine::BridgeFacets(engine::BridgeFacet::MemoryOop));
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+bool IGameBridge::matchesSession(const GameSession &expected) const
+{
+    if (expected.sessionId.isEmpty() && expected.port == 0 && expected.pid <= 0) {
+        return true;
+    }
+    if (!isConnected()) return false;
+    const GameSession cur = session();
+    if (!expected.sessionId.isEmpty() && !cur.sessionId.isEmpty() && expected.sessionId != cur.sessionId) return false;
+    if (expected.pid > 0 && cur.pid > 0 && expected.pid != cur.pid) return false;
+    if (expected.port != 0 && cur.port != 0 && expected.port != cur.port) return false;
+    if (!expected.runtime.isEmpty() && !cur.runtime.isEmpty() && expected.runtime != cur.runtime) return false;
+    if (!expected.token.isEmpty() && !cur.token.isEmpty() && expected.token != cur.token) return false;
+    return true;
+}
+
+bool IGameBridge::supportsRuntimeDatabase() const
+{
+    const QString key = bridgeKey().trimmed().toLower();
+    for (const auto &desc : agt::detect::allEngineDescriptors()) {
+        if (desc.supportsRuntimeDatabase
+            && QString::fromUtf8(desc.bridgeKey).compare(key, Qt::CaseInsensitive) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool IGameBridge::supportsGameDatabaseTool() const
+{
+    const QString key = bridgeKey().trimmed().toLower();
+    if (const auto *ext = agt::detect::findEngineDescriptorById(key)) {
+        return ext->supportsGameDatabaseTool;
+    }
+    for (const auto &desc : agt::detect::allEngineDescriptors()) {
+        if (QString::fromUtf8(desc.bridgeKey).compare(key, Qt::CaseInsensitive) == 0) {
+            return desc.supportsGameDatabaseTool;
+        }
+    }
+    return false;
+}
+
+QJsonObject IGameBridge::normalizedAgentCapabilities(const QJsonObject &rawOverride) const
+{
+    const QJsonObject raw = rawOverride.isEmpty() ? capabilities().raw : rawOverride;
+    if (raw.value(QStringLiteral("capabilities")).isArray()) {
+        return normalizeScriptBridgeCapabilities(bridgeKey(), raw);
+    }
+    return raw;
 }
 
 BridgeLaunchResult IGameBridge::launchAndAttach(const BridgeLaunchParams &)

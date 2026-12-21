@@ -41,27 +41,36 @@ namespace UnityTools
             var candidates = new JSONArray();
             var unsupported = new JSONArray();
             var graphic = Type.GetType("UnityEngine.UI.Graphic, UnityEngine.UI");
-            var items = new List<object>(UnityCoreReflect.FindObjectsOfTypeAll(UnityHostReflect.RendererType));
+            var items = new List<object>(RuntimeIndex.Shared.Renderers());
             if (graphic != null)
             {
-                foreach (var obj in UnityCoreReflect.FindObjectsOfTypeAll(graphic))
+                foreach (var obj in RuntimeIndex.Shared.ByType(graphic))
                 {
                     if (UnityHostReflect.IsUnityObject(obj)) items.Add(obj);
                 }
             }
-            items.AddRange(UnityCoreReflect.FindObjectsOfTypeAll(UnityHostReflect.CameraType));
-            var graphicMaterial = graphic == null ? null : graphic.GetProperty("material");
+            items.AddRange(RuntimeIndex.Shared.Cameras());
+            const BindingFlags gFlags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            MethodInfo graphicSharedGetter = null;
+            FieldInfo graphicMaterialField = null;
+            if (graphic != null)
+            {
+                var sharedProp = graphic.GetProperty("sharedMaterial", gFlags);
+                graphicSharedGetter = sharedProp != null ? sharedProp.GetGetMethod(true) : null;
+                if (graphicSharedGetter != null && !UnsafeInteropGuard.IsSafe(graphicSharedGetter)) graphicSharedGetter = null;
+                graphicMaterialField = graphic.GetField("m_Material", gFlags);
+            }
             var clock = Stopwatch.StartNew();
             for (var i = 0; i < items.Count; ++i)
             {
                 if (clock.ElapsedMilliseconds >= 4) { yield return MosaicResult(candidates, unsupported); clock.Reset(); clock.Start(); }
-                try { ScanMosaic(objectAccess, items[i], graphicMaterial, candidates); }
+                try { ScanMosaic(objectAccess, items[i], graphicSharedGetter, graphicMaterialField, candidates); }
                 catch (Exception error) { unsupported.Add(new JSONObject { ["type"] = items[i] == null ? "" : items[i].GetType().FullName, ["reason"] = error.Message }); }
             }
             yield return MosaicResult(candidates, unsupported);
         }
 
-        private static void ScanMosaic(ObjectAccess objectAccess, object item, PropertyInfo graphicMaterial, JSONArray candidates)
+        private static void ScanMosaic(ObjectAccess objectAccess, object item, MethodInfo graphicSharedGetter, FieldInfo graphicMaterialField, JSONArray candidates)
         {
             if (!UnityHostReflect.IsComponent(item) || !IsAlive(item)) return;
             var go = UnityHostReflect.GetComponentGameObject(item);
@@ -74,9 +83,24 @@ namespace UnityTools
                 return;
             }
             bool isRenderer = UnityHostReflect.IsRenderer(item);
-            var rawMaterials = isRenderer
-                ? UnityCoreReflect.GetRendererSharedMaterials(item)
-                : new object[] { graphicMaterial != null ? graphicMaterial.GetValue(item, null) : null };
+            object[] rawMaterials;
+            if (isRenderer)
+            {
+                rawMaterials = UnityCoreReflect.GetRendererSharedMaterials(item);
+            }
+            else
+            {
+                object gMat = null;
+                if (graphicSharedGetter != null)
+                {
+                    try { gMat = graphicSharedGetter.Invoke(item, null); } catch { gMat = null; }
+                }
+                if (gMat == null && graphicMaterialField != null)
+                {
+                    try { gMat = graphicMaterialField.GetValue(item); } catch { gMat = null; }
+                }
+                rawMaterials = new object[] { gMat };
+            }
             object first = null, matched = null;
             foreach (var rawMat in rawMaterials)
             {
@@ -166,9 +190,9 @@ namespace UnityTools
 
         private static IEnumerable<object> FindMonoUiObjects(Type textType)
         {
-            var items = UnityCoreReflect.FindObjectsOfTypeAll(textType);
+            var items = RuntimeIndex.Shared.ByType(textType);
             if (items == null) yield break;
-            for (int i = 0; i < items.Length; ++i)
+            for (int i = 0; i < items.Count; ++i)
                 yield return items[i];
         }
 
@@ -200,8 +224,18 @@ namespace UnityTools
 
         private static string ReadMonoUiText(object comp, Type textType, string nativeFieldName, PropertyInfo textProp)
         {
-            if (comp == null || textProp == null) return null;
-            try { return textProp.GetValue(comp, null) as string; }
+            if (comp == null) return null;
+            if (!String.IsNullOrEmpty(nativeFieldName))
+            {
+                var field = comp.GetType().GetField(nativeFieldName, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                if (field != null && field.FieldType == typeof(string))
+                {
+                    try { return field.GetValue(comp) as string; } catch { }
+                }
+            }
+            var getter = textProp != null ? textProp.GetGetMethod(true) : null;
+            if (getter == null || !UnsafeInteropGuard.IsSafe(getter)) return null;
+            try { return getter.Invoke(comp, null) as string; }
             catch { return null; }
         }
 
@@ -283,11 +317,11 @@ namespace UnityTools
 
         private static IEnumerable<object> FindLoadedTextAssets()
         {
-            object[] items;
-            try { items = UnityCoreReflect.FindObjectsOfTypeAll(UnityHostReflect.TextAssetType); }
+            List<object> items;
+            try { items = RuntimeIndex.Shared.TextAssets(); }
             catch { yield break; }
             if (items == null) yield break;
-            for (int i = 0; i < items.Length; ++i)
+            for (int i = 0; i < items.Count; ++i)
             {
                 var item = items[i];
                 if (IsAlive(item)) yield return item;
@@ -296,11 +330,11 @@ namespace UnityTools
 
         private static IEnumerable<object> FindLoadedGameObjects()
         {
-            object[] items;
-            try { items = UnityCoreReflect.FindObjectsOfTypeAll(UnityHostReflect.GameObjectType); }
+            List<object> items;
+            try { items = RuntimeIndex.Shared.GameObjects(); }
             catch { yield break; }
             if (items == null) yield break;
-            for (int i = 0; i < items.Length; ++i)
+            for (int i = 0; i < items.Count; ++i)
             {
                 var go = items[i];
                 if (UnityHostReflect.IsGameObjectInLoadedScene(go)) yield return go;
@@ -309,11 +343,11 @@ namespace UnityTools
 
         private static IEnumerable<object> FindLoadedScriptableObjects()
         {
-            object[] items;
-            try { items = UnityCoreReflect.FindObjectsOfTypeAll(UnityHostReflect.ScriptableObjectType); }
+            List<object> items;
+            try { items = RuntimeIndex.Shared.ScriptableObjects(); }
             catch { yield break; }
             if (items == null) yield break;
-            for (int i = 0; i < items.Length; ++i)
+            for (int i = 0; i < items.Count; ++i)
             {
                 var item = items[i];
                 if (IsAlive(item)) yield return item;
@@ -323,11 +357,11 @@ namespace UnityTools
         private static IEnumerable<object> FindLoadedComponents(Type componentType)
         {
             if (componentType == null) yield break;
-            object[] items;
-            try { items = UnityCoreReflect.FindObjectsOfTypeAll(componentType); }
+            List<object> items;
+            try { items = RuntimeIndex.Shared.ByType(componentType); }
             catch { yield break; }
             if (items == null) yield break;
-            for (int i = 0; i < items.Length; ++i)
+            for (int i = 0; i < items.Count; ++i)
             {
                 var item = items[i];
                 if (UnityHostReflect.IsComponent(item) && UnityHostReflect.IsObjectInLoadedScene(item))
@@ -347,6 +381,7 @@ namespace UnityTools
         {
             var query = args["type"].Value;
             var name = args["name"].Value;
+            var refresh = args["refresh"].AsBool;
             var candidates = new JSONArray();
             var unsupported = new JSONArray();
             var clock = Stopwatch.StartNew();
@@ -358,7 +393,7 @@ namespace UnityTools
             if (String.IsNullOrEmpty(query))
             {
                 var gameObjects = new List<object>();
-                try { gameObjects.AddRange(UnityCoreReflect.FindObjectsOfTypeAll(gameObjectType)); }
+                try { gameObjects.AddRange(RuntimeIndex.Shared.GameObjects(refresh)); }
                 catch (Exception error) { unsupported.Add(new JSONObject { ["type"] = "UnityEngine.GameObject", ["reason"] = error.Message }); }
                 var goTypeName = gameObjectType != null ? gameObjectType.AssemblyQualifiedName : "UnityEngine.GameObject";
                 foreach (var gameObject in gameObjects)
@@ -407,7 +442,7 @@ namespace UnityTools
                         var items = new List<object>();
                         try
                         {
-                            foreach (var raw in UnityCoreReflect.FindObjectsOfTypeAll(type))
+                            foreach (var raw in RuntimeIndex.Shared.ByType(type, refresh))
                             {
                                 if (UnityHostReflect.IsUnityObject(raw)) items.Add(raw);
                             }

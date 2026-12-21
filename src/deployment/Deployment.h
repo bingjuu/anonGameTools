@@ -100,6 +100,7 @@ bool configureMonoBepInExCompat(const QString &gameDir, const UnityVersion &ver,
 bool ensureXUAT(const QString &gameDir, const AppConfig &config, QString *err);
 // 去马赛克模块（按运行时可选）：Mono = SafeRendererDemosaic(DumbRenderer) + UUD 其余 5 个；IL2CPP = SafeRendererDemosaic(DumbRenderer) + Eikanya/UnityDemosaic（默认 Eikanya）
 bool isUrpUnityGame(const QString &gameDir);
+bool isUnity6Il2CppUrpGame(const QString &gameDir);
 QStringList demosaicModules(bool il2cpp);
 QStringList defaultDemosaicModules(bool il2cpp);
 QStringList defaultDemosaicModules(const QString &gameDir, bool il2cpp);

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "RenPyGameBridge.h"
+#include "RenPyRpcAdapter.h"
 
 #include "foundation/AppPaths.h"
 #include "foundation/BackupStore.h"
@@ -364,22 +365,41 @@ QString RenPyGameBridge::invoke(const QString &route,
         return {};
     }
 
+    const RenPyTranslatedRequest translated = translateRenPyRequest(route, method, args);
+    if (!translated.valid) {
+        agt::spi::BridgeRpcEnvelope env;
+        env.ok = false;
+        env.state = QStringLiteral("not-executed");
+        env.error = translated.validationError;
+        env.requestId = reqId;
+        env.runtime = QStringLiteral("renpy");
+        env.pid = m_session.pid;
+        env.result = translated.validationExtra;
+        env.result.insert(QStringLiteral("_toolError"), true);
+        if (onDone) onDone(env);
+        return reqId;
+    }
+
     const quint64 gen = m_generation;
     QPointer<RenPyGameBridge> self(this);
     auto returned = std::make_shared<bool>(false);
+    const QJsonObject capturedArgs = args;
     auto deliver = std::make_shared<std::function<void(const QJsonObject &)>>(
-        [self, gen, reqId, route, cb = std::move(onDone)](const QJsonObject &resp) {
+        [self, gen, reqId, route, isCanonical = translated.isCanonical, capturedArgs, cb = std::move(onDone)](const QJsonObject &resp) {
             if (!self || gen != self->m_generation || self->m_cancelledRequests.remove(reqId)) return;
             auto env = agt::spi::BridgeRpcEnvelope::fromJson(resp, self->m_session.sessionId);
             env.requestId = reqId;
             if (env.runtime.isEmpty()) env.runtime = QStringLiteral("renpy");
             if (env.pid == 0) env.pid = self->m_session.pid;
+            if (isCanonical) {
+                translateRenPyResponse(route, capturedArgs, env);
+            }
             if (cb) cb(env);
             if (env.ok) emit self->rpcCompleted(reqId, route, env);
             else emit self->rpcFailed(reqId, route, env.error);
         });
-    m_renpy.request(QString::fromLatin1(method.isEmpty() ? QByteArrayLiteral("POST") : method),
-                    route, args,
+    m_renpy.request(QString::fromLatin1(translated.wireMethod),
+                    translated.wirePath, translated.wireBody,
                     [self, returned, deliver](const QJsonObject &resp) {
                         if (*returned) {
                             (*deliver)(resp);

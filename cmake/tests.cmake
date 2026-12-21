@@ -70,6 +70,10 @@ add_executable(unityToolsSafeFsTests tests/test_safe_fs.cpp)
 target_link_libraries(unityToolsSafeFsTests PRIVATE agt_foundation Qt6::Test)
 agt_register_test(NAME safe_fs TARGET unityToolsSafeFsTests MODE HIDDEN_MUTED)
 
+add_executable(unityToolsLogManagerTests tests/test_log_manager.cpp)
+target_link_libraries(unityToolsLogManagerTests PRIVATE agt_foundation Qt6::Test)
+agt_register_test(NAME log_manager TARGET unityToolsLogManagerTests MODE OFFSCREEN)
+
 add_executable(unityToolsArchiveUtilTests tests/test_archive_util.cpp)
 target_link_libraries(unityToolsArchiveUtilTests PRIVATE agt_foundation Qt6::Test)
 agt_register_test(NAME archive_util TARGET unityToolsArchiveUtilTests MODE OFFSCREEN)
@@ -145,6 +149,7 @@ add_executable(unityToolsTests
     tests/test_deployment_bepinex.cpp
     tests/test_deployment_xuat.cpp
     tests/test_deployment_demosaic.cpp
+    tests/test_deployment_demosaic_urp.cpp
     tests/test_deployment_compat.cpp
 )
 target_link_libraries(unityToolsTests PRIVATE agt_deployment agt_app_ui Qt6::Test)
@@ -350,6 +355,12 @@ if(TARGET bridge AND CSC_EXE)
 endif()
 agt_register_test(NAME bridge_contract TARGET unityToolsBridgeContractTests MODE HIDDEN_MUTED)
 
+add_executable(unityToolsSpiExtensibilityTests tests/test_spi_extensibility.cpp)
+target_link_libraries(unityToolsSpiExtensibilityTests PRIVATE
+    agt_session_app agt_agent_core agt_bridges agt_bridge_spi agt_memory_cheat agt_engine_detect Qt6::Test Qt6::Network)
+add_dependencies(unityToolsSpiExtensibilityTests memory_test_target)
+agt_register_test(NAME spi_extensibility TARGET unityToolsSpiExtensibilityTests MODE HIDDEN_MUTED)
+
 # ---------------------------------------------------------------------------
 # Layer 3 & Layer 4 tests
 # ---------------------------------------------------------------------------
@@ -374,6 +385,32 @@ agt_register_test(NAME agent_context TARGET unityToolsAgentContextTests MODE OFF
 add_executable(unityToolsToolRegistryTests tests/test_tool_registry.cpp)
 target_link_libraries(unityToolsToolRegistryTests PRIVATE agt_agent_core agt_ui_kit agt_bridge_spi agt_memory_cheat agt_offline_image Qt6::Test)
 agt_register_test(NAME tool_registry TARGET unityToolsToolRegistryTests MODE OFFSCREEN)
+
+add_executable(unityToolsDeclarativeToolsTests
+    tests/test_declarative_tools_and_fallback.cpp
+    src/resources/theme.qrc
+)
+target_link_libraries(unityToolsDeclarativeToolsTests PRIVATE
+    agt_agent_core agt_bridges agt_bridge_spi agt_memory_cheat agt_engine_detect agt_app_ui agt_ui_kit Qt6::Test Qt6::Network)
+add_dependencies(unityToolsDeclarativeToolsTests memory_test_target)
+agt_register_test(NAME declarative_tools_and_fallback TARGET unityToolsDeclarativeToolsTests MODE HIDDEN_MUTED)
+
+add_executable(unityToolsFallbackAndFacetHardeningTests
+    tests/test_fallback_and_facet_hardening.cpp
+    src/resources/theme.qrc
+)
+target_link_libraries(unityToolsFallbackAndFacetHardeningTests PRIVATE
+    agt_agent_core agt_session_app agt_bridges agt_bridge_spi agt_memory_cheat agt_engine_detect agt_app_ui agt_ui_kit Qt6::Test Qt6::Network)
+add_dependencies(unityToolsFallbackAndFacetHardeningTests memory_test_target)
+agt_register_test(NAME fallback_and_facet_hardening TARGET unityToolsFallbackAndFacetHardeningTests MODE HIDDEN_MUTED)
+
+add_executable(unityToolsSessionLifecycleHardeningTests
+    tests/test_session_lifecycle_hardening.cpp
+)
+target_link_libraries(unityToolsSessionLifecycleHardeningTests PRIVATE
+    agt_agent_core agt_session_app agt_bridges agt_bridge_spi agt_memory_cheat agt_engine_detect Qt6::Test Qt6::Network)
+add_dependencies(unityToolsSessionLifecycleHardeningTests memory_test_target)
+agt_register_test(NAME session_lifecycle_hardening TARGET unityToolsSessionLifecycleHardeningTests MODE HIDDEN_MUTED)
 
 add_executable(unityToolsWave2DecouplingTests tests/test_wave2_decoupling.cpp src/resources/theme.qrc)
 target_link_libraries(unityToolsWave2DecouplingTests PRIVATE
@@ -646,6 +683,13 @@ if(TARGET muted_runner)
     add_test(NAME muted_runner COMMAND test_muted_runner)
     set_tests_properties(muted_runner PROPERTIES
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+endif()
+
+if(Python3_Interpreter_FOUND)
+    # agt-guard-allow-raw-test: headless Python bridge safety guardrail check
+    add_test(NAME bridge_guards COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/tools/check_bridge_guards.py" --repo "${CMAKE_SOURCE_DIR}")
+    # agt-guard-allow-raw-test: headless Python bridge safety guardrail self-test
+    add_test(NAME bridge_guards_selftest COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/tools/check_bridge_guards.py" --self-test)
 endif()
 
 if(Python3_Interpreter_FOUND AND CSC_EXE)

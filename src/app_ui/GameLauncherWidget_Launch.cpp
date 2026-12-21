@@ -59,7 +59,8 @@ bool GameLauncherWidget::startGameProcess(const QString &program, const QString 
     // 独占全屏失焦必定最小化：全屏改用无边框窗口（Unity 命令行参数，仅全屏时生效，窗口化不受影响）
     QStringList launchArgs{QStringLiteral("-window-mode"), QStringLiteral("borderless")};
     // BepInEx 6 原生识别 --enable-console false，避免首启 BepInEx.cfg 尚未生成时黑框闪烁
-    if (m_session.runtime == QLatin1String("il2cpp")) {
+    const auto *desc = agt::detect::findEngineDescriptorForProfile(m_engineProfile);
+    if (desc && desc->isIl2CppRuntime) {
         launchArgs << QStringLiteral("--enable-console") << QStringLiteral("false");
     }
     agt::proc::LaunchSpec spec;
@@ -89,7 +90,8 @@ bool GameLauncherWidget::isUnrealShippingExePath(const QString &exePath)
 
 void GameLauncherWidget::updateNonUnityPid(qint64 newPid)
 {
-    if (newPid <= 0 || m_engineProfile.family == engine::RuntimeFamily::Unity) return;
+    const auto *desc = agt::detect::findEngineDescriptorForProfile(m_engineProfile);
+    if (newPid <= 0 || (desc && desc->requiresPreLaunchDeploy)) return;
     m_pid = newPid;
     m_session.pid = newPid;
     m_unrealPidRedirected = true;
@@ -109,8 +111,8 @@ void GameLauncherWidget::trackPlayingSession()
     };
     addRunningKey(m_exePath.isEmpty() ? QString() : QFileInfo(m_exePath).absolutePath());
     addRunningKey(effectiveGameDir()); // 运行期间原始 exe 目录与规范化游戏根目录均不可「还原」或离线写盘
-    const auto *desc = agt::detect::findEngineDescriptor(m_engineProfile.kind);
-    const bool isUnrealBootstrap = (desc && QLatin1String(desc->bridgeKey) == QLatin1String("ue4ss"))
+    const auto *desc = agt::detect::findEngineDescriptorForProfile(m_engineProfile);
+    const bool isUnrealBootstrap = (desc && desc->supportsShippingPidRedirect)
                                    && !isUnrealShippingExePath(m_launchPath);
     const QString targetExePath = m_launchPath;
     const QDateTime launchStartedUtc = m_launchStartedUtc.isValid()
@@ -182,8 +184,9 @@ void GameLauncherWidget::checkBridgeHandshake()
     if (m_phase != Phase::Playing || m_handshakePath.isEmpty() || !isProcessAlive(m_pid)) return;
     QFile file(m_handshakePath);
     if (!file.open(QIODevice::ReadOnly)) {
+        const auto *desc = agt::detect::findEngineDescriptorForProfile(m_engineProfile);
         if (!m_handshakeDiagLogged
-            && m_engineProfile.family == engine::RuntimeFamily::Unity
+            && desc && desc->requiresPreLaunchDeploy
             && m_launchStartedUtc.isValid()) {
             const QDateTime nowUtc = QDateTime::currentDateTimeUtc();
             const qint64 elapsedMs = m_launchStartedUtc.msecsTo(nowUtc);
@@ -399,7 +402,8 @@ void GameLauncherWidget::launchGame(const QString &exePath)
         emit launchFailed(reason);
         return;
     }
-    if (m_engineProfile.family != engine::RuntimeFamily::Unity) {
+    const auto *launchDesc = agt::detect::findEngineDescriptorForProfile(m_engineProfile);
+    if (!launchDesc || !launchDesc->requiresPreLaunchDeploy) {
         launchNonUnityGame(m_engineProfile);
         return;
     }
@@ -746,7 +750,8 @@ void GameLauncherWidget::ensurePollConnected()
     connect(&m_pollTimer, &QTimer::timeout, this, [this](){
         const bool alive = isProcessAlive(m_pid);
         const QString gameDir = QFileInfo(m_exePath).absolutePath();
-        const bool isUnity = (m_engineProfile.family == engine::RuntimeFamily::Unity);
+        const auto *desc = agt::detect::findEngineDescriptorForProfile(m_engineProfile);
+        const bool isUnity = (desc && desc->requiresPreLaunchDeploy);
 
         if (isUnity && m_phase == Phase::InteropFirstRun) {
             ++m_ticks;
@@ -843,8 +848,7 @@ void GameLauncherWidget::ensurePollConnected()
             }
         }
         if (!alive) {
-            const auto *desc = agt::detect::findEngineDescriptor(m_engineProfile.kind);
-            if (!isUnity && desc && QLatin1String(desc->bridgeKey) == QLatin1String("ue4ss")
+            if (!isUnity && desc && desc->supportsShippingPidRedirect
                 && !m_unrealPidRedirected && !isUnrealShippingExePath(m_launchPath)) {
                 const qint64 shippingPid = MemoryCheatEngine::findLiveUnrealShippingPid(m_pid, m_launchPath);
                 if (shippingPid > 0 && shippingPid != m_pid) {

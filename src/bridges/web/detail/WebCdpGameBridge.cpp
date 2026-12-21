@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "WebCdpGameBridge.h"
+#include "WebCdpRpcAdapter.h"
 
 #include "detect/EngineDescriptor.h"
 #include "foundation/AppPaths.h"
@@ -568,21 +569,41 @@ QString WebCdpGameBridge::invoke(const QString &route,
         return {};
     }
 
+    const WebCdpTranslatedRequest translated = translateWebCdpRequest(route, args, m_capabilities.raw);
+    if (!translated.valid) {
+        agt::spi::BridgeRpcEnvelope env;
+        env.ok = false;
+        env.state = QStringLiteral("not-executed");
+        env.error = translated.validationError;
+        env.requestId = reqId;
+        env.runtime = QStringLiteral("web-cdp");
+        env.pid = m_session.pid;
+        env.result = translated.validationExtra;
+        env.result.insert(QStringLiteral("_toolError"), true);
+        if (onDone) onDone(env);
+        return reqId;
+    }
+
     const quint64 gen = m_generation;
     QPointer<WebCdpGameBridge> self(this);
     auto returned = std::make_shared<bool>(false);
+    const QJsonObject capturedArgs = args;
     auto deliver = std::make_shared<std::function<void(const QJsonObject &)>>(
-        [self, gen, reqId, route, cb = std::move(onDone)](const QJsonObject &resp) {
+        [self, gen, reqId, route, isCanonical = translated.isCanonical, capturedArgs,
+         computedTarget = translated.computedWriteTarget, cb = std::move(onDone)](const QJsonObject &resp) {
             if (!self || gen != self->m_generation || self->m_cancelledRequests.remove(reqId)) return;
             auto env = agt::spi::BridgeRpcEnvelope::fromJson(resp, self->m_session.sessionId);
             env.requestId = reqId;
             if (env.runtime.isEmpty()) env.runtime = QStringLiteral("web-cdp");
             if (env.pid == 0) env.pid = self->m_session.pid;
+            if (isCanonical) {
+                translateWebCdpResponse(route, capturedArgs, computedTarget, env);
+            }
             if (cb) cb(env);
             if (env.ok) emit self->rpcCompleted(reqId, route, env);
             else emit self->rpcFailed(reqId, route, env.error);
         });
-    m_web.request(route, args, [self, returned, deliver](const QJsonObject &resp) {
+    m_web.request(translated.wireAction, translated.wireArgs, [self, returned, deliver](const QJsonObject &resp) {
         if (*returned) {
             (*deliver)(resp);
         } else if (self) {

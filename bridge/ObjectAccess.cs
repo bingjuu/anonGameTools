@@ -550,25 +550,41 @@ namespace UnityTools
             result["members"] = members;
             result["methods"] = methodRows;
             if (SceneGraph != null) SceneGraph(target, result, Math.Max(0, args["offset"].AsInt));
+            int pageSize = CollectionCursor.ClampPageSize(args);
+            string cursor = CollectionCursor.ExtractCursor(args);
             if (target is IDictionary)
             {
+                var dict = (IDictionary)target;
+                var versionTag = CollectionVersionTag(dict, dict.Count);
+                int startSlot = CollectionCursor.ResolveStartSlotOrThrow(cursor, objectId, versionTag);
                 var rows = new JSONArray();
-                result["entries"] = rows;
-                foreach (DictionaryEntry entry in (IDictionary)target)
+                result["items"] = rows;
+                bool hasNext = false;
+                int seen = 0;
+                int nextSlot = startSlot;
+                foreach (DictionaryEntry entry in dict)
                 {
+                    if (seen < startSlot) { ++seen; continue; }
+                    if (rows.Count >= pageSize) { hasNext = true; break; }
                     var row = new JSONObject();
                     row["key"] = Convert.ToString(entry.Key, CultureInfo.InvariantCulture);
                     row["value"] = Describe(entry.Value);
                     rows.Add(row);
+                    ++seen;
+                    nextSlot = seen;
                     if (++work >= 32) { work = 0; yield return null; }
                 }
+                result["pageInfo"] = CollectionCursor.BuildPageInfo(hasNext, CollectionCursor.Encode(objectId, versionTag, nextSlot), dict.Count);
             }
-            if (target is IList)
+            else if (target is IList)
             {
-                var rows = new JSONArray();
-                result["entries"] = rows;
                 var list = (IList)target;
-                for (var i = 0; i < list.Count; ++i)
+                var versionTag = CollectionVersionTag(list, list.Count);
+                int startIndex = CollectionCursor.ResolveStartSlotOrThrow(cursor, objectId, versionTag);
+                var rows = new JSONArray();
+                result["items"] = rows;
+                int end = Math.Min(list.Count, startIndex + pageSize);
+                for (var i = startIndex; i < end; ++i)
                 {
                     var row = new JSONObject();
                     row["index"] = i;
@@ -576,8 +592,41 @@ namespace UnityTools
                     rows.Add(row);
                     if (++work >= 32) { work = 0; yield return null; }
                 }
+                int nextIndex = startIndex + rows.Count;
+                result["pageInfo"] = CollectionCursor.BuildPageInfo(nextIndex < list.Count, CollectionCursor.Encode(objectId, versionTag, nextIndex), list.Count);
             }
             yield return result;
+        }
+
+        private static readonly Dictionary<Type, FieldInfo> CollectionVersionFieldCache = new Dictionary<Type, FieldInfo>();
+
+        private static string CollectionVersionTag(object collection, int count)
+        {
+            if (collection != null)
+            {
+                var colType = collection.GetType();
+                FieldInfo verField;
+                lock (CollectionVersionFieldCache)
+                {
+                    if (!CollectionVersionFieldCache.TryGetValue(colType, out verField))
+                    {
+                        verField = colType.GetField("_version", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)
+                            ?? colType.GetField("version", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                        CollectionVersionFieldCache[colType] = verField;
+                    }
+                }
+                if (verField != null)
+                {
+                    try
+                    {
+                        var v = verField.GetValue(collection);
+                        if (v != null)
+                            return "v" + Convert.ToString(v, CultureInfo.InvariantCulture) + "_" + count.ToString(CultureInfo.InvariantCulture);
+                    }
+                    catch { }
+                }
+            }
+            return "c" + count.ToString(CultureInfo.InvariantCulture);
         }
 
         public string Execute(string operation, string body)

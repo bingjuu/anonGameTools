@@ -97,6 +97,8 @@ public:
     QJsonObject locateValue(const QJsonObject &params);
 
     // Direct read / write / freeze / revert / AOB / pointer chain
+    bool hasDetachedReadHandle() const;
+    bool readProcessBytesDetached(quint64 address, void *buffer, size_t size, size_t *bytesRead = nullptr) const;
     QJsonObject readValue(quint64 address, const QString &type, int maxStringBytes = 128) const;
     QJsonObject writeValue(quint64 address, const QString &type, const QJsonValue &value);
     QJsonObject setFreeze(quint64 address, const QString &type, const QJsonValue &value, int intervalMs = 50);
@@ -182,6 +184,8 @@ private:
                                   const QList<ScanHitRecord> &allCandidates) const;
 
     mutable std::recursive_mutex m_engineMutex;
+    mutable std::mutex m_detachedReadMutex; // leaf lock ONLY for m_detachedReadHandle (never acquires m_engineMutex)
+    std::shared_ptr<void> m_detachedReadHandle; // DuplicateHandle(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION)
     void *m_processHandle = nullptr; // Win32 HANDLE
     bool m_hasSynchronize = false;
     bool m_is64Bit = true;

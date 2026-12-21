@@ -20,6 +20,7 @@ namespace UnityTools
         public Func<object, bool> IsAlive = value => value != null;
         public Func<object, object, bool> SameObject = (a, b) => ReferenceEquals(a, b);
         public Func<MemberInfo, bool> IsField = member => member is FieldInfo && !((FieldInfo)member).IsLiteral;
+        public StatHost.TryReadMemberFunc TryReadMember;
         public Func<IEnumerable<object>> FindRenderers;
         public Func<IEnumerable<object>> FindGraphics;
         public Func<IEnumerable<object>> FindCameras;
@@ -91,10 +92,7 @@ namespace UnityTools
             if (member == null) return false;
             var prop = member as PropertyInfo;
             if (prop != null)
-            {
-                value = prop.GetValue(obj, null);
-                return true;
-            }
+                return UnsafeInteropGuard.TryGetPropertyValue(prop, obj, null, out value);
             value = ((FieldInfo)member).GetValue(obj);
             return true;
         }
@@ -106,10 +104,7 @@ namespace UnityTools
             if (member == null) return false;
             var prop = member as PropertyInfo;
             if (prop != null)
-            {
-                prop.SetValue(obj, value, null);
-                return true;
-            }
+                return UnsafeInteropGuard.TrySetPropertyValue(prop, obj, value, null);
             ((FieldInfo)member).SetValue(obj, value);
             return true;
         }
@@ -169,15 +164,36 @@ namespace UnityTools
             return !String.IsNullOrEmpty(path) ? path : GetString(scene, "name");
         }
 
-        internal static List<object> ReadMaterialList(object component, bool isRenderer, out object rawCollection)
+        internal static object ReadFieldOnly(object obj, string name)
+        {
+            if (obj == null || String.IsNullOrEmpty(name)) return null;
+            for (var current = obj.GetType(); current != null; current = current.BaseType)
+            {
+                var field = current.GetField(name, InstanceFlags | BindingFlags.DeclaredOnly);
+                if (field != null)
+                {
+                    try { return field.GetValue(obj); }
+                    catch { return null; }
+                }
+            }
+            return null;
+        }
+
+        // Strictly read-only: NEVER touches cloning Renderer.materials or Graphic.material getters!
+        internal static List<object> ReadMaterialList(object component, bool isRenderer, out object rawCollection, MosaicHost host = null)
         {
             rawCollection = null;
             var list = new List<object>();
             if (component == null) return list;
             if (isRenderer)
             {
-                rawCollection = GetMember(component, "sharedMaterials") ?? GetMember(component, "materials");
-                if (rawCollection == null) return list;
+                rawCollection = GetMember(component, "sharedMaterials");
+                if (rawCollection == null)
+                {
+                    var singleShared = GetMember(component, "sharedMaterial");
+                    if (singleShared != null) list.Add(singleShared);
+                    return list;
+                }
                 var enumerable = rawCollection as IEnumerable;
                 if (enumerable != null)
                 {
@@ -188,8 +204,27 @@ namespace UnityTools
                 for (int i = 0; i < count; ++i) list.Add(GetIndexed(rawCollection, i));
                 return list;
             }
-            var single = GetMember(component, "material");
-            if (single != null) list.Add(single);
+            // Graphic: prefer sharedMaterial, then backing field m_Material (FieldInfo on Mono, SafeNativeMemory on IL2CPP).
+            var graphicShared = GetMember(component, "sharedMaterial");
+            if (graphicShared != null) { list.Add(graphicShared); return list; }
+            var graphicField = ReadFieldOnly(component, "m_Material");
+            if (graphicField != null) { list.Add(graphicField); return list; }
+            if (host != null && host.TryReadMember != null)
+            {
+                for (var cur = component.GetType(); cur != null; cur = cur.BaseType)
+                {
+                    MemberInfo m = (MemberInfo)cur.GetField("m_Material", InstanceFlags | BindingFlags.DeclaredOnly)
+                        ?? cur.GetProperty("m_Material", InstanceFlags | BindingFlags.DeclaredOnly);
+                    if (m == null) continue;
+                    object nativeMat;
+                    if (host.TryReadMember(component, m, out nativeMat) && nativeMat != null)
+                    {
+                        list.Add(nativeMat);
+                        return list;
+                    }
+                    break;
+                }
+            }
             return list;
         }
 
@@ -201,7 +236,10 @@ namespace UnityTools
             var icoll = collection as ICollection;
             if (icoll != null) return icoll.Count;
             var prop = collection.GetType().GetProperty("Length", InstanceFlags) ?? collection.GetType().GetProperty("Count", InstanceFlags);
-            return prop == null ? 0 : Convert.ToInt32(prop.GetValue(collection, null), CultureInfo.InvariantCulture);
+            object countObj;
+            if (prop == null || !UnsafeInteropGuard.TryGetPropertyValue(prop, collection, null, out countObj) || countObj == null)
+                return 0;
+            return Convert.ToInt32(countObj, CultureInfo.InvariantCulture);
         }
 
         internal static object GetIndexed(object collection, int index)
@@ -211,7 +249,7 @@ namespace UnityTools
             var list = collection as IList;
             if (list != null) return list[index];
             var getter = collection.GetType().GetMethod("get_Item", InstanceFlags, null, new[] { typeof(int) }, null);
-            return getter == null ? null : getter.Invoke(collection, new object[] { index });
+            return getter == null || !UnsafeInteropGuard.IsSafe(getter) ? null : getter.Invoke(collection, new object[] { index });
         }
 
         internal static bool SetIndexed(object collection, int index, object value)
@@ -227,7 +265,7 @@ namespace UnityTools
                 var p = m.GetParameters();
                 if (p.Length == 2 && p[0].ParameterType == typeof(int)) { setter = m; break; }
             }
-            if (setter == null) return false;
+            if (setter == null || !UnsafeInteropGuard.IsSafe(setter)) return false;
             setter.Invoke(collection, new[] { (object)index, value });
             return true;
         }
@@ -236,28 +274,28 @@ namespace UnityTools
         {
             if (material == null || String.IsNullOrEmpty(propName)) return false;
             var m = material.GetType().GetMethod("HasProperty", InstanceFlags, null, new[] { typeof(string) }, null);
-            if (m == null) return false;
+            if (m == null || !UnsafeInteropGuard.IsSafe(m)) return false;
             return (bool)m.Invoke(material, new object[] { propName });
         }
 
         internal static float GetFloat(object material, string propName)
         {
             var m = material.GetType().GetMethod("GetFloat", InstanceFlags, null, new[] { typeof(string) }, null);
-            if (m == null) throw new InvalidOperationException("material-getfloat-unavailable");
+            if (m == null || !UnsafeInteropGuard.IsSafe(m)) throw new InvalidOperationException("material-getfloat-unavailable");
             return Convert.ToSingle(m.Invoke(material, new object[] { propName }), CultureInfo.InvariantCulture);
         }
 
         internal static void SetFloat(object material, string propName, float value)
         {
             var m = material.GetType().GetMethod("SetFloat", InstanceFlags, null, new[] { typeof(string), typeof(float) }, null);
-            if (m == null) throw new InvalidOperationException("material-setfloat-unavailable");
+            if (m == null || !UnsafeInteropGuard.IsSafe(m)) throw new InvalidOperationException("material-setfloat-unavailable");
             m.Invoke(material, new object[] { propName, value });
         }
 
         internal static bool IsKeywordEnabled(object material, string keyword)
         {
             var m = material.GetType().GetMethod("IsKeywordEnabled", InstanceFlags, null, new[] { typeof(string) }, null);
-            if (m != null) return (bool)m.Invoke(material, new object[] { keyword });
+            if (m != null && UnsafeInteropGuard.IsSafe(m)) return (bool)m.Invoke(material, new object[] { keyword });
             var kws = GetKeywords(material);
             for (int i = 0; i < kws.Count; ++i)
                 if (StringComparer.Ordinal.Equals(kws[i], keyword)) return true;
@@ -267,14 +305,14 @@ namespace UnityTools
         internal static void DisableKeyword(object material, string keyword)
         {
             var m = material.GetType().GetMethod("DisableKeyword", InstanceFlags, null, new[] { typeof(string) }, null);
-            if (m == null) throw new InvalidOperationException("material-disablekeyword-unavailable");
+            if (m == null || !UnsafeInteropGuard.IsSafe(m)) throw new InvalidOperationException("material-disablekeyword-unavailable");
             m.Invoke(material, new object[] { keyword });
         }
 
         internal static void EnableKeyword(object material, string keyword)
         {
             var m = material.GetType().GetMethod("EnableKeyword", InstanceFlags, null, new[] { typeof(string) }, null);
-            if (m == null) throw new InvalidOperationException("material-enablekeyword-unavailable");
+            if (m == null || !UnsafeInteropGuard.IsSafe(m)) throw new InvalidOperationException("material-enablekeyword-unavailable");
             m.Invoke(material, new object[] { keyword });
         }
 

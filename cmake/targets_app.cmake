@@ -47,11 +47,13 @@ add_library(agt_agent_core STATIC
     src/agent/IToolMiddleware.h
     src/agent/AgentMiddlewares.cpp
     src/agent/IAgentGameBackend.h
+    src/agent/IBackendAgentHooks.h
     src/agent/AgentBackends.cpp
-    src/agent/detail/AgentBackendImpls.h
+    src/agent/hooks/UnityAgentHooks.cpp
     src/agent/detail/ToolSpecRegistration.h
     src/agent/AgentToolSpecs_GameData.cpp
-    src/agent/AgentToolSpecs_Bridge.cpp
+    src/agent/AgentToolSpecs_Bridge_Inspect.cpp
+    src/agent/AgentToolSpecs_Bridge_Actions.cpp
     src/agent/AgentToolSpecs_App.cpp
     src/agent/AgentToolSpecs_Memory.cpp
     src/agent/UnityAgentController.h
@@ -62,8 +64,6 @@ add_library(agt_agent_core STATIC
     src/agent/UnityAgentController_Tools.cpp
     src/agent/UnityAgentController_MemoryTools.cpp
     src/agent/UnityAgentController_AppTools.cpp
-    src/agent/UnityAgentController_WebBridge.cpp
-    src/agent/UnityAgentController_RenPyBridge.cpp
 )
 target_include_directories(agt_agent_core
     PUBLIC

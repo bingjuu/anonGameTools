@@ -2,16 +2,16 @@
 
 #include "agent/AgentContext.h"
 #include "agent/IAgentGameBackend.h"
+#include "agent/IBackendAgentHooks.h"
 #include "agent/IToolMiddleware.h"
 #include "agent/ToolRegistry.h"
 #include "agent/ToolSpec.h"
 #include "agent/UnityAgentController.h"
 #include "bridge_spi/UnityValue.h"
-#include "deployment/Deployment.h"
+#include "detect/EngineDescriptor.h"
 #include "foundation/ConfigManager.h"
 #include "foundation/LogManager.h"
 #include "gamedata/GameDataIndex.h"
-#include "gamedata/GameHostInspector.h"
 #include "llm/LlmApi.h"
 #include "memory/MemoryCodePatcher.h"
 
@@ -36,17 +36,6 @@ QString questionExample(int lang);
 QString actionableHint(const QString &error, const QString &tool, int lang);
 QString errorIn(const QJsonObject &envelope);
 
-// Web CDP / Ren'Py script path & value adapters (shared single owner)
-bool isSimpleIdent(const QString &s);
-void splitScriptPath(const QString &fullPath, QString *objectIdOut, QJsonArray *pathOut);
-QString appendScriptStep(const QString &base, const QJsonValue &step);
-QString joinScriptPath(const QString &objectId, const QString &member, const QJsonArray &pathArr);
-QJsonValue parseScriptLiteralValue(const QString &rawText);
-QJsonValue parseTypedWriteValue(const QJsonObject &valObj);
-QJsonObject makeScriptTypedValue(const QJsonValue &val, const QString &typeHint = QString());
-bool isTransportFailureCode(const QString &err);
-QJsonArray adaptScriptCandidates(const QJsonArray &matches, const QString &runtimeTag, bool isValuesSearch);
-
 } // namespace unity_agent_detail
 
 namespace agt::agent::detail {
@@ -57,6 +46,7 @@ struct ControllerAccess {
     static void execInspectGameCode(UnityAgentController *c) { c->execInspectGameCode(); }
     static void execReadRunLog(UnityAgentController *c) { c->execReadRunLog(); }
     static void execGetCapabilities(UnityAgentController *c) { c->execGetCapabilities(); }
+    static void execFindGameStat(UnityAgentController *c) { c->execFindGameStat(); }
     static void execWriteMember(UnityAgentController *c) { c->execWriteMember(); }
     static void execDemosaicConfig(UnityAgentController *c, bool isSet) { c->execDemosaicConfig(isSet); }
     static void execSetDemosaicModules(UnityAgentController *c) { c->execSetDemosaicModules(); }
@@ -86,7 +76,7 @@ struct ControllerAccess {
     static void confirmAppTool(UnityAgentController *c, const QString &tool) { c->m_stage = QStringLiteral("command"); c->setState(QStringLiteral("reading")); c->applyAppTool(tool); }
     static void confirmSetGameSpeed(UnityAgentController *c)
     {
-        if (c->turnBackendKind() == GameBackendKind::None) {
+        if (!c->hasTurnBackend()) {
             confirmAppTool(c, QStringLiteral("set_game_speed"));
         } else {
             c->sendBridge(QStringLiteral("/time/scale"), c->m_arguments, QStringLiteral("command"));
@@ -131,9 +121,18 @@ struct ControllerAccess {
     {
         if (needsConfirm) {
             if (!c->isRepliedAuthorized(name, c->m_arguments)) {
-                c->requestConfirmation(name == QLatin1String("launch_game")
-                    ? QJsonObject{{QStringLiteral("tool"), name}, {QStringLiteral("game"), c->m_appState.value(QStringLiteral("game")).toObject().value(QStringLiteral("name"))}}
-                    : QJsonObject{{QStringLiteral("tool"), name}, {QStringLiteral("changes"), SecretMaskingMiddleware::maskSecrets(c->m_arguments.value(QStringLiteral("changes")))}});
+                const auto *spec = ToolRegistry::instance().find(name);
+                QJsonObject summary;
+                if (spec && spec->confirmSummaryFn) {
+                    const auto callId = c->m_call.value(QStringLiteral("id")).toString();
+                    const auto rawArgs = c->m_call.value(QStringLiteral("function")).toObject().value(QStringLiteral("arguments")).toString();
+                    auto ctx = c->makeToolContext(name, callId, rawArgs);
+                    summary = spec->confirmSummaryFn(ctx);
+                } else {
+                    summary = QJsonObject{{QStringLiteral("tool"), name}};
+                }
+                summary[QStringLiteral("tool")] = name;
+                c->requestConfirmation(summary);
                 return;
             }
             c->clearRepliedKey();

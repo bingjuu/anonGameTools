@@ -5,6 +5,7 @@
 
 #include "bridge_spi/BridgeTypes.h"
 #include "bridge_spi/IGameBridge.h"
+#include "detect/EngineDescriptor.h"
 
 #include <QJsonObject>
 #include <QString>
@@ -20,18 +21,9 @@ struct GameDatabase;
 
 namespace agt::agent {
 
-enum class GameBackendKind : quint8 {
-    None = 0,
-    Unity,
-    WebCdp,
-    RenPy,
-    Memory,
-    GameDatabase,
-    AppHost
-};
-
 struct BackendDispatchCallbacks {
     std::function<void(const QString &reqId, const QString &path, const QJsonObject &envelope)> onEnvelope;
+    std::function<void(const QString &reqId, const QString &path, const QString &error)> onRpcFailure;
     std::function<void(const QString &reason, const QString &state)> onFail;
     std::function<void(const QString &error, const QString &execution, const QJsonObject &extra)> onToolError;
     std::function<void(const QString &bridgeId)> onRequestIssued;
@@ -44,8 +36,8 @@ class IAgentGameBackend
 {
 public:
     virtual ~IAgentGameBackend() = default;
-    virtual GameBackendKind kind() const = 0;
     virtual QString backendKey() const = 0;
+    virtual engine::BridgeFacets facets() const { return engine::BridgeFacet::None; }
     virtual bool isConnected() const = 0;
     virtual bool matchesSession(const GameSession &session) const = 0;
     virtual QJsonObject normalizeCapabilities(const QJsonObject &rawCaps) const = 0;
@@ -68,7 +60,6 @@ public:
 };
 
 std::unique_ptr<IAgentGameBackend> createBridgeBackend(agt::spi::IGameBridge *bridge);
-QJsonObject normalizeBackendCapabilities(GameBackendKind kind, const QJsonObject &rawCaps);
 
 class MemoryGameBackend final : public IAgentGameBackend
 {
@@ -77,8 +68,8 @@ public:
     void setEngine(MemoryCheatEngine *engine) { m_engine = engine; }
     MemoryCheatEngine *engine() const { return m_engine; }
 
-    GameBackendKind kind() const override { return GameBackendKind::Memory; }
     QString backendKey() const override { return QStringLiteral("memory"); }
+    engine::BridgeFacets facets() const override { return engine::BridgeFacet::MemoryOop; }
     bool isConnected() const override;
     bool matchesSession(const GameSession &session) const override;
     QJsonObject normalizeCapabilities(const QJsonObject &rawCaps) const override { return rawCaps; }
@@ -98,7 +89,6 @@ public:
     std::shared_ptr<const gamedata::GameDatabase> database() const { return m_db; }
     QJsonObject query(const QString &mode, const QJsonObject &args) const;
 
-    GameBackendKind kind() const override { return GameBackendKind::GameDatabase; }
     QString backendKey() const override { return QStringLiteral("gamedata"); }
     bool isConnected() const override;
     bool matchesSession(const GameSession &session) const override { Q_UNUSED(session); return true; }
@@ -120,7 +110,6 @@ public:
     void applyAsyncOrSync(const QString &tool, const QJsonObject &args,
                           std::function<void(const QJsonObject &)> done) const;
 
-    GameBackendKind kind() const override { return GameBackendKind::AppHost; }
     QString backendKey() const override { return QStringLiteral("app-host"); }
     bool isConnected() const override { return m_host != nullptr; }
     bool matchesSession(const GameSession &session) const override { Q_UNUSED(session); return true; }

@@ -522,7 +522,7 @@ namespace UnityTools
                 lock (gate) { record.executing = false; record.outcome = response; if (record.response == null) Finish(record, response, "not-executed"); }
                 return;
             }
-            if (FrameRoute != null && (path == "/objects/find" || path == "/objects/inspect" || path == "/types/search" || path == "/mosaic/candidates" || path == "/mosaic/inspect" || path == "/values/search" || path == "/stats/find" || path == "/world/inspect" || path == "/progression/inspect"))
+            if (FrameRoute != null && (path == "/objects/find" || path == "/objects/inspect" || path == "/types/search" || path == "/mosaic/candidates" || path == "/mosaic/inspect" || path == "/values/search" || path == "/stats/find" || path == "/world/inspect" || path == "/progression/inspect" || path == "/demosaic/action"))
             {
                 Interlocked.Increment(ref _pendingFrames);
                 try { ContinueFrames(requestId, record, FrameRoute(path, args).GetEnumerator(), null, path); }
@@ -632,6 +632,8 @@ namespace UnityTools
                 state = snapshot != null && snapshot.IsObject && !String.IsNullOrEmpty(snapshot["state"].Value)
                     ? snapshot["state"].Value
                     : "completed";
+                var snapErr = snapshot != null && snapshot.IsObject ? snapshot["error"].Value : null;
+                if (!String.IsNullOrEmpty(snapErr)) msg = snapErr;
             }
             lock (gate)
             {

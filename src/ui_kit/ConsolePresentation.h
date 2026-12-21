@@ -362,12 +362,6 @@ inline QString confirmationText(const QJsonObject &summary, int language = 1)
     }
     if (tool == "send_game_command") return text(language, "发送游戏命令：%1", "Send game command: %1").arg(summary.value("cmd").toString());
     if (tool == "set_game_speed") return text(language, "游戏速度 → %1×", "Game speed → %1×").arg(summary.value("multiplier").toDouble());
-    if (tool == "set_method_hook")
-        return (summary.value("enabled").toBool()
-            ? text(language, "拦截 %1 的方法 %2（跳过不执行；有返回值的方法会返回 0/false/null，可能破坏游戏逻辑甚至崩溃）",
-                   "Hook %1.%2 (it will be skipped; methods with a return value give 0/false/null, which can break the game or crash it)")
-            : text(language, "取消拦截 %1 的方法 %2", "Unhook %1.%2"))
-            .arg(target, summary.value("methodName").toString());
     if (tool == "set_demosaic_modules") {
         QStringList modules;
         for (const auto &item : summary.value("modules").toArray()) modules << item.toString();

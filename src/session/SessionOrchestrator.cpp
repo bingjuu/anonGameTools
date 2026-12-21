@@ -81,6 +81,23 @@ qint64 SessionOrchestrator::currentEffectivePid() const
     return m_launcherPidProvider ? m_launcherPidProvider() : 0;
 }
 
+QString SessionOrchestrator::lazyTranslationBridgeKeyForProfile(const engine::EngineProfile &profile) const
+{
+    const auto *desc = agt::detect::findEngineDescriptorForProfile(profile);
+    if (!desc) return {};
+    if (desc->supportsPreLaunchAttach && desc->fallbackTranslationBridgeKey && desc->fallbackTranslationBridgeKey[0] != '\0') {
+        return QString::fromUtf8(desc->fallbackTranslationBridgeKey);
+    }
+    return desc->bridgeKey ? QString::fromUtf8(desc->bridgeKey) : QString();
+}
+
+bool SessionOrchestrator::isPreLaunchLiveBridgeMounted() const
+{
+    return m_activeBridge
+        && m_activeBridge->reportsConfigUpdateFailure()
+        && m_activeBridge->isAttached();
+}
+
 bool SessionOrchestrator::isUnrealShippingExePath(const QString &exePath)
 {
     const QString lower = QFileInfo(exePath).fileName().toLower();
@@ -91,17 +108,12 @@ bool SessionOrchestrator::isUnrealShippingExePath(const QString &exePath)
 void SessionOrchestrator::runStartupSweepers()
 {
     const QHash<QString, int> swept = agt::spi::BridgeRegistry::instance().runStartupSweepers();
-    if (const int n = swept.value(QStringLiteral("renpy")); n > 0) {
-        emit logMessage(t("启动恢复：已清理 %1 个遗留的 Ren'Py 临时桥接脚本",
-                          "Startup recovery: cleaned %1 leftover Ren'Py temporary bridge script(s)").arg(n));
-    }
-    if (const int n = swept.value(QStringLiteral("nwjs")); n > 0) {
-        emit logMessage(t("启动恢复：已清理并还原 %1 个遗留的 NW.js 临时桥接挂载",
-                          "Startup recovery: cleaned and restored %1 leftover NW.js temporary bridge mount(s)").arg(n));
-    }
-    if (const int n = swept.value(QStringLiteral("ue4ss")); n > 0) {
-        emit logMessage(t("启动恢复：已清理并还原 %1 个遗留的 UE4SS 临时翻译挂载",
-                          "Startup recovery: cleaned and restored %1 leftover UE4SS temporary translation mount(s)").arg(n));
+    for (auto it = swept.cbegin(); it != swept.cend(); ++it) {
+        if (it.value() <= 0) continue;
+        emit logMessage(t("启动恢复：已清理 %1 个遗留的 %2 临时挂载/脚本",
+                          "Startup recovery: cleaned %1 leftover %2 temporary mount/script(s)")
+                            .arg(it.value())
+                            .arg(it.key().toHtmlEscaped()));
     }
 }
 
@@ -131,6 +143,14 @@ void SessionOrchestrator::setActiveSessionIdentity(const QString &sessionId, con
     }
 }
 
+agt::spi::IGameBridge *SessionOrchestrator::ensureMemoryOopBridge()
+{
+    if (!m_memoryOopBridge) {
+        m_memoryOopBridge = agt::spi::BridgeRegistry::instance().create(QStringLiteral("memory-oop"), this);
+    }
+    return m_memoryOopBridge.get();
+}
+
 agt::spi::IGameBridge *SessionOrchestrator::ensureFallbackSpeedBridge()
 {
     if (m_fallbackSpeedBridge) return m_fallbackSpeedBridge.get();
@@ -138,19 +158,20 @@ agt::spi::IGameBridge *SessionOrchestrator::ensureFallbackSpeedBridge()
     if (!m_fallbackSpeedBridge) return nullptr;
     connect(m_fallbackSpeedBridge.get(), &agt::spi::IGameBridge::speedChanged, this,
             [this](qint64 pid, double multiplier, bool injected) {
-                const bool isFallbackWeb = (m_activeProfile.family == engine::RuntimeFamily::WebCdp && m_webCdpSpeedFallbackNative);
-                const bool isNativeMem = (m_activeProfile.family == engine::RuntimeFamily::NativeMemory);
-                if ((isNativeMem || isFallbackWeb) && pid == m_activeNonUnityPid) {
+                const auto *desc = agt::detect::findEngineDescriptorForProfile(m_activeProfile);
+                const bool isFallbackBridge = m_speedFallbackNative;
+                const bool isNativeMem = (desc && desc->usesNativeMemoryConsoleMode);
+                if ((isNativeMem || isFallbackBridge) && pid == m_activeNonUnityPid) {
                     if (injected) {
                         emit speedModeInfoChanged(
                             QStringLiteral("按需 Speedhack（已激活 · %1×）").arg(multiplier, 0, 'f', 1),
                             QStringLiteral("On-demand Speedhack (active · %1×)").arg(multiplier, 0, 'f', 1),
                             true,
                             QStringLiteral("success"));
-                    } else if (isFallbackWeb) {
+                    } else if (isFallbackBridge) {
                         emit speedModeInfoChanged(
-                            QStringLiteral("按需 Speedhack（NW.js 无调试口，已降级原生调速）"),
-                            QStringLiteral("On-demand Speedhack (NW.js no CDP port, native fallback)"),
+                            QStringLiteral("按需 Speedhack（已降级原生调速）"),
+                            QStringLiteral("On-demand Speedhack (native fallback)"),
                             true,
                             QStringLiteral("secondary"));
                     } else {
@@ -167,24 +188,57 @@ agt::spi::IGameBridge *SessionOrchestrator::ensureFallbackSpeedBridge()
     return m_fallbackSpeedBridge.get();
 }
 
-agt::spi::IGameBridge *SessionOrchestrator::activeSpeedBridge() const
+agt::spi::IGameBridge *SessionOrchestrator::agentRpcBridge() const
 {
-    if (m_activeProfile.family == engine::RuntimeFamily::Unity) {
+    if (m_unityBridge && m_unityBridge->isConnected()
+        && engine::hasFacet(m_unityBridge->facets(), engine::BridgeFacet::AgentRpc)) {
         return m_unityBridge.data();
     }
-    if (m_activeProfile.family == engine::RuntimeFamily::WebCdp) {
-        if (m_activeBridge && m_activeBridge->bridgeKey() == QLatin1String("web-cdp") && m_activeBridge->isConnected()) {
-            return m_activeBridge.get();
-        }
-        if (m_webCdpSpeedFallbackNative) return m_fallbackSpeedBridge.get();
-        return nullptr;
+    if (m_activeBridge && m_activeBridge->isConnected()
+        && engine::hasFacet(m_activeBridge->facets(), engine::BridgeFacet::AgentRpc)) {
+        return m_activeBridge.get();
     }
-    if (m_activeProfile.family == engine::RuntimeFamily::RenPy) {
-        return (m_activeBridge && m_activeBridge->bridgeKey() == QLatin1String("renpy") && m_activeBridge->isConnected())
-                   ? m_activeBridge.get()
-                   : nullptr;
+    return nullptr;
+}
+
+bool SessionOrchestrator::isActiveBridgeLiveForTranslation() const
+{
+    if (m_activeProfile.hasAntiCheat || !m_activeBridge) {
+        return false;
     }
-    if (m_activeProfile.family == engine::RuntimeFamily::NativeMemory) {
+    if (!engine::hasFacet(m_activeBridge->facets(), engine::BridgeFacet::LiveTranslation)) {
+        return false;
+    }
+    if (engine::hasFacet(m_activeBridge->facets(), engine::BridgeFacet::AgentRpc)) {
+        return m_activeBridge->isConnected();
+    }
+    if (m_activeBridge->usesPidScopedDetach()) {
+        return m_activeNonUnityPid > 0 && m_activeBridge->isAttached(m_activeNonUnityPid);
+    }
+    return m_activeBridge->isConnected() || m_activeBridge->isAttached(0) || m_activeBridge->isHooksReady();
+}
+
+agt::spi::IGameBridge *SessionOrchestrator::translationBridge() const
+{
+    if (m_unityBridge && m_unityBridge->isConnected()
+        && engine::hasFacet(m_unityBridge->facets(), engine::BridgeFacet::LiveTranslation)) {
+        return m_unityBridge.data();
+    }
+    return isActiveBridgeLiveForTranslation() ? m_activeBridge.get() : nullptr;
+}
+
+agt::spi::IGameBridge *SessionOrchestrator::speedBridge() const
+{
+    if (m_activeBridge && m_activeBridge->isConnected()
+        && engine::hasFacet(m_activeBridge->facets(), engine::BridgeFacet::SpeedControl)) {
+        return m_activeBridge.get();
+    }
+    if (m_unityBridge && m_unityBridge->isConnected()
+        && engine::hasFacet(m_unityBridge->facets(), engine::BridgeFacet::SpeedControl)) {
+        return m_unityBridge.data();
+    }
+    const auto *desc = agt::detect::findEngineDescriptorForProfile(m_activeProfile);
+    if (m_speedFallbackNative || (desc && desc->usesNativeMemoryConsoleMode)) {
         return m_fallbackSpeedBridge.get();
     }
     return nullptr;
@@ -192,31 +246,22 @@ agt::spi::IGameBridge *SessionOrchestrator::activeSpeedBridge() const
 
 bool SessionOrchestrator::isBridgeConnected(const QString &bridgeKey) const
 {
-    if (bridgeKey == QLatin1String("unity")) {
-        return m_unityBridge && m_unityBridge->isConnected();
+    if (m_unityBridge && m_unityBridge->bridgeKey() == bridgeKey && m_unityBridge->isConnected()) {
+        return true;
     }
     return m_activeBridge && m_activeBridge->bridgeKey() == bridgeKey && m_activeBridge->isConnected();
 }
 
-bool SessionOrchestrator::isUe4ssMounted() const
+bool SessionOrchestrator::isActiveBridgeReady() const
 {
-    return m_activeBridge
-        && m_activeBridge->bridgeKey() == QLatin1String("ue4ss")
-        && m_activeBridge->isAttached();
-}
-
-bool SessionOrchestrator::isRgssHooksReady() const
-{
-    return m_activeBridge
-        && m_activeBridge->bridgeKey() == QLatin1String("rgss")
-        && m_activeBridge->isHooksReady();
-}
-
-bool SessionOrchestrator::isNativeTextHooksReady() const
-{
-    return m_activeBridge
-        && m_activeBridge->bridgeKey() == QLatin1String("native-text")
-        && m_activeBridge->isHooksReady();
+    if (!m_activeBridge) return false;
+    if (engine::hasFacet(m_activeBridge->facets(), engine::BridgeFacet::AgentRpc)) {
+        return m_activeBridge->isConnected();
+    }
+    if (m_activeBridge->reportsConfigUpdateFailure()) {
+        return m_activeBridge->isAttached();
+    }
+    return m_activeBridge->isHooksReady();
 }
 
 bool SessionOrchestrator::isActiveBridgeAttaching() const
@@ -224,70 +269,73 @@ bool SessionOrchestrator::isActiveBridgeAttaching() const
     return m_activeBridge && m_activeBridge->isAttaching();
 }
 
+bool SessionOrchestrator::isLiveTranslationAttachedAndEnabled() const
+{
+    if (!m_activeBridge) return false;
+    const qint64 pid = m_activeBridge->usesPidScopedDetach() ? m_activeNonUnityPid : 0;
+    return m_activeBridge->isAttached(pid) && m_activeBridge->isTranslationEnabled();
+}
+
+QPair<QString, QString> SessionOrchestrator::activeLiveHookBadge() const
+{
+    if (!m_activeBridge || !isActiveBridgeReady()) return {};
+    return m_activeBridge->liveReadyBadge();
+}
+
+bool SessionOrchestrator::resolveInitialUniversalTranslationOn(const engine::EngineProfile &profile,
+                                                               bool launchTranslation,
+                                                               const QString &sessionId)
+{
+    const auto *desc = agt::detect::findEngineDescriptorForProfile(profile);
+    if (!desc || !desc->usesNativeMemoryConsoleMode) {
+        return launchTranslation;
+    }
+    bool translationOn = false;
+    if (profile.hasAntiCheat) {
+        translationOn = false;
+    } else if (isPreLaunchLiveBridgeMounted()) {
+        translationOn = m_activeBridge->isTranslationEnabled();
+    } else if (desc->supportsShippingPidRedirect && !isUnrealShippingExePath(profile.targetPath) && m_nativeTranslationDesired) {
+        translationOn = launchTranslation && m_nativeTranslationDesired;
+    } else {
+        translationOn = launchTranslation && isActiveBridgeReady();
+    }
+    if (launchTranslation && !translationOn && m_sessions && !sessionId.isEmpty()) {
+        m_sessions->translationPreferenceChanged(false, sessionId);
+        m_sessions->translationOffConfirmed(sessionId);
+    }
+    return translationOn;
+}
+
 bool SessionOrchestrator::applySpeed(double multiplier, QString *errorOut, bool showUiToast)
 {
-    const auto family = m_activeProfile.family;
-    if (family == engine::RuntimeFamily::Unity) {
-        if (m_unityBridge && m_unityBridge->isConnected()) {
-            return m_unityBridge->setSpeedMultiplier(multiplier, errorOut);
-        }
-        if (errorOut) *errorOut = QStringLiteral("Unity bridge is not connected");
-        return false; // Unity always uses native Time.timeScale; never inject Speedhack DLL
-    }
-    if (family == engine::RuntimeFamily::WebCdp) {
-        if (m_activeBridge && m_activeBridge->bridgeKey() == QLatin1String("web-cdp") && m_activeBridge->isConnected()) {
-            return m_activeBridge->setSpeedMultiplier(multiplier, errorOut);
-        }
-        if (m_webCdpSpeedFallbackNative) {
-            const qint64 pid = currentEffectivePid();
-            auto *sh = ensureFallbackSpeedBridge();
-            if (pid > 0 && sh) {
-                if (sh->session().pid != pid) {
-                    agt::spi::BridgeAttachParams p;
-                    p.session.pid = pid;
-                    p.hasAntiCheat = m_activeProfile.hasAntiCheat;
-                    sh->attachSync(p);
-                }
-                QString err;
-                if (!sh->setSpeedMultiplier(multiplier, &err)) {
-                    const QString reason = err.isEmpty() ? QStringLiteral("Native Speedhack fallback failed") : err;
-                    if (errorOut) *errorOut = reason;
-                    emit logMessage(t("⚠ 调速失败：%1", "⚠ Speed change failed: %1").arg(reason.toHtmlEscaped()));
-                    if (showUiToast) emit toastRequested(reason, true);
-                    return false;
-                }
-                if (sh->isSpeedInjected(pid)) {
-                    emit speedModeInfoChanged(
-                        QStringLiteral("按需 Speedhack（已激活 · %1×）").arg(multiplier, 0, 'f', 1),
-                        QStringLiteral("On-demand Speedhack (active · %1×)").arg(multiplier, 0, 'f', 1),
-                        true,
-                        QStringLiteral("success"));
-                }
-                return true;
-            }
-        }
-        const QString msg = t("Web CDP 桥接连接中，请稍候调速", "Web CDP bridge is still connecting; try again in a moment");
-        if (errorOut) *errorOut = msg;
-        if (showUiToast) emit toastRequested(msg, true);
-        return false;
-    }
-    if (family == engine::RuntimeFamily::RenPy) {
-        if (m_activeBridge && m_activeBridge->bridgeKey() == QLatin1String("renpy") && m_activeBridge->isConnected()) {
-            return m_activeBridge->setSpeedMultiplier(multiplier, errorOut);
-        }
-        const QString msg = t("Ren'Py 桥接连接中，请稍候调速", "Ren'Py bridge is still connecting; try again in a moment");
-        if (errorOut) *errorOut = msg;
-        if (showUiToast) emit toastRequested(msg, true);
-        return false; // Ren'Py never falls back to native DLL injection
-    }
-    if (family != engine::RuntimeFamily::NativeMemory) {
+    const auto *desc = agt::detect::findEngineDescriptorForProfile(m_activeProfile);
+    if (!desc) {
         if (errorOut) *errorOut = QStringLiteral("No active game session for speed control");
         return false;
     }
-    const qint64 pid = resolveEffectiveNativePid();
+
+    if (auto *directSpeed = speedBridge(); directSpeed && directSpeed != m_fallbackSpeedBridge.get()) {
+        return directSpeed->setSpeedMultiplier(multiplier, errorOut);
+    }
+
+    if (desc->requiresPreLaunchDeploy) {
+        if (errorOut) *errorOut = QStringLiteral("Primary bridge is not connected");
+        return false;
+    }
+
+    const bool useNativeSpeedhack = desc->usesNativeMemoryConsoleMode || m_speedFallbackNative;
+    if (!useNativeSpeedhack) {
+        const QString msg = t("游戏桥接连接中，请稍候调速", "Game bridge is still connecting; try again in a moment");
+        if (errorOut) *errorOut = msg;
+        if (showUiToast) emit toastRequested(msg, true);
+        return false;
+    }
+
+    const qint64 pid = desc->usesNativeMemoryConsoleMode ? resolveEffectiveNativePid() : currentEffectivePid();
     auto *sh = ensureFallbackSpeedBridge();
     if (pid <= 0 || !sh) {
-        if (errorOut) *errorOut = QStringLiteral("Native game process is not running");
+        if (errorOut) *errorOut = QStringLiteral("Game process is not running");
         return false;
     }
     if (sh->session().pid != pid) {
@@ -305,11 +353,19 @@ bool SessionOrchestrator::applySpeed(double multiplier, QString *errorOut, bool 
         return false;
     }
     if (sh->isSpeedInjected(pid)) {
-        emit speedModeInfoChanged(
-            QStringLiteral("原生 Speedhack（已激活）"),
-            QStringLiteral("Native Speedhack (active)"),
-            true,
-            QStringLiteral("success"));
+        if (m_speedFallbackNative) {
+            emit speedModeInfoChanged(
+                QStringLiteral("按需 Speedhack（已激活 · %1×）").arg(multiplier, 0, 'f', 1),
+                QStringLiteral("On-demand Speedhack (active · %1×)").arg(multiplier, 0, 'f', 1),
+                true,
+                QStringLiteral("success"));
+        } else {
+            emit speedModeInfoChanged(
+                QStringLiteral("原生 Speedhack（已激活）"),
+                QStringLiteral("Native Speedhack (active)"),
+                true,
+                QStringLiteral("success"));
+        }
     }
     return true;
 }
@@ -326,17 +382,19 @@ QJsonObject SessionOrchestrator::applyAgentSpeedTool(double rawMultiplier)
                 {QStringLiteral("error"), err.isEmpty() ? QStringLiteral("speed-change-failed") : err}};
     }
     emit speedDisplaySyncRequested(scale);
+    const auto *desc = agt::detect::findEngineDescriptorForProfile(m_activeProfile);
     QString mode = QStringLiteral("native-speedhack");
-    if (m_activeProfile.family == engine::RuntimeFamily::Unity) {
-        mode = QStringLiteral("unity-timescale");
-    } else if (m_activeProfile.family == engine::RuntimeFamily::WebCdp) {
-        mode = m_webCdpSpeedFallbackNative ? QStringLiteral("native-speedhack-fallback") : QStringLiteral("web-cdp");
-    } else if (m_activeProfile.family == engine::RuntimeFamily::RenPy) {
-        mode = QStringLiteral("renpy");
+    if (m_speedFallbackNative) {
+        mode = QStringLiteral("native-speedhack-fallback");
+    } else if (auto *directSpeed = speedBridge(); directSpeed && directSpeed != m_fallbackSpeedBridge.get()) {
+        mode = (desc && desc->speedStrategyKey && desc->speedStrategyKey[0] != '\0')
+            ? QString::fromUtf8(desc->speedStrategyKey)
+            : directSpeed->bridgeKey();
+    } else if (desc && desc->speedStrategyKey && desc->speedStrategyKey[0] != '\0') {
+        mode = QString::fromUtf8(desc->speedStrategyKey);
     }
     const qint64 pid = currentEffectivePid();
-    const bool usedNative = (m_activeProfile.family == engine::RuntimeFamily::NativeMemory)
-        || (m_activeProfile.family == engine::RuntimeFamily::WebCdp && m_webCdpSpeedFallbackNative);
+    const bool usedNative = m_speedFallbackNative || (desc && desc->usesNativeMemoryConsoleMode);
     return {
         {QStringLiteral("ok"), true},
         {QStringLiteral("multiplier"), scale},
@@ -359,13 +417,14 @@ void SessionOrchestrator::restoreSpeedSync(int timeoutMs)
 
 void SessionOrchestrator::applyRpgGold(qint64 gold)
 {
-    if (!m_activeBridge || m_activeBridge->bridgeKey() != QLatin1String("web-cdp") || !m_activeBridge->isConnected()) {
-        emit toastRequested(t("Web CDP 桥接尚未连接", "Web CDP bridge is not connected yet"), true);
+    auto *rpc = agentRpcBridge();
+    if (!rpc) {
+        emit toastRequested(t("游戏桥接尚未连接", "Game bridge is not connected yet"), true);
         return;
     }
     QPointer<SessionOrchestrator> self(this);
-    m_activeBridge->invoke(
-        QStringLiteral("cheats.apply"),
+    rpc->invoke(
+        QStringLiteral("/cheats/apply"),
         QByteArrayLiteral("POST"),
         QJsonObject{{QStringLiteral("gold"), gold}},
         [self, gold](const agt::spi::BridgeRpcEnvelope &env) {
@@ -380,12 +439,11 @@ void SessionOrchestrator::applyRpgGold(qint64 gold)
 
 void SessionOrchestrator::applyRpgNoclip(bool enabled)
 {
-    if (!m_activeBridge || m_activeBridge->bridgeKey() != QLatin1String("web-cdp") || !m_activeBridge->isConnected()) {
-        return;
-    }
-    m_activeBridge->invoke(QStringLiteral("cheats.apply"),
-                           QByteArrayLiteral("POST"),
-                           QJsonObject{{QStringLiteral("noclip"), enabled}});
+    auto *rpc = agentRpcBridge();
+    if (!rpc) return;
+    rpc->invoke(QStringLiteral("/cheats/apply"),
+                QByteArrayLiteral("POST"),
+                QJsonObject{{QStringLiteral("noclip"), enabled}});
 }
 
 void SessionOrchestrator::updateTargetLang(const QString &targetLang)
@@ -399,58 +457,58 @@ TranslationStateSnapshot SessionOrchestrator::translationSnapshot(bool unityConn
                                                                   const QString &unityActual) const
 {
     TranslationStateSnapshot snap;
-    const bool webConnected = isBridgeConnected(QStringLiteral("web-cdp"));
-    const bool renPyConnected = isBridgeConnected(QStringLiteral("renpy"));
-    snap.bridgeConnected = unityConnected || webConnected || renPyConnected;
-    snap.bridgeKind = unityConnected ? QStringLiteral("unity")
-        : webConnected ? QStringLiteral("web-cdp")
-        : renPyConnected ? QStringLiteral("renpy")
-        : QStringLiteral("none");
+    const auto *desc = agt::detect::findEngineDescriptorForProfile(m_activeProfile);
+    const bool activeAgentRpc = m_activeBridge && m_activeBridge->isConnected()
+        && engine::hasFacet(m_activeBridge->facets(), engine::BridgeFacet::AgentRpc);
 
-    const bool ue4ssLive = !snap.bridgeConnected
-        && m_activeProfile.kind == engine::EngineKind::Unreal
-        && isUe4ssMounted()
-        && !m_activeProfile.hasAntiCheat;
-    const bool rgssLive = !snap.bridgeConnected && !ue4ssLive
-        && m_activeProfile.kind == engine::EngineKind::RpgMakerRuby
-        && m_activeNonUnityPid > 0
-        && !m_activeProfile.hasAntiCheat;
-    const bool nativeTextLive = !snap.bridgeConnected && !ue4ssLive && !rgssLive
-        && m_activeProfile.family == engine::RuntimeFamily::NativeMemory
-        && m_activeNonUnityPid > 0
-        && !m_activeProfile.hasAntiCheat;
-
+    snap.bridgeConnected = unityConnected || activeAgentRpc;
     if (unityConnected) {
+        snap.bridgeKind = m_unityBridge ? m_unityBridge->bridgeKey() : QStringLiteral("unity");
         snap.currentGame = QJsonValue(unityActual.isEmpty() ? QStringLiteral("unknown") : unityActual);
-        snap.liveBackend = QStringLiteral("unity");
-    } else if (webConnected) {
+        snap.liveBackend = m_unityBridge ? m_unityBridge->liveBackendTag() : QStringLiteral("unity");
+        snap.hasLiveTranslation = true;
+        return snap;
+    }
+
+    if (activeAgentRpc) {
+        snap.bridgeKind = m_activeBridge->bridgeKey();
+        if (isActiveBridgeLiveForTranslation()) {
+            snap.currentGame = QJsonValue(m_activeBridge->isTranslationEnabled() ? QStringLiteral("on") : QStringLiteral("off"));
+            snap.liveBackend = m_activeBridge->liveBackendTag();
+            snap.hasLiveTranslation = true;
+            snap.usesAgentRpcLiveToggle = true;
+        }
+        return snap;
+    }
+
+    if (m_activeProfile.hasAntiCheat) {
+        return snap;
+    }
+
+    if (isActiveBridgeLiveForTranslation()) {
+        snap.hasLiveTranslation = true;
+        snap.liveBackend = m_activeBridge->liveBackendTag();
         snap.currentGame = QJsonValue(m_activeBridge->isTranslationEnabled() ? QStringLiteral("on") : QStringLiteral("off"));
-        snap.liveBackend = QStringLiteral("web");
-    } else if (renPyConnected) {
-        snap.currentGame = QJsonValue(m_activeBridge->isTranslationEnabled() ? QStringLiteral("on") : QStringLiteral("off"));
-        snap.liveBackend = QStringLiteral("renpy");
-    } else if (ue4ssLive) {
-        snap.currentGame = QJsonValue(m_activeBridge->isTranslationEnabled() ? QStringLiteral("on") : QStringLiteral("off"));
-        snap.liveBackend = QStringLiteral("ue4ss");
-    } else if (rgssLive) {
-        const bool on = m_activeBridge && m_activeBridge->bridgeKey() == QLatin1String("rgss")
-            && m_activeBridge->isAttached(m_activeNonUnityPid)
-            && m_activeBridge->isTranslationEnabled();
-        snap.currentGame = QJsonValue(on ? QStringLiteral("on") : QStringLiteral("off"));
-        snap.liveBackend = QStringLiteral("rgss");
-    } else if (nativeTextLive) {
-        const bool on = m_activeBridge && m_activeBridge->bridgeKey() == QLatin1String("native-text")
-            && m_activeBridge->isAttached(m_activeNonUnityPid)
-            && m_activeBridge->isTranslationEnabled();
-        snap.currentGame = QJsonValue(on ? QStringLiteral("on") : QStringLiteral("off"));
-        snap.liveBackend = QStringLiteral("native-text");
+        snap.reportsConfigFailure = m_activeBridge->reportsConfigUpdateFailure();
+        snap.usesLazyAttach = m_activeBridge->supportsLazyLiveAttach();
+        return snap;
+    }
+
+    if (desc && desc->usesNativeMemoryConsoleMode && m_activeNonUnityPid > 0) {
+        const QString lazyKey = lazyTranslationBridgeKeyForProfile(m_activeProfile);
+        if (!lazyKey.isEmpty()) {
+            snap.hasLiveTranslation = true;
+            snap.liveBackend = lazyKey;
+            snap.currentGame = QJsonValue(QStringLiteral("off"));
+            snap.usesLazyAttach = true;
+        }
     }
     return snap;
 }
 
-void SessionOrchestrator::activateWebCdpNativeSpeedFallback(qint64 pid, const engine::EngineProfile &profile)
+void SessionOrchestrator::activateNativeSpeedFallback(qint64 pid, const engine::EngineProfile &profile)
 {
-    if (pid <= 0 || m_activeProfile.family != engine::RuntimeFamily::WebCdp) return;
+    if (pid <= 0) return;
 #ifdef Q_OS_WIN
     HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
     if (!hProc) return;
@@ -459,10 +517,10 @@ void SessionOrchestrator::activateWebCdpNativeSpeedFallback(qint64 pid, const en
     CloseHandle(hProc);
     if (!alive) return;
 #endif
-    m_webCdpSpeedFallbackNative = true;
+    m_speedFallbackNative = true;
     emit logMessage(t(
-        "ℹ 未检测到可用的 Web CDP 调试口（如 NW.js Normal 构建），已优雅降级为按需原生调速（1× 零注入）",
-        "ℹ No Web CDP debugging port available (e.g. NW.js normal build); gracefully degraded to on-demand native speedhack (0 injection at 1×)"));
+        "ℹ 未检测到可用的脚本调试口，已优雅降级为按需原生调速（1× 零注入）",
+        "ℹ No script debugging port available; gracefully degraded to on-demand native speedhack (0 injection at 1×)"));
     if (profile.hasAntiCheat) {
         emit speedModeInfoChanged(
             QStringLiteral("反作弊保护：禁用调速"),
@@ -471,8 +529,8 @@ void SessionOrchestrator::activateWebCdpNativeSpeedFallback(qint64 pid, const en
             QStringLiteral("warning"));
     } else {
         emit speedModeInfoChanged(
-            QStringLiteral("按需 Speedhack（NW.js 无调试口，已降级原生调速）"),
-            QStringLiteral("On-demand Speedhack (NW.js no CDP port, native fallback)"),
+            QStringLiteral("按需 Speedhack（已降级原生调速）"),
+            QStringLiteral("On-demand Speedhack (native fallback)"),
             true,
             QStringLiteral("secondary"));
     }
@@ -482,19 +540,23 @@ void SessionOrchestrator::cleanupActiveNonUnitySession()
 {
     cancelPendingLocalModelEnable();
     ++m_bridgeGen;
-    ++m_unrealPidPollGen;
-    m_webCdpSpeedFallbackNative = false;
+    ++m_shippingPidPollGen;
+    m_speedFallbackNative = false;
     m_nativeTranslationDesired = false;
+    bool notifySessionEnd = false;
     if (m_activeBridge) {
-        const QString key = m_activeBridge->bridgeKey();
-        if (key == QLatin1String("rgss") || key == QLatin1String("native-text")) {
+        notifySessionEnd = m_activeBridge->notifiesSessionEndOnCleanup();
+        if (m_activeBridge->prefersAsyncDetach()) {
             m_activeBridge->detachAsync(0);
         } else {
             m_activeBridge->detach(0);
         }
         m_activeBridge.reset();
     }
-    if (!m_activeSessionId.isEmpty() && m_activeProfile.family == engine::RuntimeFamily::RenPy && m_sessions) {
+    if (m_memoryOopBridge) {
+        m_memoryOopBridge->detach(0);
+    }
+    if (!m_activeSessionId.isEmpty() && notifySessionEnd && m_sessions) {
         m_sessions->gameSessionEnded(m_activeSessionId);
     }
     m_activeSessionId.clear();
@@ -508,21 +570,33 @@ void SessionOrchestrator::onGameSessionEnded(const QString &sessionId, qint64 pi
     const bool isActiveNativeSession =
         (pid > 0 && pid == m_activeNonUnityPid)
         || (!m_activeSessionId.isEmpty() && m_activeSessionId == sessionId);
+    if (isActiveNativeSession) {
+        ++m_bridgeGen;
+    }
     if (m_fallbackSpeedBridge) {
         if (pid > 0) m_fallbackSpeedBridge->detach(pid);
         if (isActiveNativeSession) m_fallbackSpeedBridge->detach(0);
     }
+    if (m_memoryOopBridge) {
+        if (pid > 0) m_memoryOopBridge->detach(pid);
+        if (isActiveNativeSession) m_memoryOopBridge->detach(0);
+    }
     if (m_activeBridge) {
-        const QString key = m_activeBridge->bridgeKey();
-        if (key == QLatin1String("rgss") && pid > 0) {
-            m_activeBridge->detachAsync(pid);
-        } else if (key == QLatin1String("native-text")) {
+        if (m_activeBridge->prefersAsyncDetach()) {
             if (pid > 0) m_activeBridge->detachAsync(pid);
-            if (isActiveNativeSession) m_activeBridge->detachAsync(0);
-        } else if (key == QLatin1String("ue4ss") && m_activeBridge->session().sessionId == sessionId) {
+            if (isActiveNativeSession && !m_activeBridge->usesPidScopedDetach()) {
+                m_activeBridge->detachAsync(0);
+            } else if (isActiveNativeSession && pid <= 0) {
+                m_activeBridge->detachAsync(0);
+            }
+        } else if (m_activeBridge->reportsConfigUpdateFailure() && m_activeBridge->session().sessionId == sessionId) {
             m_activeBridge->detach(0);
             m_activeBridge.reset();
         }
+    }
+    if (isActiveNativeSession) {
+        m_activeNonUnityPid = 0;
+        m_nativeTranslationDesired = false;
     }
     if (!m_activeSessionId.isEmpty() && m_activeSessionId == sessionId) {
         m_activeSessionId.clear();
@@ -552,9 +626,12 @@ void SessionOrchestrator::shutdownSync()
     if (m_fallbackSpeedBridge) {
         m_fallbackSpeedBridge->detach(0);
     }
+    if (m_memoryOopBridge) {
+        m_memoryOopBridge->detach(0);
+    }
     ++m_bridgeGen;
-    ++m_unrealPidPollGen;
-    m_webCdpSpeedFallbackNative = false;
+    ++m_shippingPidPollGen;
+    m_speedFallbackNative = false;
     m_nativeTranslationDesired = false;
     if (m_activeBridge) {
         m_activeBridge->detach(0);

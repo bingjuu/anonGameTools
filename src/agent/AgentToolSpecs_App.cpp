@@ -1,6 +1,8 @@
 // Copyright 2026 anonGameTools contributors
 // SPDX-License-Identifier: Apache-2.0
 
+#include "agent/IBackendAgentHooks.h"
+#include "detect/EngineDescriptor.h"
 #include "detail/ToolSpecRegistration.h"
 #include "detail/UnityAgentControllerInternal.h"
 
@@ -16,6 +18,7 @@ void registerAppToolSpecs(ToolRegistry &reg)
         s.schemaOrder = 240;
         s.displayLabelEn = QStringLiteral("Read app state");
         s.displayLabelZh = QStringLiteral("读取应用状态");
+        s.safetyTier = SafetyTier::T0;
         s.progressKind = ProgressKind::TargetedRead;
         s.descriptionBuilder = [](const ToolSchemaContext &) {
             return QStringLiteral(
@@ -36,6 +39,7 @@ void registerAppToolSpecs(ToolRegistry &reg)
         s.schemaOrder = 250;
         s.displayLabelEn = QStringLiteral("Set deploy options");
         s.displayLabelZh = QStringLiteral("设置部署选项");
+        s.safetyTier = SafetyTier::T3;
         s.progressKind = ProgressKind::Mutation;
         s.descriptionBuilder = [](const ToolSchemaContext &) {
             return QStringLiteral(
@@ -62,29 +66,49 @@ void registerAppToolSpecs(ToolRegistry &reg)
         s.schemaOrder = 260;
         s.displayLabelEn = QStringLiteral("Set demosaic modules");
         s.displayLabelZh = QStringLiteral("设置去马赛克模块");
+        s.safetyTier = SafetyTier::T3;
         s.mutating = true;
         s.confirmPolicy = ConfirmPolicy::ConfirmationCard;
         s.listInConfirmationPrompt = true;
         s.progressKind = ProgressKind::Mutation;
         s.availabilityPred = [](const ToolAvailabilityContext &ctx) {
-            return !ctx.gameDir.isEmpty() && !ctx.isNonUnityBridge;
+            return !ctx.gameDir.isEmpty() && ctx.supportsDemosaicConfigTools;
         };
         s.descriptionBuilder = [](const ToolSchemaContext &) {
             return QStringLiteral(
-                "Set the demosaic modules deployed on the next launch of this game (replaces the current selection as a whole; the Modules row on the launch page refreshes too). Takes effect only on the next launch and does not affect the running game; to remove it right now, use find_mosaic_candidates + write_member. "
+                "Set the demosaic modules deployed on the next launch of this game (replaces the current selection as a whole; the Modules row on the launch page refreshes too). Takes effect only on the next launch and does not affect the running game; to remove it right now, use inspect_demosaic_scene + apply_demosaic_live or write_member. "
                 "anonGameTools first shows the user a confirmation card; names not in this runtime's list are ignored. Use it when the user wants to switch demosaic approach, or removing it on the spot did not work well; do not use it just to look things up. "
-                "How to recommend (look at find_mosaic_candidates first): renderer names match → DumbRenderer; merged meshes with materialCount over 1 → CombinedMesh (usually together with DumbRenderer); Cubism types present → CubismModel; "
+                "How to recommend (look at inspect_demosaic_scene first): renderer names match → DumbRenderer; merged meshes with materialCount over 1 → CombinedMesh (usually together with DumbRenderer); Cubism types present → CubismModel; "
                 "graphic, camera-effect or shader-property mosaics on an IL2CPP runtime → Eikanya; body meshes using a custom mosaic shader → ShaderReplace. "
                 "Mono options: DumbRenderer, CombinedMesh, MaterialReplace, ShaderReplace, DumbType, CubismModel; IL2CPP options: DumbRenderer, Eikanya.");
         };
         s.parametersBuilder = [](const ToolSchemaContext &ctx) {
-            const bool il2cpp = ctx.appState.value(QStringLiteral("game")).toObject().value(QStringLiteral("runtime")) == QLatin1String("il2cpp");
+            const QJsonObject game = ctx.appState.value(QStringLiteral("game")).toObject();
+            auto &hooksReg = BackendHooksRegistry::instance();
+            const IBackendAgentHooks *hooks = nullptr;
+            const QString bridgeKind = game.value(QStringLiteral("bridgeKind")).toString();
+            if (!bridgeKind.isEmpty()) {
+                hooks = hooksReg.find(bridgeKind);
+            }
+            if (!hooks) {
+                const QString engineKind = game.value(QStringLiteral("engineKind")).toString();
+                if (!engineKind.isEmpty()) {
+                    if (const auto *desc = agt::detect::findEngineDescriptorById(engineKind)) {
+                        hooks = hooksReg.find(QString::fromUtf8(desc->bridgeKey));
+                    } else {
+                        hooks = hooksReg.defaultPreLaunchHooks();
+                    }
+                } else {
+                    hooks = hooksReg.defaultPreLaunchHooks();
+                }
+            }
+            const QStringList modules = hooks ? hooks->availableDemosaicModules(ctx.appState) : QStringList{};
             return makeParameters({
                 {QStringLiteral("modules"), QJsonObject{
                     {QStringLiteral("type"), QStringLiteral("array")},
                     {QStringLiteral("items"), QJsonObject{
                         {QStringLiteral("type"), QStringLiteral("string")},
-                        {QStringLiteral("enum"), QJsonArray::fromStringList(deployment::demosaicModules(il2cpp))}
+                        {QStringLiteral("enum"), QJsonArray::fromStringList(modules)}
                     }},
                     {QStringLiteral("description"), QStringLiteral("The full module list for the next launch (replaces the current selection), e.g. [\"DumbRenderer\",\"CombinedMesh\"]; an empty array [] enables no module.")}
                 }}
@@ -103,9 +127,10 @@ void registerAppToolSpecs(ToolRegistry &reg)
         s.schemaOrder = 270;
         s.displayLabelEn = QStringLiteral("Read demosaic settings");
         s.displayLabelZh = QStringLiteral("读取去马赛克设置");
+        s.safetyTier = SafetyTier::T0;
         s.progressKind = ProgressKind::Neutral;
         s.availabilityPred = [](const ToolAvailabilityContext &ctx) {
-            return !ctx.gameDir.isEmpty() && !ctx.isNonUnityBridge;
+            return !ctx.gameDir.isEmpty() && ctx.supportsDemosaicConfigTools;
         };
         s.descriptionBuilder = [](const ToolSchemaContext &) {
             return QStringLiteral(
@@ -118,7 +143,7 @@ void registerAppToolSpecs(ToolRegistry &reg)
                 "General/RemoveMode: Smart (default, safest) replaces only the mosaic material slots with a transparent material; Transparent replaces every slot of a hit renderer; Disable deactivates the GameObject; never use Destroy. "
                 "Advanced/EnableMosaicSwitchOff, EnableMaterialMosaicOff and EnableMosaicKeywordOff turn off mosaics made of component fields, material properties or shader keywords (e.g. PaconeSoft LightID LIDPenetrator.enableMosaic, shaders named Hidden/LIDPatched/...) without hiding the mesh; "
                 "for those games never add the shader or a body-part name to the keyword lists, because that makes the body disappear. Advanced/MosaicMaterialShaderKeywords limits that property zeroing to matching shaders; empty (the v1.6.0 default) means every shader. "
-                "To fix a remaining mosaic: get the exact names (find_mosaic_candidates, run_demosaic_action scan-candidates or export-scene), then add the most specific token to MaterialNameKeywords, else ShaderNameKeywords; use ObjectNameKeywords only for dedicated mosaic quads. "
+                "To fix a remaining mosaic: get the exact names (inspect_demosaic_scene or run_demosaic_action dump-switches / export-scene), then add the most specific token to MaterialNameKeywords, else ShaderNameKeywords; use ObjectNameKeywords only for dedicated mosaic quads. "
                 "When a character or the UI vanished: add its object or parent name to ExclusionKeywords, remove broad tokens (never short generic ones such as pixel, body, skin, ui, mask or single letters: matching is by substring), keep RemoveMode Smart; for a property false positive set ShaderPropertyValueThreshold to 1. "
                 "Changes apply live and rescan, except Advanced/DisableMethods, MethodDisableKeywords, MethodExcludeKeywords, MethodPatchTargetAssemblies and EnableMaterialSetterHook (restart). DisableMethods blocks every matching game method, so use it only as a last resort; EnableTextureDetection can crash IL2CPP games. "
                 "Its hotkeys F8/F9/F10/F11 are what run_demosaic_action runs for you; never ask the user to press them.\n"
@@ -144,12 +169,19 @@ void registerAppToolSpecs(ToolRegistry &reg)
         s.schemaOrder = 280;
         s.displayLabelEn = QStringLiteral("Change demosaic settings");
         s.displayLabelZh = QStringLiteral("修改去马赛克设置");
+        s.safetyTier = SafetyTier::T3;
         s.mutating = true;
         s.confirmPolicy = ConfirmPolicy::ConfirmationCard;
         s.listInConfirmationPrompt = true;
         s.progressKind = ProgressKind::Mutation;
         s.availabilityPred = [](const ToolAvailabilityContext &ctx) {
-            return !ctx.gameDir.isEmpty() && !ctx.isNonUnityBridge;
+            return !ctx.gameDir.isEmpty() && ctx.supportsDemosaicConfigTools;
+        };
+        s.errorHintFn = [](const QString &error, int) -> QString {
+            if (error == QLatin1String("demosaic-module-not-installed")) {
+                return QStringLiteral("Pass one module name from get_demosaic_config's modules (listed in installed). Only demosaic modules anonGameTools installed in this game can be changed; other plugins' configs cannot.");
+            }
+            return {};
         };
         s.descriptionBuilder = [](const ToolSchemaContext &) {
             return QStringLiteral(
@@ -180,12 +212,20 @@ void registerAppToolSpecs(ToolRegistry &reg)
         s.schemaOrder = 290;
         s.displayLabelEn = QStringLiteral("Launch game");
         s.displayLabelZh = QStringLiteral("启动游戏");
+        s.safetyTier = SafetyTier::T3;
         s.mutating = true;
         s.confirmPolicy = ConfirmPolicy::ConfirmationCard;
         s.listInConfirmationPrompt = true;
         s.progressKind = ProgressKind::Mutation;
         s.confirmTitleBuilder = [](const QJsonObject &) -> BilingualTitle {
             return {QStringLiteral("Confirm launch"), QStringLiteral("确认启动")};
+        };
+        s.confirmSummaryFn = [](const ToolContext &ctx) -> QJsonObject {
+            const QJsonObject game = ctx.appState ? ctx.appState->value(QStringLiteral("game")).toObject() : QJsonObject{};
+            return QJsonObject{
+                {QStringLiteral("tool"), QStringLiteral("launch_game")},
+                {QStringLiteral("game"), game.value(QStringLiteral("name"))}
+            };
         };
         s.descriptionBuilder = [](const ToolSchemaContext &) {
             return QStringLiteral(
@@ -205,6 +245,7 @@ void registerAppToolSpecs(ToolRegistry &reg)
         s.schemaOrder = 300;
         s.displayLabelEn = QStringLiteral("Switch translation");
         s.displayLabelZh = QStringLiteral("开关翻译");
+        s.safetyTier = SafetyTier::T3;
         s.progressKind = ProgressKind::Mutation;
         s.descriptionBuilder = [](const ToolSchemaContext &) {
             return QStringLiteral(
@@ -229,10 +270,19 @@ void registerAppToolSpecs(ToolRegistry &reg)
         s.schemaOrder = 310;
         s.displayLabelEn = QStringLiteral("Change settings");
         s.displayLabelZh = QStringLiteral("修改设置");
+        s.safetyTier = SafetyTier::T3;
         s.mutating = true;
         s.confirmPolicy = ConfirmPolicy::ConfirmationCard;
         s.listInConfirmationPrompt = true;
         s.progressKind = ProgressKind::Mutation;
+        s.secretArgKeys = {QStringLiteral("changes.Settings/api_key"), QStringLiteral("changes.Agent/api_key")};
+        s.confirmSummaryFn = [](const ToolContext &ctx) -> QJsonObject {
+            return QJsonObject{
+                {QStringLiteral("tool"), QStringLiteral("set_settings")},
+                {QStringLiteral("changes"), SecretMaskingMiddleware::maskSecrets(ctx.args.value(QStringLiteral("changes")),
+                    {QStringLiteral("Settings/api_key"), QStringLiteral("Agent/api_key")})}
+            };
+        };
         s.descriptionBuilder = [](const ToolSchemaContext &) {
             return QStringLiteral(
                 "Change app settings, the same as editing them on the settings page; keys are the Section/key names shown in the app state settings, e.g. {\"changes\":{\"Agent/model\":\"gpt-5\",\"Settings/port\":6801}}. "
@@ -257,6 +307,7 @@ void registerAppToolSpecs(ToolRegistry &reg)
         s.schemaOrder = 320;
         s.displayLabelEn = QStringLiteral("Enter key");
         s.displayLabelZh = QStringLiteral("输入密钥");
+        s.safetyTier = SafetyTier::T0;
         s.confirmPolicy = ConfirmPolicy::KeyInputCard;
         s.emitWorkEvents = false;
         s.progressKind = ProgressKind::Interaction;
@@ -290,6 +341,7 @@ void registerAppToolSpecs(ToolRegistry &reg)
         s.schemaOrder = 330;
         s.displayLabelEn = QStringLiteral("Read run log");
         s.displayLabelZh = QStringLiteral("读取运行日志");
+        s.safetyTier = SafetyTier::T0;
         s.progressKind = ProgressKind::Neutral;
         s.descriptionBuilder = [](const ToolSchemaContext &) {
             return QStringLiteral(
@@ -313,8 +365,15 @@ void registerAppToolSpecs(ToolRegistry &reg)
         s.schemaOrder = 340;
         s.displayLabelEn = QStringLiteral("Ask you");
         s.displayLabelZh = QStringLiteral("询问你");
+        s.safetyTier = SafetyTier::T0;
         s.emitWorkEvents = false;
         s.progressKind = ProgressKind::Interaction;
+        s.errorHintFn = [](const QString &error, int lang) -> QString {
+            if (error == QLatin1String("question-required")) {
+                return QStringLiteral("ask_user needs a non-empty string argument question, written in the reply language, e.g. {\"question\":\"%1\"}.").arg(unity_agent_detail::questionExample(lang));
+            }
+            return {};
+        };
         s.descriptionBuilder = [](const ToolSchemaContext &ctx) {
             return QStringLiteral(
                 "Ask the user one short question in %1 and wait for the answer. Use it when you still cannot tell the target or intent after reading and comparing yourself, "

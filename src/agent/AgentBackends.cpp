@@ -2,66 +2,175 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "agent/IAgentGameBackend.h"
+#include "agent/IBackendAgentHooks.h"
 #include "agent/UnityAgentController.h"
-#include "detail/AgentBackendImpls.h"
+#include "bridge_spi/BridgeRpcCodec.h"
 #include "gamedata/GameDataIndex.h"
 #include "memory/MemoryCheatEngine.h"
 
-#include <QJsonArray>
 #include <QPointer>
-#include <QSet>
 
 namespace agt::agent {
 
 namespace {
 
-class UnityGameBackend final : public IAgentGameBackend
+bool isUncertainStage(const QString &stage)
+{
+    return stage == QLatin1String("write")
+        || stage == QLatin1String("verify")
+        || stage == QLatin1String("invoke")
+        || stage == QLatin1String("command")
+        || stage == QLatin1String("mosaic-apply")
+        || stage == QLatin1String("cheats-apply");
+}
+
+class SpiGameBackend final : public IAgentGameBackend
 {
 public:
-    explicit UnityGameBackend(agt::spi::IGameBridge *bridge)
-        : m_bridge(bridge) {}
+    explicit SpiGameBackend(agt::spi::IGameBridge *bridge)
+        : m_bridge(bridge)
+        , m_key(bridge ? bridge->bridgeKey() : QString()) {}
 
-    GameBackendKind kind() const override { return GameBackendKind::Unity; }
-    QString backendKey() const override { return QStringLiteral("unity"); }
+    QString backendKey() const override
+    {
+        return m_bridge ? m_bridge->bridgeKey() : m_key;
+    }
+
+    engine::BridgeFacets facets() const override
+    {
+        return m_bridge ? m_bridge->facets() : engine::BridgeFacets(engine::BridgeFacet::None);
+    }
 
     bool isConnected() const override
     {
-        return m_bridge && m_bridge->bridgeKey() == QLatin1String("unity") && m_bridge->isConnected();
+        return m_bridge && m_bridge->isConnected();
     }
 
     bool matchesSession(const GameSession &session) const override
     {
-        if (session.sessionId.isEmpty()) return true;
-        if (!isConnected()) return false;
-        const GameSession cur = m_bridge->session();
-        return session.sessionId == cur.sessionId
-            && session.pid == cur.pid
-            && session.runtime == cur.runtime
-            && session.token == cur.token;
+        if (!m_bridge) return false;
+        const auto *hooks = BackendHooksRegistry::instance().find(backendKey());
+        if (hooks && hooks->requiresExplicitSessionStart() && session.sessionId.isEmpty()) {
+            return true;
+        }
+        return m_bridge->matchesSession(session);
     }
 
     QJsonObject normalizeCapabilities(const QJsonObject &rawCaps) const override
     {
-        return rawCaps;
+        return m_bridge ? m_bridge->normalizedAgentCapabilities(rawCaps) : rawCaps;
     }
 
     void dispatch(const QString &path,
                   const QJsonObject &args,
                   const QString &stage,
                   const QJsonObject &,
-                  const QJsonObject &,
+                  const QJsonObject &evidence,
                   const BackendDispatchCallbacks &callbacks) override
     {
+        if (!isConnected()) {
+            if (callbacks.onFail) {
+                callbacks.onFail(QStringLiteral("session-disconnected"),
+                                 isUncertainStage(stage) ? QStringLiteral("unknown") : QStringLiteral("failed"));
+            }
+            return;
+        }
+
         const QString ctrlState = stage == QLatin1String("write") ? QStringLiteral("writing")
                                 : stage == QLatin1String("verify") ? QStringLiteral("verifying")
                                                                    : QStringLiteral("reading");
         if (callbacks.onStageStarted) callbacks.onStageStarted(stage, ctrlState);
-        const QString reqId = m_bridge
-            ? m_bridge->invoke(path, path == QLatin1String("/capabilities") ? QByteArrayLiteral("GET") : QByteArrayLiteral("POST"), args)
-            : QString();
-        if (callbacks.onRequestIssued) callbacks.onRequestIssued(reqId);
-        if (reqId.isEmpty() && callbacks.onFail) {
-            callbacks.onFail(QStringLiteral("session-disconnected"), QStringLiteral("failed"));
+
+        QJsonObject wireArgs = args;
+        if (path == QLatin1String("/objects/write")
+            && wireArgs.value(QStringLiteral("operation")).toString() == QLatin1String("add")
+            && m_bridge->needsBeforeValueOnAddWrite()
+            && !wireArgs.contains(QStringLiteral("_beforeValue"))
+            && evidence.contains(QStringLiteral("before"))) {
+            wireArgs.insert(QStringLiteral("_beforeValue"), evidence.value(QStringLiteral("before")));
+        }
+
+        const QByteArray method = (path == QLatin1String("/capabilities") || path == QLatin1String("/database/summary"))
+            ? QByteArrayLiteral("GET")
+            : QByteArrayLiteral("POST");
+
+        struct InvokeState {
+            bool returned = false;
+            bool inlineFired = false;
+            QString reqId;
+            agt::spi::BridgeRpcEnvelope inlineEnv;
+        };
+        auto invokeState = std::make_shared<InvokeState>();
+        const QString key = backendKey();
+
+        auto dispatchEnv = [invokeState, path, stage, key, callbacks](const agt::spi::BridgeRpcEnvelope &env) {
+            const QString reqId = !invokeState->reqId.isEmpty() ? invokeState->reqId : env.requestId;
+            if (callbacks.isStillCurrent && !callbacks.isStillCurrent(reqId)) return;
+
+            if (!env.ok) {
+                if (env.result.value(QStringLiteral("_toolError")).toBool()) {
+                    QJsonObject extra = env.result;
+                    extra.remove(QStringLiteral("_toolError"));
+                    if (callbacks.onToolError) {
+                        callbacks.onToolError(env.error.isEmpty() ? QStringLiteral("bridge-error") : env.error,
+                                              QStringLiteral("not-executed"), extra);
+                    }
+                    return;
+                }
+                if (callbacks.isSameSession && !callbacks.isSameSession()) {
+                    if (callbacks.onFail) callbacks.onFail(QStringLiteral("session-changed"), QStringLiteral("failed"));
+                    return;
+                }
+                const QString err = env.error.isEmpty() ? (key + QStringLiteral("-error")) : env.error;
+                const auto *hooks = BackendHooksRegistry::instance().find(key);
+                if (hooks && hooks->supportsRequestStatusReconcile()) {
+                    if (callbacks.onRpcFailure && env.state == QLatin1String("error")) {
+                        callbacks.onRpcFailure(reqId, path, err);
+                        return;
+                    }
+                    if (callbacks.onEnvelope) {
+                        callbacks.onEnvelope(reqId, path, env.toJson());
+                    }
+                    return;
+                }
+                if (agt::spi::isTransportFailureCode(err) && isUncertainStage(stage)) {
+                    if (callbacks.onFail) callbacks.onFail(err, QStringLiteral("unknown"));
+                    return;
+                }
+                if (callbacks.onEnvelope) {
+                    callbacks.onEnvelope(reqId, path, QJsonObject{
+                        {QStringLiteral("state"), QStringLiteral("not-executed")},
+                        {QStringLiteral("error"), err},
+                        {QStringLiteral("result"), env.result}
+                    });
+                }
+                return;
+            }
+
+            if (callbacks.onEnvelope) {
+                callbacks.onEnvelope(reqId, path, env.toJson());
+            }
+        };
+
+        const QString issuedId = m_bridge->invoke(
+            path, method, wireArgs,
+            [invokeState, dispatchEnv](const agt::spi::BridgeRpcEnvelope &env) {
+                if (!invokeState->returned) {
+                    invokeState->inlineFired = true;
+                    invokeState->inlineEnv = env;
+                    return;
+                }
+                dispatchEnv(env);
+            });
+        invokeState->returned = true;
+        invokeState->reqId = issuedId;
+        if (callbacks.onRequestIssued) callbacks.onRequestIssued(issuedId);
+        if (issuedId.isEmpty()) {
+            if (callbacks.onFail) callbacks.onFail(QStringLiteral("session-disconnected"), QStringLiteral("failed"));
+            return;
+        }
+        if (invokeState->inlineFired) {
+            dispatchEnv(invokeState->inlineEnv);
         }
     }
 
@@ -88,52 +197,16 @@ public:
 
 private:
     QPointer<agt::spi::IGameBridge> m_bridge;
+    QString m_key;
 };
 
 } // namespace
 
-QJsonObject normalizeBackendCapabilities(GameBackendKind kind, const QJsonObject &rawCaps)
-{
-    if (kind != GameBackendKind::WebCdp && kind != GameBackendKind::RenPy) {
-        return rawCaps;
-    }
-    QJsonObject out = rawCaps;
-    const bool isWeb = (kind == GameBackendKind::WebCdp);
-    out[QStringLiteral("runtime")] = isWeb ? QStringLiteral("web-cdp") : QStringLiteral("renpy");
-
-    QSet<QString> capSet;
-    for (const QJsonValue &v : rawCaps.value(QStringLiteral("capabilities")).toArray()) {
-        capSet.insert(v.toString());
-    }
-    const auto hasCap = [&](const char *name) {
-        return capSet.isEmpty() || capSet.contains(QLatin1String(name));
-    };
-    const QJsonObject avail{{QStringLiteral("status"), QStringLiteral("available")}};
-    if (hasCap("stats.find") || hasCap("values.search")) out[QStringLiteral("values.search")] = avail;
-    if (hasCap("object.inspect")) out[QStringLiteral("object.inspect")] = avail;
-    if (hasCap("member.read")) out[QStringLiteral("members.read")] = avail;
-    if (hasCap("member.write")) out[QStringLiteral("members.write")] = avail;
-    if (hasCap("progression.inspect")) out[QStringLiteral("progression")] = avail;
-    if (hasCap("cheats.apply")) out[QStringLiteral("cheats.apply")] = avail;
-    if (hasCap("mosaic.candidates") || hasCap("mosaic.apply")) out[QStringLiteral("mosaic.basic")] = avail;
-    if (hasCap("speed.set")) out[QStringLiteral("timeScale")] = avail;
-    return out;
-}
-
 std::unique_ptr<IAgentGameBackend> createBridgeBackend(agt::spi::IGameBridge *bridge)
 {
     if (!bridge) return nullptr;
-    const QString key = bridge->bridgeKey();
-    if (key == QLatin1String("unity")) {
-        return std::make_unique<UnityGameBackend>(bridge);
-    }
-    if (key == QLatin1String("web-cdp")) {
-        return detail::createWebCdpGameBackend(bridge);
-    }
-    if (key == QLatin1String("renpy")) {
-        return detail::createRenPyGameBackend(bridge);
-    }
-    return nullptr;
+    if (!engine::hasFacet(bridge->facets(), engine::BridgeFacet::AgentRpc)) return nullptr;
+    return std::make_unique<SpiGameBackend>(bridge);
 }
 
 // ---- MemoryGameBackend ----

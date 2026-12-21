@@ -16,13 +16,10 @@ void registerGameDataToolSpecs(ToolRegistry &reg)
         s.schemaOrder = 10;
         s.displayLabelEn = QStringLiteral("Query game database");
         s.displayLabelZh = QStringLiteral("查询预解析数据库");
+        s.safetyTier = SafetyTier::T0;
         s.progressKind = ProgressKind::Neutral;
         s.availabilityPred = [](const ToolAvailabilityContext &ctx) {
-            return ctx.hasGameDatabase
-                || ctx.runtime == QLatin1String("renpy")
-                || ctx.runtime == QLatin1String("web-cdp")
-                || ctx.renpyBridgeConnected
-                || (ctx.activeEngineProfile.isValid() && ctx.activeEngineProfile.family != engine::RuntimeFamily::Unity);
+            return ctx.hasGameDatabase || ctx.supportsRuntimeDatabase || ctx.supportsGameDatabaseTool;
         };
         s.descriptionBuilder = [](const ToolSchemaContext &) {
             return QStringLiteral(
@@ -61,10 +58,36 @@ void registerGameDataToolSpecs(ToolRegistry &reg)
         s.schemaOrder = 80;
         s.displayLabelEn = QStringLiteral("Inspect game code");
         s.displayLabelZh = QStringLiteral("分析游戏逻辑代码");
+        s.safetyTier = SafetyTier::T1;
         s.progressKind = ProgressKind::BroadExplore;
         s.bridgeRoute = QStringLiteral("/code/inspect");
+        s.bridgeStage = QStringLiteral("code-inspect");
         s.availabilityPred = [](const ToolAvailabilityContext &ctx) {
-            return ctx.hasCap("code") || (ctx.sessionPid > 0 && !ctx.isNonUnityBridge);
+            return ctx.hasCap("code") || (ctx.sessionPid > 0 && ctx.supportsIl2CppCodeFallback);
+        };
+        s.errorHintFn = [](const QString &error, int) -> QString {
+            if (error == QLatin1String("query-required")) {
+                return QStringLiteral("inspect_game_code with mode \"find_refs\" requires a non-empty query keyword, e.g. {\"mode\":\"find_refs\",\"query\":\"isKekkon\"}.");
+            }
+            if (error == QLatin1String("invalid-code-inspect-mode")) {
+                return QStringLiteral("inspect_game_code mode must be \"find_refs\" or \"read_method\".");
+            }
+            if (error == QLatin1String("type-required")) {
+                return QStringLiteral("inspect_game_code with mode \"read_method\" requires a non-empty type name, e.g. {\"mode\":\"read_method\",\"type\":\"InventoryManager\",\"method\":\"ItemUse\"}.");
+            }
+            if (error == QLatin1String("method-required")) {
+                return QStringLiteral("inspect_game_code with mode \"read_method\" requires a non-empty method name, e.g. {\"mode\":\"read_method\",\"type\":\"InventoryManager\",\"method\":\"ItemUse\"}.");
+            }
+            if (error == QLatin1String("type-not-found")) {
+                return QStringLiteral("Target type was not found in loaded game assemblies. Call search_types or inspect_game_code(mode=\"find_refs\") first to confirm the exact type name.");
+            }
+            if (error == QLatin1String("method-not-found")) {
+                return QStringLiteral("Target method was not found on that type. Call inspect_game_code(mode=\"find_refs\") or search_types to confirm the method name.");
+            }
+            if (error == QLatin1String("method-has-no-il-body")) {
+                return QStringLiteral("This method is abstract, extern, or has no managed IL body to inspect. Pick a concrete implementing method or use inspect_game_code with mode \"find_refs\" instead.");
+            }
+            return {};
         };
         s.descriptionBuilder = [](const ToolSchemaContext &) {
             return QStringLiteral(
@@ -93,7 +116,7 @@ void registerGameDataToolSpecs(ToolRegistry &reg)
         s.isPassiveObservationPred = [](const QJsonObject &, const QJsonObject &result) {
             return result.contains(QStringLiteral("ilAvailable")) && !result.value(QStringLiteral("ilAvailable")).toBool();
         };
-        s.isEmptyResultPred = [](const QJsonObject &, const QJsonObject &result, GameBackendKind) {
+        s.isEmptyResultPred = [](const QJsonObject &, const QJsonObject &result, const QString &) {
             return result.value(QStringLiteral("matches")).toArray().isEmpty()
                 && result.value(QStringLiteral("instructions")).toArray().isEmpty()
                 && result.value(QStringLiteral("metadataStrings")).toObject().value(QStringLiteral("matches")).toArray().isEmpty()
@@ -111,6 +134,7 @@ void registerGameDataToolSpecs(ToolRegistry &reg)
         s.schemaOrder = 90;
         s.displayLabelEn = QStringLiteral("Capture game screenshot");
         s.displayLabelZh = QStringLiteral("截取游戏画面");
+        s.safetyTier = SafetyTier::T0;
         s.progressKind = ProgressKind::PassiveObservation;
         s.availabilityPred = [](const ToolAvailabilityContext &ctx) {
             return ctx.sessionPid > 0 && ctx.visionEnabled;

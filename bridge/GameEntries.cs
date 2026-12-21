@@ -113,7 +113,16 @@ namespace UnityTools
             try
             {
                 var all = type.GetMethod("GetAllCommands", BindingFlags.Public | BindingFlags.Static, null, Type.EmptyTypes, null);
-                foreach (var item in Items(all != null ? all.Invoke(null, null) : Member(type, null, "methods")))
+                object source = null;
+                if (all != null)
+                {
+                    if (!UnsafeInteropGuard.TryInvoke(all, null, null, out source)) source = null;
+                }
+                else
+                {
+                    source = Member(type, null, "methods");
+                }
+                foreach (var item in Items(source))
                 {
                     var row = new JSONObject { ["name"] = Convert.ToString(Member(item.GetType(), item, "command") ?? Member(item.GetType(), item, "CommandName"), CultureInfo.InvariantCulture) };
                     var description = Convert.ToString(Member(item.GetType(), item, "CommandDescription") ?? Member(item.GetType(), item, "signature"), CultureInfo.InvariantCulture);
@@ -130,7 +139,8 @@ namespace UnityTools
             var field = type.GetField(name, flags);
             if (field != null) return field.GetValue(target);
             var property = type.GetProperty(name, flags);
-            return property == null ? null : property.GetValue(target, null);
+            object propVal;
+            return property != null && UnsafeInteropGuard.TryGetPropertyValue(property, target, null, out propVal) ? propVal : null;
         }
         // 托管集合直接枚举；Il2Cpp 集合走 GetEnumerator/MoveNext/Current
         private static IEnumerable<object> Items(object list)
@@ -138,10 +148,19 @@ namespace UnityTools
             if (list == null) yield break;
             var managed = list as IEnumerable;
             if (managed != null) { foreach (var item in managed) yield return item; yield break; }
-            var enumerator = list.GetType().GetMethod("GetEnumerator", Type.EmptyTypes).Invoke(list, null);
+            var getEnum = list.GetType().GetMethod("GetEnumerator", Type.EmptyTypes);
+            object enumerator;
+            if (getEnum == null || !UnsafeInteropGuard.TryInvoke(getEnum, list, null, out enumerator) || enumerator == null) yield break;
             var move = enumerator.GetType().GetMethod("MoveNext", Type.EmptyTypes);
             var current = enumerator.GetType().GetProperty("Current");
-            while ((bool)move.Invoke(enumerator, null)) yield return current.GetValue(enumerator, null);
+            if (move == null || current == null || !UnsafeInteropGuard.IsSafe(move) || !UnsafeInteropGuard.IsSafeProperty(current, true, false)) yield break;
+            object moved;
+            while (UnsafeInteropGuard.TryInvoke(move, enumerator, null, out moved) && moved is bool && (bool)moved)
+            {
+                object curVal;
+                if (UnsafeInteropGuard.TryGetPropertyValue(current, enumerator, null, out curVal))
+                    yield return curVal;
+            }
         }
         private static IEnumerable<KeyValuePair<object, object>> DictionaryEntries(object dictionary)
         {
@@ -152,9 +171,18 @@ namespace UnityTools
                 yield break;
             }
             var type = dictionary.GetType();
-            var indexer = type.GetProperties().First(p => p.Name == "Item" && p.GetIndexParameters().Length == 1);
-            foreach (var key in Items(type.GetProperty("Keys").GetValue(dictionary, null)))
-                yield return new KeyValuePair<object, object>(key, indexer.GetValue(dictionary, new[] { key }));
+            var indexer = type.GetProperties().FirstOrDefault(p => p.Name == "Item" && p.GetIndexParameters().Length == 1);
+            var keysProp = type.GetProperty("Keys");
+            object keysObj;
+            if (indexer == null || keysProp == null || !UnsafeInteropGuard.IsSafeProperty(indexer, true, false)
+                || !UnsafeInteropGuard.TryGetPropertyValue(keysProp, dictionary, null, out keysObj))
+                yield break;
+            foreach (var key in Items(keysObj))
+            {
+                object valObj;
+                if (UnsafeInteropGuard.TryGetPropertyValue(indexer, dictionary, new[] { key }, out valObj))
+                    yield return new KeyValuePair<object, object>(key, valObj);
+            }
         }
         public JSONNode ReadPlayData(JSONNode args)
         {
@@ -167,10 +195,12 @@ namespace UnityTools
                 var target = provider.target.Target;
                 if (target == null || !IsAlive(target)) return Error("stale-reference", false);
                 if (!String.IsNullOrEmpty(provider.objectId) && (ResolveObject == null || !SameObject(ResolveObject(provider.objectId), target))) return Error("stale-reference", false);
+                if (!UnsafeInteropGuard.IsSafe(provider.method)) return Error("unsafe-interop-method", false);
                 var maxDepth = args["maxDepth"] != null ? Math.Max(0, args["maxDepth"].AsInt) : 3;
                 started = true;
-                var dictionary = provider.method.Invoke(target, null);
-                if (dictionary == null) return Error("playdata-is-not-dictionary", true);
+                object dictionary;
+                if (!UnsafeInteropGuard.TryInvoke(provider.method, target, null, out dictionary) || dictionary == null)
+                    return Error("playdata-is-not-dictionary", true);
                 var visited = new HashSet<object>(ReferenceComparer.Instance) { dictionary };
                 var rows = new JSONArray();
                 foreach (var entry in DictionaryEntries(dictionary))
@@ -240,6 +270,7 @@ namespace UnityTools
             MethodInfo method;
             if (String.IsNullOrEmpty(args["consoleId"].Value) || !consoles.TryGetValue(args["consoleId"].Value, out method)) return Error("identified-console-required", false);
             if (!args["cmd"].IsString) return Error("command-text-required", false);
+            if (!UnsafeInteropGuard.IsSafe(method)) return Error("unsafe-interop-method", false);
             try
             {
                 // 命令抛异常时在捕获内接住，保留抛出前已捕获的日志行随错误一起返回
@@ -247,7 +278,7 @@ namespace UnityTools
                 Exception failure = null;
                 var output = new JSONArray();
                 foreach (var line in CaptureOutput(() => {
-                    try { returned = method.Invoke(null, new object[] { args["cmd"].Value }); }
+                    try { UnsafeInteropGuard.TryInvoke(method, null, new object[] { args["cmd"].Value }, out returned); }
                     catch (Exception error) { failure = error; }
                 })) output.Add(line);
                 if (failure != null) { var failed = Error((failure.InnerException ?? failure).Message, true); failed["output"] = output; return failed; }

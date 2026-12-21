@@ -14,6 +14,7 @@
 #include "agent/AgentContext.h"
 #include "agent/GameWindowCapture.h"
 #include "agent/IAgentGameBackend.h"
+#include "agent/IBackendAgentHooks.h"
 #include "agent/IToolMiddleware.h"
 #include "agent/ToolSpec.h"
 #include "bridge_spi/IGameBridge.h"
@@ -109,6 +110,7 @@ signals:
 private:
     friend class TestUiStartup;   // 读 m_settings 校验设置即时下发
     friend class TestWave3AsyncUi; // 验证异步工具 watcher 在切换/退出时同步排空
+    friend class TestFallbackAndFacetHardening; // 验证 shutdownSync 取消活动轮次不卡死
     friend struct agt::agent::detail::ControllerAccess;
 
     void askModel();
@@ -126,11 +128,15 @@ private:
     void sendBridge(const QString &path, const QJsonObject &args, const QString &stage);
     void sendBridgeWithBackend(agt::agent::IAgentGameBackend &backend, const QString &path, const QJsonObject &args, const QString &stage);
     void handleBridge(const QString &id, const QString &path, const QJsonObject &envelope);
+    void handleBridgeFailure(const QString &id, const QString &path, const QString &error);
     void fail(const QString &reason, const QString &state = "failed");
     void setState(const QString &state);
     bool sameSession() const;
     bool active() const;
-    agt::agent::GameBackendKind turnBackendKind() const;
+    bool hasTurnBackend() const { return m_turnBackend != nullptr; }
+    QString turnBackendKey() const;
+    const agt::agent::IBackendAgentHooks *activeAgentHooks() const;
+    agt::agent::AgentHooksContext makeHooksContext();
     QJsonArray toolDefinitions() const;
     void releaseTaskResources();
     void toolError(const QString &error, const QString &execution = "not-executed", const QJsonObject &extra = {});
@@ -148,6 +154,8 @@ private:
     void applyDemosaicConfig();
     void completeDemosaicConfig(const QJsonObject &live, const QString &status, const QString &detail = {});   // status: read-back / not-loaded / reload-failed / unknown
     void applyAppTool(const QString &tool);
+    bool hasRunningAsyncMemoryWork() const;
+    bool attachMemoryEngineForProfile(qint64 pid, QString *errorOut, bool cancelActiveOnDrain = false);
     void runAsyncTool(std::function<QJsonObject()> work,
                       std::function<void(const QJsonObject &result)> onFinished);
 
@@ -157,6 +165,7 @@ private:
     void execInspectGameCode();
     void execReadRunLog();
     void execGetCapabilities();
+    void execFindGameStat();
     void execWriteMember();
     void execDemosaicConfig(bool isSet);
     void execSetDemosaicModules();
@@ -164,6 +173,7 @@ private:
     void execApplyDemosaicLive();
     void execApplyGameCheats();
     void execBridgeRoutedTool(const QString &name, const QString &route);
+    void execDeclarativeBridgeTool(const agt::agent::ToolSpec &spec, agt::agent::ToolContext &ctx);
     void execMemAttachGame();
     void execMemLocateValue();
     void execMemInspectMemory();
@@ -207,6 +217,7 @@ private:
     QString m_reasoningEffort = QStringLiteral("default");
     QString m_turnReasoningEffort = QStringLiteral("default");
     GameSession m_session;
+    QString m_boundSessionId; // 仅在 bindBridge() 更新，clearConversation() 不清空（防止同会话重绑丢失不确定写标记）
     QJsonArray m_history; // 跨请求保留的完整消息历史
     int m_anchorUsage = -1, m_heurAtAnchor = 0;
     bool m_visionStripRetried = false;
@@ -230,6 +241,7 @@ private:
     int m_callIndex = 0;
     QJsonObject m_call;
     QString m_bridgeId, m_stage;
+    QSet<QString> m_settledBridgeIds;
     QJsonObject m_arguments;
     QJsonObject m_writeArguments;
     QJsonObject m_evidence;
@@ -239,6 +251,8 @@ private:
     QJsonArray m_hooks;   // 最近一次钩子工具返回的活动钩子：跨任务取消拦截时确认卡用它显示方法名
     QSet<QString> m_snapshots;
     QString m_uncertainRequest;
+    bool m_hasUncertainWrite = false;
+    int m_memFallbackSearchSeq = 0;
     QJsonObject m_pendingConfirmation;
     QString m_findKey; QJsonObject m_findResult; int m_findOffset = 0;
     QString m_gameDir;          // 请求快照：应用状态 game.dir（set_demosaic_modules 写该游戏的按游戏模块键）

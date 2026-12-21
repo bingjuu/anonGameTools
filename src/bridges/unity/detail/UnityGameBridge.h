@@ -18,6 +18,11 @@ public:
     ~UnityGameBridge() override;
 
     QString bridgeKey() const override { return QStringLiteral("unity"); }
+    engine::BridgeFacets facets() const override
+    {
+        return engine::BridgeFacet::AgentRpc | engine::BridgeFacet::LiveTranslation | engine::BridgeFacet::SpeedControl;
+    }
+    bool noclipRequiresTarget() const override { return true; }
     agt::spi::EngineCapabilities capabilities() const override { return m_capabilities; }
     agt::spi::BridgeState state() const override { return m_state; }
     GameSession session() const override { return m_client.session(); }

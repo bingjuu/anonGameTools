@@ -69,11 +69,11 @@ void GameLauncherWidget::updateFamilyOptionsUi()
         m_status->setVisible(true);
     }
 
-    const engine::RuntimeFamily uiFamily = m_engineProfile.family;
+    const auto *desc = agt::detect::findEngineDescriptorForProfile(m_engineProfile);
     const QString gameDir = effectiveGameDir();
     const bool hasBackup = !gameDir.isEmpty() && QFile::exists(deployment::backupDir(gameDir) + "/manifest.json");
 
-    if (uiFamily == engine::RuntimeFamily::Unity) {
+    if (desc && desc->requiresPreLaunchDeploy) {
         for (int i = 0; i < 4; ++i) {
             m_deployName[i]->setText(t(kUnityNames[i][0], kUnityNames[i][1]));
             m_deployRow[i]->setVisible(true);
@@ -88,12 +88,11 @@ void GameLauncherWidget::updateFamilyOptionsUi()
         m_optTitle->setVisible(true);
         if (m_mtoolRow) m_mtoolRow->setVisible(true);
         refreshMToolRowText();
-        m_note->setText(t("勾选的组件会在启动时自动部署", "Checked components are installed when the game launches"));
+        m_note->setText(t(desc->launchNoteZh, desc->launchNoteEn));
         return;
     }
 
-    if (uiFamily == engine::RuntimeFamily::WebCdp || uiFamily == engine::RuntimeFamily::RenPy) {
-        const bool isWeb = (uiFamily == engine::RuntimeFamily::WebCdp);
+    if (desc && desc->launchMode == agt::detect::EngineLaunchMode::BridgeManaged) {
         m_deployRow[0]->setVisible(false);
         m_deployRow[1]->setVisible(true);
         m_deployRow[2]->setVisible(true);
@@ -101,14 +100,8 @@ void GameLauncherWidget::updateFamilyOptionsUi()
         m_deploySep[0]->setVisible(false);
         m_deploySep[1]->setVisible(true);
         m_deploySep[2]->setVisible(false);
-        m_deployName[1]->setText(isWeb ? t("实时翻译（Web CDP 桥接，连接设置页的翻译接口）",
-                                           "Live translation (Web CDP bridge, uses Settings endpoint)")
-                                       : t("实时翻译（Ren'Py 桥接，连接设置页的翻译接口）",
-                                           "Live translation (Ren'Py bridge, uses Settings endpoint)"));
-        m_deployName[2]->setText(isWeb ? t("无损去马赛克（隐藏独立遮罩层 / 滤镜）",
-                                           "Lossless demosaic (hide overlay layers / filters)")
-                                       : t("无损去马赛克（隐藏独立遮罩图层）",
-                                           "Lossless demosaic (hide independent mosaic layers)"));
+        m_deployName[1]->setText(t(desc->liveTranslationLabelZh, desc->liveTranslationLabelEn));
+        m_deployName[2]->setText(t(desc->demosaicOptionLabelZh, desc->demosaicOptionLabelEn));
         for (int i = 0; i < 4; ++i) setLabelText(m_deployState[i], QString());
         for (QWidget *p : m_prompt) p->setVisible(false);
         m_demosaicModules->setVisible(false);
@@ -118,28 +111,19 @@ void GameLauncherWidget::updateFamilyOptionsUi()
         m_optTitle->setVisible(true);
         if (m_mtoolRow) m_mtoolRow->setVisible(true);
         refreshMToolRowText();
-        m_note->setText(isWeb ? t("启动时自动连接 Web CDP 桥接（支持实时翻译、数值修改与无损图层去码）",
-                                  "Web CDP bridge attaches on launch (live translation, value cheats, lossless overlay demosaic)")
-                              : t("启动时临时部署 .rpy 桥接脚本，游戏退出自动清理零残留",
-                                  "Deploys a temporary .rpy bridge on launch and cleans it up automatically on exit"));
+        m_note->setText(t(desc->launchNoteZh, desc->launchNoteEn));
         return;
     }
 
-    const auto *desc = agt::detect::findEngineDescriptor(m_engineProfile.kind);
-    const QLatin1String bridgeKey(desc && desc->bridgeKey ? desc->bridgeKey : "");
-    // NativeMemory: clean launch-and-attach mode with live translation hook toggle
+    // DirectNative: clean launch-and-attach mode with live translation hook toggle
     const bool showLiveTr = m_engineProfile.isValid() && m_engineProfile.supportsTranslation;
     for (int i = 0; i < 4; ++i) {
         m_deployRow[i]->setVisible(i == 1 && showLiveTr);
         setLabelText(m_deployState[i], QString());
     }
     if (showLiveTr) {
-        if (bridgeKey == QLatin1String("rgss")) {
-            m_deployName[1]->setText(t("实时翻译（RGSS 钩子，连接设置页的翻译接口）",
-                                       "Live translation (RGSS hook, uses Settings endpoint)"));
-        } else if (bridgeKey == QLatin1String("ue4ss")) {
-            m_deployName[1]->setText(t("实时翻译（UE4SS 协作桥 / 原位文本钩子）",
-                                       "Live translation (UE4SS bridge / in-place text hook)"));
+        if (desc && desc->liveTranslationLabelZh && desc->liveTranslationLabelZh[0] != '\0') {
+            m_deployName[1]->setText(t(desc->liveTranslationLabelZh, desc->liveTranslationLabelEn));
         } else {
             m_deployName[1]->setText(t("实时翻译（原位文本钩子，连接设置页的翻译接口）",
                                        "Live translation (in-place text hook, uses Settings endpoint)"));
@@ -155,9 +139,8 @@ void GameLauncherWidget::updateFamilyOptionsUi()
     const bool hasOfflineCodec = m_engineProfile.isValid() && workshop::OfflineCodecRegistry::findCodec(m_engineProfile) != nullptr;
     if (m_mtoolRow) m_mtoolRow->setVisible(showLiveTr || hasOfflineCodec);
     refreshMToolRowText();
-    if (showLiveTr && bridgeKey == QLatin1String("rgss")) {
-        m_note->setText(t("启动时按需挂载 RGSS 32 位实时翻译钩子（零改盘、退出自动卸载），同时支持原生调速与 AnonAgent",
-                          "Attaches the 32-bit RGSS live translation hook on launch (zero disk writes, clean detach) with Speedhack and AnonAgent"));
+    if (showLiveTr && desc && desc->launchNoteZh && desc->launchNoteZh[0] != '\0') {
+        m_note->setText(t(desc->launchNoteZh, desc->launchNoteEn));
     } else if (showLiveTr) {
         m_note->setText(t("启动时按需启用原位实时翻译（零外挂浮窗、退出自动卸载），同时支持离线工坊、原生调速与 AnonAgent",
                           "Enables in-place live translation on launch (zero floating overlay, clean detach) with Offline Workshop, Speedhack and AnonAgent"));
@@ -173,9 +156,8 @@ void GameLauncherWidget::updateEngineLabel(const QString &exePath)
     m_engineProfile = engine::detect(exePath);
     m_monoArch.clear();
     if (m_engineProfile.isValid()) {
-        const auto *desc = agt::detect::findEngineDescriptor(m_engineProfile.kind);
-        const QLatin1String kindId(desc && desc->kindId ? desc->kindId : "");
-        if (kindId == QLatin1String("unity-mono")) {
+        const auto *desc = agt::detect::findEngineDescriptorForProfile(m_engineProfile);
+        if (desc && desc->needsPeArchProbe) {
             const quint16 machine = deployment::readPEMachineType(exePath);
             m_monoArch = (machine == 0x014C) ? QStringLiteral("x86") : QStringLiteral("x64");
         }
@@ -196,11 +178,10 @@ void GameLauncherWidget::refreshEngineLabelText()
         return;
     }
 
-    const auto *desc = agt::detect::findEngineDescriptor(m_engineProfile.kind);
-    const QLatin1String kindId(desc && desc->kindId ? desc->kindId : "");
+    const auto *desc = agt::detect::findEngineDescriptorForProfile(m_engineProfile);
     QString badge;
-    if (kindId == QLatin1String("unity-il2cpp")) {
-        badge = QStringLiteral("✔ Unity IL2CPP");
+    if (desc && desc->isIl2CppRuntime) {
+        badge = QStringLiteral("✔ ") + agt::detect::profileDisplayName(m_engineProfile, m_lang);
         if (!m_engineProfile.engineVersion.isEmpty()) badge += QLatin1Char(' ') + m_engineProfile.engineVersion;
         if (m_engineProfile.il2cppMetadataVersion > 0) badge += QStringLiteral(" (v%1)").arg(m_engineProfile.il2cppMetadataVersion);
         if (m_engineProfile.encryptedIl2CppMetadata) {
@@ -209,19 +190,15 @@ void GameLauncherWidget::refreshEngineLabelText()
             badge += t(" · 首次启动将自动生成注入组件并重启",
                        " · the first launch builds the injection files, then restarts");
         }
-    } else if (kindId == QLatin1String("unity-mono")) {
+    } else if (desc && desc->needsPeArchProbe) {
         const QString arch = m_monoArch.isEmpty() ? QStringLiteral("x64") : m_monoArch;
-        badge = QStringLiteral("✔ Unity Mono");
+        badge = QStringLiteral("✔ ") + agt::detect::profileDisplayName(m_engineProfile, m_lang);
         if (!m_engineProfile.engineVersion.isEmpty()) badge += QLatin1Char(' ') + m_engineProfile.engineVersion;
         badge += QStringLiteral(" · %1").arg(arch);
-    } else if (m_engineProfile.family == engine::RuntimeFamily::RenPy) {
-        badge = QStringLiteral("✔ %1").arg(m_engineProfile.displayName.isEmpty()
-                                               ? agt::detect::descriptorDisplayName(m_engineProfile.kind, m_lang)
-                                               : m_engineProfile.displayName);
+    } else if (desc && desc->omitFamilyInBadge) {
+        badge = QStringLiteral("✔ %1").arg(agt::detect::profileDisplayName(m_engineProfile, m_lang));
     } else {
-        badge = QStringLiteral("✔ %1 (%2)").arg(m_engineProfile.displayName.isEmpty()
-                                                    ? agt::detect::descriptorDisplayName(m_engineProfile.kind, m_lang)
-                                                    : m_engineProfile.displayName,
+        badge = QStringLiteral("✔ %1 (%2)").arg(agt::detect::profileDisplayName(m_engineProfile, m_lang),
                                                 engine::familyDisplayName(m_engineProfile.family, m_lang));
     }
 
@@ -329,7 +306,8 @@ void GameLauncherWidget::prepareGame(const QString &exePath)
     updateEngineLabel(m_exePath); // 内部含引擎检测、控件适配与存档面板刷新
     updateDeployStatus();
     if (m_engineProfile.isValid()) {
-        if (m_engineProfile.family == engine::RuntimeFamily::NativeMemory)
+        const auto *desc = agt::detect::findEngineDescriptorForProfile(m_engineProfile);
+        if (desc && desc->usesNativeMemoryConsoleMode)
             showStatus("检测完成，点击「启动游戏」直接启动并跟踪进程",
                        "Check done. Press Launch game to start and track the process");
         else
@@ -354,7 +332,8 @@ void GameLauncherWidget::syncRepairButtons()
 void GameLauncherWidget::updateDeployStatus()
 {
     const QString gameDir = effectiveGameDir();
-    const bool validUnity = !m_exePath.isEmpty() && m_engineProfile.family == engine::RuntimeFamily::Unity;
+    const auto *desc = agt::detect::findEngineDescriptorForProfile(m_engineProfile);
+    const bool validUnity = !m_exePath.isEmpty() && desc && desc->requiresPreLaunchDeploy;
     const bool deployed[4] = {validUnity && deployment::isBepInExDeployed(gameDir),
                               validUnity && deployment::isXuatDeployed(gameDir),
                               validUnity && deployment::isDemosaicDeployed(gameDir),
@@ -377,7 +356,7 @@ void GameLauncherWidget::updateDeployStatus()
     if (!validUnity && !gameDir.isEmpty() && m_engineProfile.isValid()) {
         const bool hasBackup = QFile::exists(deployment::backupDir(gameDir) + QStringLiteral("/manifest.json"));
         m_restoreRow->setVisible(hasBackup);
-        if (m_engineProfile.family == engine::RuntimeFamily::NativeMemory) {
+        if (desc && desc->usesNativeMemoryConsoleMode) {
             const bool showOpt = hasBackup || m_engineProfile.supportsTranslation;
             m_optGroup->setVisible(showOpt);
             m_optTitle->setVisible(showOpt);
@@ -389,8 +368,7 @@ void GameLauncherWidget::updateDeployStatus()
     qDeleteAll(m_demosaicModules->findChildren<QCheckBox *>());
     m_demosaicModules->setVisible(validUnity);
     if (!validUnity) return;
-    const auto *desc = agt::detect::findEngineDescriptor(m_engineProfile.kind);
-    const bool il2cpp = (desc && QLatin1String(desc->kindId) == QLatin1String("unity-il2cpp"))
+    const bool il2cpp = (desc && desc->isIl2CppRuntime)
                         || deployment::isIl2CppGame(gameDir);
     const QHash<QString, QString> tips {
         {"DumbRenderer", il2cpp ? t("安全只读版（IL2CPP）：按名称禁用独立马赛克对象，不克隆材质", "Safe read-only build (IL2CPP): disables separate mosaic objects without cloning materials.")
@@ -437,10 +415,10 @@ QJsonObject GameLauncherWidget::deployState() const
                                 ? profile.gameDir
                                 : (m_exePath.isEmpty() ? QString() : QFileInfo(m_exePath).absolutePath());
     const bool validTarget = !m_exePath.isEmpty() && profile.isValid();
-    const bool validUnity = validTarget && profile.family == engine::RuntimeFamily::Unity;
-    const auto *desc = agt::detect::findEngineDescriptor(profile.kind);
+    const auto *desc = agt::detect::findEngineDescriptorForProfile(profile);
+    const bool validUnity = validTarget && desc && desc->requiresPreLaunchDeploy;
     const bool il2cpp = validUnity
-                        && ((desc && QLatin1String(desc->kindId) == QLatin1String("unity-il2cpp"))
+                        && ((desc && desc->isIl2CppRuntime)
                             || deployment::isIl2CppGame(gameDir));
     const QJsonObject options{{"bepinex", m_chkBepInEx->isChecked()}, {"xuat", m_chkXUAT->isChecked()},
                               {"demosaic", m_chkDemosaic->isChecked()}, {"cheat", m_chkCheat->isChecked()}};

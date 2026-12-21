@@ -18,9 +18,19 @@ public:
     ~RenPyGameBridge() override;
 
     QString bridgeKey() const override { return QStringLiteral("renpy"); }
+    engine::BridgeFacets facets() const override
+    {
+        return engine::BridgeFacet::AgentRpc | engine::BridgeFacet::LiveTranslation | engine::BridgeFacet::SpeedControl;
+    }
     agt::spi::EngineCapabilities capabilities() const override { return m_capabilities; }
     agt::spi::BridgeState state() const override { return m_state; }
     GameSession session() const override { return m_session; }
+
+    bool notifiesSessionEndOnCleanup() const override { return true; }
+    bool supportsRuntimeDatabase() const override { return true; }
+    bool supportsCheatAction(const QString &actionType, const QJsonObject &requestCaps) const override;
+    QString agentPromptHint() const override;
+    QJsonObject normalizedAgentCapabilities(const QJsonObject &rawOverride = {}) const override;
 
     agt::spi::BridgeLaunchResult launchAndAttach(const agt::spi::BridgeLaunchParams &params) override;
     void attachExisting(const agt::spi::BridgeAttachParams &params,

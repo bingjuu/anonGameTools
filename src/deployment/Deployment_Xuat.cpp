@@ -739,23 +739,33 @@ bool ensureXUATIl2Cpp(const QString &gameDir, const AppConfig &config, QString *
 
 bool ensureDemosaicIl2Cpp(const QString &gameDir, const QStringList &modules, QString *err)
 {
-    if (!modules.isEmpty() && !QFile::exists(gameDir + "/BepInEx/core/BepInEx.Unity.IL2CPP.dll")) { // 全不选只做清理，无需框架
+    QStringList effectiveModules = modules;
+    if (effectiveModules.contains(QStringLiteral("Eikanya")) && isUnity6Il2CppUrpGame(gameDir)) {
+        effectiveModules.removeAll(QStringLiteral("Eikanya"));
+        if (!effectiveModules.contains(QStringLiteral("DumbRenderer")))
+            effectiveModules.prepend(QStringLiteral("DumbRenderer"));
+        LogManager::instance().addLog(
+            QStringLiteral("⚠ ") + detail::text(
+                "检测到 Unity 6 IL2CPP URP 环境（Demosaic.IL2CPP.dll 存在 SRP Camera.GetCommandBuffers 崩溃风险）：已跳过部署 Demosaic.IL2CPP.dll，自动改用内置 SafeRendererDemosaic",
+                "Unity 6 IL2CPP URP detected (Demosaic.IL2CPP.dll hits known SRP Camera.GetCommandBuffers crash): skipped Demosaic.IL2CPP.dll and switched to built-in SafeRendererDemosaic"));
+    }
+    if (!effectiveModules.isEmpty() && !QFile::exists(gameDir + "/BepInEx/core/BepInEx.Unity.IL2CPP.dll")) { // 全不选只做清理，无需框架
         if (err) *err = detail::text("需要先部署 BepInEx 6 IL2CPP 框架", "Install the BepInEx 6 IL2CPP framework first");
         return false;
     }
     // TEMPORARY_UPSTREAM_WORKAROUND: UUD v1.7 DumbRendererDemosaic reads renderer.material (cloning/detaching
     // materials in Naninovel/Spine/Live2D); replaced by SafeRendererDemosaic (sharedMaterials-only in UnityToolsBridge).
-    const bool wantSafeRenderer = modules.contains("DumbRenderer");
+    const bool wantSafeRenderer = effectiveModules.contains("DumbRenderer");
     if (wantSafeRenderer && findToolFile("bridge/UnityToolsBridge-il2cpp.dll").isEmpty()) {
         if (err) *err = detail::text("缺少 %1 Bridge 产物", "The %1 bridge build is missing").arg("IL2CPP");
         return false;
     }
     // 先取得所选模块再删旧文件：下载失败时已装模块原样保留。Eikanya 官方发布即裸 DLL，直接复制
     QString eikanya;
-    if (modules.contains("Eikanya") && !detail::obtainZip("Demosaic.IL2CPP", detail::URL_EIKANYA_IL2CPP, &eikanya, err, ".dll")) return false;
-    return detail::removeDemosaicFiles(gameDir, modules, err)
+    if (effectiveModules.contains("Eikanya") && !detail::obtainZip("Demosaic.IL2CPP", detail::URL_EIKANYA_IL2CPP, &eikanya, err, ".dll")) return false;
+    return detail::removeDemosaicFiles(gameDir, effectiveModules, err)
         && (!wantSafeRenderer || ensureBridge(gameDir, true, err))
-        && (modules.isEmpty() || detail::ensureSafeRendererDemosaicCfg(gameDir, wantSafeRenderer, err))
+        && (effectiveModules.isEmpty() || detail::ensureSafeRendererDemosaicCfg(gameDir, wantSafeRenderer, err))
         && (eikanya.isEmpty() || (detail::copyPlugin(gameDir, eikanya, gameDir + "/BepInEx/plugins/Demosaic.IL2CPP.dll", err)
                                   && detail::tuneEikanyaDemosaicCfg(gameDir, err)));
 }

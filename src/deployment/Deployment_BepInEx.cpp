@@ -218,7 +218,8 @@ QStringList defaultDemosaicModules(bool il2cpp)
 
 QStringList defaultDemosaicModules(const QString &gameDir, bool il2cpp)
 {
-    Q_UNUSED(gameDir);
+    if (il2cpp && isUnity6Il2CppUrpGame(gameDir))
+        return {QStringLiteral("DumbRenderer")};
     return defaultDemosaicModules(il2cpp);
 }
 

@@ -45,6 +45,7 @@ namespace UnityTools
         {
             var query = args["type"].Value;
             var name = args["name"].Value;
+            var refresh = args["refresh"].AsBool;
             var rows = new JSONArray();
             var unsupported = new JSONArray();
             var seen = new HashSet<IntPtr>();
@@ -90,7 +91,7 @@ namespace UnityTools
                     var found = new List<object>();
                     try
                     {
-                        foreach (var item in UnityCoreReflect.FindObjectsOfTypeAll(type)) found.Add(item);
+                        foreach (var item in RuntimeIndex.Shared.ByType(type, refresh)) found.Add(item);
                     }
                     catch (Exception error) { unsupported.Add(new JSONObject { ["type"] = type.FullName, ["reason"] = (error.InnerException ?? error).Message }); }
                     foreach (var item in found)
@@ -152,24 +153,37 @@ namespace UnityTools
             var unsupported = new JSONArray();
             var items = new List<object>();
             var graphic = Type.GetType("UnityEngine.UI.Graphic, UnityEngine.UI");
-            var graphicMaterial = graphic == null ? null : graphic.GetProperty("material");
+            var graphicSharedMatGetter = ResolveSafeGetter(graphic, "sharedMaterial");
+            MemberInfo graphicMaterialField = graphic == null ? null : ((MemberInfo)graphic.GetField("m_Material", Il2CppMemberAccessor.Flags) ?? graphic.GetProperty("m_Material", Il2CppMemberAccessor.Flags));
             foreach (var type in new[] { UnityHostReflect.RendererType, graphic, UnityHostReflect.CameraType })
             {
                 if (type == null) continue;
-                try { foreach (var item in UnityCoreReflect.FindObjectsOfTypeAll(type)) items.Add(item); }
+                try { foreach (var item in RuntimeIndex.Shared.ByType(type)) items.Add(item); }
                 catch (Exception error) { unsupported.Add(new JSONObject { ["type"] = type.FullName, ["reason"] = (error.InnerException ?? error).Message }); }
             }
             var clock = Stopwatch.StartNew();
             for (var i = 0; i < items.Count; ++i)
             {
                 if (clock.ElapsedMilliseconds >= 4) { yield return MosaicResult(rows, unsupported); clock.Reset(); clock.Start(); }
-                try { ScanMosaic(items[i], graphicMaterial, rows); }
+                try { ScanMosaic(items[i], graphicSharedMatGetter, graphicMaterialField, rows); }
                 catch (Exception error) { unsupported.Add(new JSONObject { ["type"] = "", ["reason"] = (error.InnerException ?? error).Message }); }
             }
             yield return MosaicResult(rows, unsupported);
         }
 
-        private void ScanMosaic(object item, PropertyInfo graphicMaterial, JSONArray rows)
+        private static MethodInfo ResolveSafeGetter(Type type, string propName)
+        {
+            if (type == null) return null;
+            var getter = type.GetMethod("get_" + propName, Il2CppMemberAccessor.Flags, null, Type.EmptyTypes, null);
+            if (getter == null)
+            {
+                var p = type.GetProperty(propName, Il2CppMemberAccessor.Flags);
+                getter = p != null ? p.GetGetMethod(true) : null;
+            }
+            return getter != null && UnsafeInteropGuard.IsSafe(getter) ? getter : null;
+        }
+
+        private void ScanMosaic(object item, MethodInfo graphicSharedMatGetter, MemberInfo graphicMaterialField, JSONArray rows)
         {
             if (!Il2CppObjectAccess.Alive(item)) return;
             var component = UnityHostReflect.TryAsComponent(item);
@@ -189,8 +203,30 @@ namespace UnityTools
             }
             var renderer = UnityHostReflect.TryAsRenderer(item);
             object[] rawMaterials;
-            if (renderer != null) rawMaterials = UnityCoreReflect.GetRendererSharedMaterials(renderer);
-            else rawMaterials = new object[] { graphicMaterial != null ? graphicMaterial.GetValue(_owner.Project(item)) : null };
+            if (renderer != null)
+            {
+                rawMaterials = UnityCoreReflect.GetRendererSharedMaterials(renderer);
+            }
+            else
+            {
+                object gMat = null;
+                var projected = _owner.Project(item);
+                if (projected != null)
+                {
+                    if (graphicSharedMatGetter != null && UnsafeInteropGuard.IsSafe(graphicSharedMatGetter))
+                    {
+                        try { gMat = graphicSharedMatGetter.Invoke(projected, null); } catch { gMat = null; }
+                    }
+                    if (gMat == null && graphicMaterialField != null)
+                    {
+                        if (graphicMaterialField is FieldInfo)
+                            try { gMat = ((FieldInfo)graphicMaterialField).GetValue(projected); } catch { gMat = null; }
+                        else
+                            _members.TryNativeMemberRead(projected, graphicMaterialField, out gMat);
+                    }
+                }
+                rawMaterials = new object[] { gMat };
+            }
             object first = null, matched = null;
             foreach (var rawMat in rawMaterials)
             {
@@ -295,6 +331,7 @@ namespace UnityTools
                 }
                 var method = member as MethodInfo;
                 if (method == null || !(Il2CppMemberAccessor.GameType(method.DeclaringType) || method.Name == "SetActive" && method.DeclaringType == gameObjectType)
+                    || !UnsafeInteropGuard.IsSafe(method)
                     || method.IsSpecialName || method.ContainsGenericParameters || !Il2CppMemberAccessor.SafeType(method.ReturnType)
                     || method.GetParameters().Any(p => p.IsOut || !Il2CppMemberAccessor.SafeType(p.ParameterType))) continue;
                 var id = _owner.AddMethodBinding(root, method);
@@ -335,11 +372,27 @@ namespace UnityTools
                 result["children"] = children;
                 result["childCount"] = childCount;
             }
-            var nativeDict = _members.TryReadDictionary(target, 512);
+            int pageSize = CollectionCursor.ClampPageSize(args);
+            string cursor = CollectionCursor.ExtractCursor(args);
+            int requestedStartSlot = 0;
+            string expectedVerTag = null;
+            if (!String.IsNullOrEmpty(cursor))
+            {
+                string curHandle;
+                if (!CollectionCursor.TryDecode(cursor, out curHandle, out expectedVerTag, out requestedStartSlot)
+                    || !String.Equals(curHandle, root, StringComparison.Ordinal))
+                    throw new InvalidOperationException("cursor-stale");
+            }
+
+            int dictNextSlot, dictVersion, dictTotal;
+            bool dictHasNext, dictStale;
+            var nativeDict = _members.TryReadDictionaryPage(target, requestedStartSlot, pageSize, expectedVerTag, out dictNextSlot, out dictHasNext, out dictVersion, out dictTotal, out dictStale);
+            if (dictStale) throw new InvalidOperationException("cursor-stale");
             if (nativeDict != null)
             {
-                var entries = new JSONArray();
-                result["entries"] = entries;
+                var verTag = "v" + dictVersion + "_" + dictTotal;
+                var items = new JSONArray();
+                result["items"] = items;
                 var dictIndexer = Il2CppMemberAccessor.Indexer(type);
                 var valTypeRes = SafeRuntimeReader.TryGetMemberType(dictIndexer, null);
                 var valType = (valTypeRes.Ok && valTypeRes.Value != null) ? valTypeRes.Value : typeof(object);
@@ -347,25 +400,31 @@ namespace UnityTools
                 {
                     var kv = nativeDict[i];
                     var keyDeclared = kv.Key != null ? kv.Key.GetType() : typeof(object);
-                    entries.Add(new JSONObject { ["key"] = _members.Describe(kv.Key, keyDeclared), ["value"] = _members.Describe(kv.Value, valType) });
+                    items.Add(new JSONObject { ["key"] = _members.Describe(kv.Key, keyDeclared), ["value"] = _members.Describe(kv.Value, valType) });
                     if (++work >= 32) { work = 0; _owner.Target(root); yield return null; }
                 }
+                result["pageInfo"] = CollectionCursor.BuildPageInfo(dictHasNext, CollectionCursor.Encode(root, verTag, dictNextSlot), dictTotal);
                 yield return result;
                 yield break;
             }
-            var nativeList = _members.TryReadList(target, 512);
+            int listNextIdx, listVersion, listTotal;
+            bool listHasNext, listStale;
+            var nativeList = _members.TryReadListPage(target, requestedStartSlot, pageSize, expectedVerTag, out listNextIdx, out listHasNext, out listVersion, out listTotal, out listStale);
+            if (listStale) throw new InvalidOperationException("cursor-stale");
             if (nativeList != null)
             {
-                var entries = new JSONArray();
-                result["entries"] = entries;
+                var verTag = "v" + listVersion + "_" + listTotal;
+                var items = new JSONArray();
+                result["items"] = items;
                 var listIndexer = Il2CppMemberAccessor.Indexer(type);
                 var valTypeRes = SafeRuntimeReader.TryGetMemberType(listIndexer, null);
                 var valType = (valTypeRes.Ok && valTypeRes.Value != null) ? valTypeRes.Value : typeof(object);
                 for (int i = 0; i < nativeList.Count; ++i)
                 {
-                    entries.Add(new JSONObject { ["index"] = i, ["value"] = _members.Describe(nativeList[i], valType) });
+                    items.Add(new JSONObject { ["index"] = requestedStartSlot + i, ["value"] = _members.Describe(nativeList[i], valType) });
                     if (++work >= 32) { work = 0; _owner.Target(root); yield return null; }
                 }
+                result["pageInfo"] = CollectionCursor.BuildPageInfo(listHasNext, CollectionCursor.Encode(root, verTag, listNextIdx), listTotal);
                 yield return result;
                 yield break;
             }
@@ -376,23 +435,42 @@ namespace UnityTools
                 var indexerValType = (indexerTypeRes.Ok && indexerTypeRes.Value != null) ? indexerTypeRes.Value : typeof(object);
                 var count = Il2CppMemberAccessor.Count(target);
                 var version = Il2CppMemberAccessor.Version(target);
-                var entries = new JSONArray();
-                result["entries"] = entries;
-                var dictionary = type.GetProperty("Keys") != null && type.GetMethods().Any(m => m.Name == "ContainsKey");
-                if (dictionary)
+                var verTag = "c" + count + "_" + (version == null ? "0" : Convert.ToString(version, System.Globalization.CultureInfo.InvariantCulture));
+                int startIdx = CollectionCursor.ResolveStartSlotOrThrow(cursor, root, verTag);
+                var items = new JSONArray();
+                result["items"] = items;
+                bool hasNext = false;
+                int nextIdx = startIdx;
+                var keysGetter = ResolveSafeGetter(type, "Keys");
+                var indexerGetter = indexer.GetGetMethod(true);
+                if (indexerGetter != null && !UnsafeInteropGuard.IsSafe(indexerGetter)) indexerGetter = null;
+                var dictionary = keysGetter != null && type.GetMethods().Any(m => m.Name == "ContainsKey");
+                if (dictionary && indexerGetter != null)
                 {
-                    foreach (var key in Enumerate(type.GetProperty("Keys").GetValue(target)))
+                    int seen = 0;
+                    foreach (var key in Enumerate(keysGetter.Invoke(target, null)))
                     {
-                        entries.Add(new JSONObject { ["key"] = _members.Describe(key, key.GetType()), ["value"] = _members.Describe(indexer.GetValue(target, new[] { key }), indexerValType) });
+                        if (seen < startIdx) { ++seen; continue; }
+                        if (items.Count >= pageSize) { hasNext = true; break; }
+                        items.Add(new JSONObject { ["key"] = _members.Describe(key, key.GetType()), ["value"] = _members.Describe(indexerGetter.Invoke(target, new[] { key }), indexerValType) });
+                        ++seen;
+                        nextIdx = seen;
                         if (++work >= 32) { work = 0; ValidateInspection(root, target, count, version); yield return null; }
                     }
                 }
-                else for (int i = 0; i < count; ++i)
+                else if (indexerGetter != null)
                 {
-                    entries.Add(new JSONObject { ["index"] = i, ["value"] = _members.Describe(indexer.GetValue(target, new object[] { i }), indexerValType) });
-                    if (++work >= 32) { work = 0; ValidateInspection(root, target, count, version); yield return null; }
+                    int end = Math.Min(count, startIdx + pageSize);
+                    for (int i = startIdx; i < end; ++i)
+                    {
+                        items.Add(new JSONObject { ["index"] = i, ["value"] = _members.Describe(indexerGetter.Invoke(target, new object[] { i }), indexerValType) });
+                        nextIdx = i + 1;
+                        if (++work >= 32) { work = 0; ValidateInspection(root, target, count, version); yield return null; }
+                    }
+                    hasNext = nextIdx < count;
                 }
                 ValidateInspection(root, target, count, version);
+                result["pageInfo"] = CollectionCursor.BuildPageInfo(hasNext, CollectionCursor.Encode(root, verTag, nextIdx), count);
             }
             yield return result;
         }
@@ -430,8 +508,12 @@ namespace UnityTools
                     throw new InvalidOperationException("method-signature-mismatch");
                 converted[i] = _members.ConvertValue(values[i], parameters[i].ParameterType);
             }
+            if (!UnsafeInteropGuard.IsSafe(method))
+                throw new InvalidOperationException("unsafe-interop-method");
             started = true;
-            var value = method.Invoke(method.IsStatic ? null : target, converted);
+            object value;
+            if (!UnsafeInteropGuard.TryInvoke(method, method.IsStatic ? null : target, converted, out value))
+                throw new InvalidOperationException("unsafe-interop-method");
             return new JSONObject { ["state"] = "executed", ["value"] = _members.Describe(value, method.ReturnType) };
         }
     }

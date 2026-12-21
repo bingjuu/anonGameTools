@@ -132,7 +132,7 @@ In `config.ini` in the program folder (the install folder for the installer vers
 <details>
 <summary>Show build steps</summary>
 
-You need Visual Studio 2022 or later (MSVC x64 with the C# compiler csc), Qt 6.12.1 (msvc2022_64) and CMake 3.21+; the IL2CPP plugins also need the .NET SDK. The release version is driven from the root `VERSION` file (currently `1.5.0`), and the application icon lives at `src/resources/unityTools.ico`.
+You need Visual Studio 2022 or later (MSVC x64 with the C# compiler csc), Qt 6.12.1 (msvc2022_64) and CMake 3.21+; the IL2CPP plugins also need the .NET SDK. The release version is driven from the root `VERSION` file (currently `1.6.0`), and the application icon lives at `src/resources/unityTools.ico`.
 
 ```powershell
 cmake -S . -B build -A x64 `

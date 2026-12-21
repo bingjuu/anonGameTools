@@ -421,8 +421,8 @@ QString ImageTranslateTab::t(const char *zh, const char *en) const
 
 bool ImageTranslateTab::isUnityEngine() const
 {
-    const auto *desc = agt::detect::findEngineDescriptor(m_profile.kind);
-    return desc && QLatin1String(desc->imageScannerKey) == QLatin1String("unity");
+    const auto *desc = agt::detect::findEngineDescriptorForProfile(m_profile);
+    return desc && desc->usesManagedAssetImageScanner;
 }
 
 QString ImageTranslateTab::effectiveRootDir() const

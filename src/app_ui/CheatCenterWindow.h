@@ -46,9 +46,8 @@ public:
     void stepSpeed(int direction); // +1 上一档预设，-1 下一档，0 恢复 1×（Ctrl+Alt 热键）
     void syncSpeedDisplay(double multiplier); // 静默同步滑块与标签显示（不回发调速请求）
 
-    // 统一 4 阵营控制面板状态接口
-    enum class NativeLiveHookKind : uint8_t { None = 0, Rgss, Ue4ss, NativeText };
-    void setNativeLiveHookKind(NativeLiveHookKind kind);
+    // 统一控制面板状态接口
+    void setLiveHookBadge(const QString &zhBadge, const QString &enBadge);
     void updateUniversalPid(qint64 pid);
     void setUniversalTranslationState(bool enabled, bool active);
     void setUniversalBridgeConnected(bool connected);
@@ -57,7 +56,6 @@ public:
     void setMToolStatus(int fileCount, quint64 entryCount, quint64 recordedCount, bool recordingEnabled);
     void setGameDataSummary(const QString &summary);
     bool isUniversalSession() const { return m_universalMode; }
-    engine::RuntimeFamily activeRuntimeFamily() const { return m_activeProfile.family; }
     qint64 universalPid() const { return m_universalPid; }
 
 signals:
@@ -186,7 +184,8 @@ private:
     bool m_universalMode = false;
     bool m_universalTranslationSupported = false;
     bool m_universalBridgeConnected = false;
-    NativeLiveHookKind m_nativeLiveHookKind = NativeLiveHookKind::None;
+    QString m_liveHookBadgeZh;
+    QString m_liveHookBadgeEn;
     qint64 m_universalPid = 0;
     engine::EngineProfile m_activeProfile;
     QJsonObject m_capabilities;

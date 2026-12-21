@@ -20,32 +20,24 @@ void SessionOrchestrator::wireActiveBridgeSignals(agt::spi::IGameBridge *bridge)
 {
     if (!bridge) return;
     const quint64 gen = m_bridgeGen;
-    const QString key = bridge->bridgeKey();
+    m_activeBridgeWiredGen = gen;
+    const engine::BridgeFacets bridgeFacets = bridge->facets();
 
     connect(bridge, &agt::spi::IGameBridge::bridgeLog, this, [this, gen](const QString &msg) {
         if (m_isClosing || gen != m_bridgeGen) return;
         emit logMessage(msg.toHtmlEscaped());
     });
 
-    if (key == QLatin1String("web-cdp")) {
+    if (engine::hasFacet(bridgeFacets, engine::BridgeFacet::AgentRpc)) {
         connect(bridge, &agt::spi::IGameBridge::connectedChanged, this, [this, gen, bridge](bool connected) {
             if (m_isClosing || gen != m_bridgeGen || !connected) return;
-            m_webCdpSpeedFallbackNative = false;
+            m_speedFallbackNative = false;
             const QJsonObject raw = bridge->capabilities().raw;
-            const QString adapter = raw.value(QStringLiteral("adapter")).toString(QStringLiteral("generic-web"));
-            const QString hint = raw.value(QStringLiteral("engineHint")).toString();
-            const bool isNwjsPlugin = (bridge->transportTag() == QLatin1String(agt::spi::kTransportNwjsPlugin));
-            emit logMessage(
-                isNwjsPlugin
-                    ? t("NW.js 插件桥接已连接（免 CDP · 适配器: %1 · 引擎: %2）",
-                        "NW.js plugin bridge connected (zero-CDP · adapter: %1 · engine: %2)")
-                          .arg(adapter, hint.isEmpty() ? adapter : hint)
-                    : t("Web CDP 桥接已连接（适配器: %1 · 引擎: %2）",
-                        "Web CDP bridge connected (adapter: %1 · engine: %2)")
-                          .arg(adapter, hint.isEmpty() ? adapter : hint));
+            emit logMessage(t("游戏桥接已连接（%1 · 传输: %2）", "Game bridge connected (%1 · transport: %2)")
+                                .arg(bridge->bridgeKey(), bridge->transportTag()));
             emit bridgeBoundForAgent(bridge, raw);
-            if (m_activeProfile.family == engine::RuntimeFamily::WebCdp) {
-                emit universalBridgeConnectedChanged(true);
+            emit universalBridgeConnectedChanged(true);
+            if (engine::hasFacet(bridge->facets(), engine::BridgeFacet::LiveTranslation)) {
                 emit universalTranslationStateChanged(bridge->isTranslationEnabled(), true);
             }
         });
@@ -54,49 +46,27 @@ void SessionOrchestrator::wireActiveBridgeSignals(agt::spi::IGameBridge *bridge)
             m_activeNonUnityPid = newPid;
             emit nonUnityPidChanged(oldPid, newPid, true);
         });
-        connect(bridge, &agt::spi::IGameBridge::degraded, this, [this, gen](qint64 pid, const QString &reason) {
+        if (bridge->allowSpeedFallbackOnAttachFailure()) {
+            connect(bridge, &agt::spi::IGameBridge::degraded, this, [this, gen](qint64 pid, const QString &reason) {
+                if (m_isClosing || gen != m_bridgeGen) return;
+                if (!reason.isEmpty()) {
+                    emit logMessage(t("⚠ 游戏桥接连接失败：%1", "⚠ Game bridge attach failed: %1").arg(reason.toHtmlEscaped()));
+                }
+                activateNativeSpeedFallback(pid, m_activeProfile);
+            });
+        }
+        return;
+    }
+
+    if (engine::hasFacet(bridgeFacets, engine::BridgeFacet::LiveTranslation)) {
+        connect(bridge, &agt::spi::IGameBridge::hooksReadyChanged, this, [this, gen, bridge](qint64 pid, bool ready) {
             if (m_isClosing || gen != m_bridgeGen) return;
-            if (!reason.isEmpty()) {
-                emit logMessage(t("⚠ Web CDP 桥接连接失败：%1", "⚠ Web CDP bridge attach failed: %1").arg(reason.toHtmlEscaped()));
+            if (pid > 0 && m_activeNonUnityPid > 0 && pid != m_activeNonUnityPid) return;
+            const auto badge = ready ? bridge->liveReadyBadge() : QPair<QString, QString>{};
+            if (ready && !badge.first.isEmpty()) {
+                emit logMessage(QStringLiteral("✅ ") + (m_lang == 1 ? badge.first : badge.second));
             }
-            activateWebCdpNativeSpeedFallback(pid, m_activeProfile);
-        });
-    } else if (key == QLatin1String("renpy")) {
-        connect(bridge, &agt::spi::IGameBridge::connectedChanged, this, [this, gen, bridge](bool connected) {
-            if (m_isClosing || gen != m_bridgeGen || !connected) return;
-            const QJsonObject raw = bridge->capabilities().raw;
-            const QString pyVer = raw.value(QStringLiteral("pythonVersion")).toString(QStringLiteral("?"));
-            emit logMessage(t("Ren'Py 桥接已连接（Python %1）", "Ren'Py bridge connected (Python %1)").arg(pyVer));
-            emit bridgeBoundForAgent(bridge, raw);
-            if (m_activeProfile.family == engine::RuntimeFamily::RenPy) {
-                emit universalBridgeConnectedChanged(true);
-                emit universalTranslationStateChanged(bridge->isTranslationEnabled(), true);
-            }
-        });
-    } else if (key == QLatin1String("rgss")) {
-        connect(bridge, &agt::spi::IGameBridge::hooksReadyChanged, this, [this, gen](qint64 pid, bool ready) {
-            if (m_isClosing || gen != m_bridgeGen) return;
-            if (pid != m_activeNonUnityPid || m_activeProfile.kind != engine::EngineKind::RpgMakerRuby) return;
-            if (ready) {
-                emit logMessage(t("✅ RGSS 实时翻译钩子已就绪（主线程安全点挂载完成，稳态 0ns 额外开销）",
-                                  "✅ RGSS live translation hook ready (main-thread one-shot bootstrap complete, 0ns steady-state overhead)"));
-            }
-            emit nativeLiveHookKindChanged(ready ? QStringLiteral("rgss") : QString());
-            emit universalBridgeConnectedChanged(ready);
-        });
-    } else if (key == QLatin1String("native-text")) {
-        connect(bridge, &agt::spi::IGameBridge::hooksReadyChanged, this, [this, gen](qint64 pid, bool ready) {
-            if (m_isClosing || gen != m_bridgeGen) return;
-            if (pid != m_activeNonUnityPid
-                || m_activeProfile.family != engine::RuntimeFamily::NativeMemory
-                || m_activeProfile.kind == engine::EngineKind::RpgMakerRuby) {
-                return;
-            }
-            if (ready) {
-                emit logMessage(t("✅ 原位文本翻译钩子已就绪（GDI / DirectWrite 原位替换，零外挂浮窗）",
-                                  "✅ In-place text translation hook ready (GDI / DirectWrite in-place substitution, zero floating window)"));
-            }
-            emit nativeLiveHookKindChanged(ready ? QStringLiteral("native-text") : QString());
+            emit liveHookBadgeChanged(badge.first, badge.second);
             emit universalBridgeConnectedChanged(ready);
         });
     }
@@ -107,6 +77,7 @@ bool SessionOrchestrator::attachExistingBridgeForSession(const QString &bridgeKe
                                                          QString *errorOut)
 {
     cleanupActiveNonUnitySession();
+    ensureMemoryOopBridge();
     auto bridge = agt::spi::BridgeRegistry::instance().create(bridgeKey, this);
     if (!bridge) {
         if (errorOut) *errorOut = QStringLiteral("Unknown bridge key: %1").arg(bridgeKey);
@@ -130,11 +101,11 @@ bool SessionOrchestrator::attachExistingBridgeForSession(const QString &bridgeKe
     if (!params.translationToken.isEmpty()) {
         m_activeTranslationToken = params.translationToken;
     }
-    if (bridgeKey == QLatin1String("ue4ss")) {
+    if (bridge->reportsConfigUpdateFailure()) {
         m_nativeTranslationDesired = params.translationEnabled;
     }
     m_activeBridge = std::move(bridge);
-    if (bridgeKey == QLatin1String("web-cdp") || bridgeKey == QLatin1String("renpy")) {
+    if (engine::hasFacet(m_activeBridge->facets(), engine::BridgeFacet::AgentRpc)) {
         emit bridgeBoundForAgent(m_activeBridge.get(), m_activeBridge->capabilities().raw);
     }
     return true;
@@ -149,6 +120,7 @@ bool SessionOrchestrator::launchNonUnity(const engine::EngineProfile &profile,
 {
     if (pidOut) *pidOut = 0;
     cleanupActiveNonUnitySession();
+    ensureMemoryOopBridge();
 
     const AppConfig uiCfg = currentConfig();
     const bool muteAudio = (qEnvironmentVariable("ANONGAMETOOLS_MUTE_AUDIO") == QLatin1String("1"));
@@ -163,10 +135,10 @@ bool SessionOrchestrator::launchNonUnity(const engine::EngineProfile &profile,
                                          ? currentTranslationToken()
                                          : (QUuid::createUuid().toString(QUuid::WithoutBraces)
                                             + QUuid::createUuid().toString(QUuid::WithoutBraces));
-    const auto *desc = agt::detect::findEngineDescriptor(profile.kind);
-    const QString bridgeKey = (desc && desc->bridgeKey) ? QString::fromLatin1(desc->bridgeKey) : QString();
+    const auto *desc = agt::detect::findEngineDescriptorForProfile(profile);
+    const QString bridgeKey = (desc && desc->bridgeKey) ? QString::fromUtf8(desc->bridgeKey) : QString();
 
-    if (profile.family == engine::RuntimeFamily::WebCdp || profile.family == engine::RuntimeFamily::RenPy) {
+    if (desc && desc->launchMode == agt::detect::EngineLaunchMode::BridgeManaged) {
         auto bridge = agt::spi::BridgeRegistry::instance().create(bridgeKey, this);
         if (!bridge) {
             if (errZh) *errZh = QStringLiteral("未注册桥接工厂：%1").arg(bridgeKey);
@@ -189,7 +161,8 @@ bool SessionOrchestrator::launchNonUnity(const engine::EngineProfile &profile,
         lp.demosaicEnabled = demosaicEnabled;
         lp.muteAudio = muteAudio;
 
-        const agt::spi::BridgeLaunchResult res = bridge->launchAndAttach(lp);
+        const auto customLaunch = agt::spi::BridgeRegistry::instance().launchHook(bridgeKey);
+        const agt::spi::BridgeLaunchResult res = customLaunch ? customLaunch(*bridge, lp) : bridge->launchAndAttach(lp);
         if (!res.ok) {
             if (errZh) *errZh = res.errorZh;
             if (errEn) *errEn = res.errorEn;
@@ -204,10 +177,10 @@ bool SessionOrchestrator::launchNonUnity(const engine::EngineProfile &profile,
 
     const bool effectiveTranslation = translationEnabled && uiCfg.translation_enabled;
 
-    // Unreal pre-launch cooperative UE4SS Lua mounting (strictly non-destructive)
-    if (profile.kind == engine::EngineKind::Unreal && !profile.hasAntiCheat) {
-        auto ueBridge = agt::spi::BridgeRegistry::instance().create(QStringLiteral("ue4ss"), this);
-        if (ueBridge) {
+    // Optional pre-launch cooperative bridge mount (e.g. UE4SS Lua mod)
+    if (desc && desc->supportsPreLaunchAttach && !bridgeKey.isEmpty() && !profile.hasAntiCheat) {
+        auto preBridge = agt::spi::BridgeRegistry::instance().create(bridgeKey, this);
+        if (preBridge) {
             agt::spi::BridgeAttachParams ap;
             ap.profile = profile;
             ap.config = uiCfg;
@@ -216,17 +189,17 @@ bool SessionOrchestrator::launchNonUnity(const engine::EngineProfile &profile,
             ap.serverPort = static_cast<quint16>(uiCfg.port);
             ap.translationEnabled = effectiveTranslation;
             ap.hasAntiCheat = profile.hasAntiCheat;
-            QString ueErr;
-            if (ueBridge->attachSync(ap, &ueErr)) {
-                m_activeBridge = std::move(ueBridge);
+            QString preErr;
+            if (preBridge->attachSync(ap, &preErr)) {
+                m_activeBridge = std::move(preBridge);
                 m_activeSessionId = sessionId;
                 m_activeTranslationToken = translationToken;
-                emit logMessage(t("✅ 已非侵入挂载 UE4SS 协作翻译 Mod（保留原有 UE4SS 与去码 Mod）",
-                                  "✅ Cooperatively mounted UE4SS translation mod (existing UE4SS & user mods preserved)"));
-            } else if (!ueErr.isEmpty() && !ueErr.contains(QLatin1String("No existing UE4SS installation"), Qt::CaseInsensitive)) {
-                emit logMessage(t("⚠ UE4SS 协作翻译挂载失败（将回退原位文本钩子）：%1",
-                                  "⚠ UE4SS cooperative mount failed (falling back to in-place text hook): %1")
-                                    .arg(ueErr.toHtmlEscaped()));
+                emit logMessage(t("✅ 已非侵入挂载协作翻译桥接（%1）",
+                                  "✅ Cooperatively mounted translation bridge (%1)").arg(bridgeKey));
+            } else if (!preErr.isEmpty() && !preBridge->lastAttachSkippedOptional()) {
+                emit logMessage(t("⚠ 协作翻译桥接挂载失败（将回退默认钩子）：%1",
+                                  "⚠ Cooperative bridge mount failed (falling back to default hook): %1")
+                                    .arg(preErr.toHtmlEscaped()));
             }
         }
     }
@@ -247,55 +220,29 @@ bool SessionOrchestrator::launchNonUnity(const engine::EngineProfile &profile,
         return false;
     }
     if (pidOut) *pidOut = pid;
-    if (pid > 0 && profile.family == engine::RuntimeFamily::NativeMemory) {
+    if (pid > 0 && desc && desc->usesNativeMemoryConsoleMode) {
         m_activeProfile = profile;
         m_activeNonUnityPid = pid;
         m_activeSessionId = sessionId;
         m_activeTranslationToken = translationToken;
-        if (m_activeBridge && m_activeBridge->bridgeKey() == QLatin1String("ue4ss")) {
+        if (isPreLaunchLiveBridgeMounted()) {
             m_activeBridge->redirectPid(pid);
         }
     }
 
-    if (profile.kind == engine::EngineKind::RpgMakerRuby && pid > 0) {
-        if (!profile.hasAntiCheat && effectiveTranslation) {
-            auto rgss = agt::spi::BridgeRegistry::instance().create(QStringLiteral("rgss"), this);
-            if (rgss) {
-                wireActiveBridgeSignals(rgss.get());
-                agt::spi::BridgeAttachParams ap;
-                ap.session.pid = pid;
-                ap.session.sessionId = sessionId;
-                ap.profile = profile;
-                ap.config = uiCfg;
-                ap.serverPort = static_cast<quint16>(uiCfg.port);
-                ap.translationToken = translationToken;
-                ap.translationEnabled = true;
-                ap.hasAntiCheat = profile.hasAntiCheat;
-                m_activeBridge = std::move(rgss);
-                QPointer<SessionOrchestrator> self(this);
-                m_activeBridge->attachExisting(ap, [self](bool ok, const QString &rgssErr) {
-                    if (!self || self->m_isClosing) return;
-                    if (!ok) {
-                        emit self->logMessage(self->t("⚠ RGSS 实时翻译钩子挂载失败：%1",
-                                                      "⚠ RGSS live translation hook attach failed: %1")
-                                                  .arg(rgssErr.toHtmlEscaped()));
-                    }
-                    emit self->activeBridgeAttachFinished();
-                });
-            }
-        }
-    } else if (profile.family == engine::RuntimeFamily::NativeMemory && pid > 0) {
+    if (desc && desc->usesNativeMemoryConsoleMode && pid > 0) {
         m_nativeTranslationDesired = !profile.hasAntiCheat && effectiveTranslation;
-        if (profile.kind == engine::EngineKind::Unreal) {
+        const QString postBridgeKey = lazyTranslationBridgeKeyForProfile(profile);
+        if (desc->supportsShippingPidRedirect) {
             const bool isShippingExe = isUnrealShippingExePath(profile.targetPath);
             if (!isShippingExe) {
-                startUnrealShippingPidPolling(profile, pid, sessionId, translationToken,
-                                              !isUe4ssMounted() && m_nativeTranslationDesired);
-            } else if (!isUe4ssMounted() && m_nativeTranslationDesired) {
-                attachNativeTextAndSync(pid, sessionId, translationToken, true, profile.hasAntiCheat);
+                startShippingPidPolling(profile, pid, sessionId, translationToken,
+                                        !isPreLaunchLiveBridgeMounted() && m_nativeTranslationDesired);
+            } else if (!isPreLaunchLiveBridgeMounted() && m_nativeTranslationDesired && !postBridgeKey.isEmpty()) {
+                attachLazyTranslationBridge(postBridgeKey, pid, sessionId, translationToken, true, profile.hasAntiCheat);
             }
-        } else if (m_nativeTranslationDesired) {
-            attachNativeTextAndSync(pid, sessionId, translationToken, true, profile.hasAntiCheat);
+        } else if (m_nativeTranslationDesired && !postBridgeKey.isEmpty()) {
+            attachLazyTranslationBridge(postBridgeKey, pid, sessionId, translationToken, true, profile.hasAntiCheat);
         }
     }
     return true;
@@ -432,6 +379,11 @@ void SessionOrchestrator::applyUniversalTranslation(bool enabled)
         applyUniversalTranslationImpl(false);
         return;
     }
+    if (m_activeProfile.hasAntiCheat) {
+        cancelPendingLocalModelEnable();
+        applyUniversalTranslationImpl(true);
+        return;
+    }
 
     const AppConfig cfg = currentConfig();
     const bool needsLocalWait =
@@ -441,22 +393,22 @@ void SessionOrchestrator::applyUniversalTranslation(bool enabled)
         emit universalTranslationStateChanged(true, false);
     }
 
-    const auto expectedFamily = m_activeProfile.family;
+    const QString expectedKindId = m_activeProfile.kindId;
     const QString expectedGameDir = m_activeProfile.gameDir;
     const QString expectedSid = currentSessionId();
     ensureLocalModelReadyForTranslation(
-        [self = QPointer<SessionOrchestrator>(this), expectedFamily, expectedGameDir, expectedSid]() {
+        [self = QPointer<SessionOrchestrator>(this), expectedKindId, expectedGameDir, expectedSid]() {
             if (!self || self->m_isClosing) return;
-            if (self->m_activeProfile.family != expectedFamily
+            if (self->m_activeProfile.kindId != expectedKindId
                 || self->m_activeProfile.gameDir != expectedGameDir
                 || (!expectedSid.isEmpty() && self->currentSessionId() != expectedSid)) {
                 return;
             }
             self->applyUniversalTranslationImpl(true);
         },
-        [self = QPointer<SessionOrchestrator>(this), expectedFamily, expectedGameDir, expectedSid](const QString &reason) {
+        [self = QPointer<SessionOrchestrator>(this), expectedKindId, expectedGameDir, expectedSid](const QString &reason) {
             if (!self || self->m_isClosing) return;
-            if (self->m_activeProfile.family != expectedFamily
+            if (self->m_activeProfile.kindId != expectedKindId
                 || self->m_activeProfile.gameDir != expectedGameDir
                 || (!expectedSid.isEmpty() && self->currentSessionId() != expectedSid)) {
                 return;
@@ -471,31 +423,28 @@ void SessionOrchestrator::applyUniversalTranslation(bool enabled)
 
 void SessionOrchestrator::applyUniversalTranslationImpl(bool enabled)
 {
-    const auto family = m_activeProfile.family;
+    const auto *desc = agt::detect::findEngineDescriptorForProfile(m_activeProfile);
     const QString sid = currentSessionId();
-
-    if (family == engine::RuntimeFamily::WebCdp) {
-        if (m_sessions && !sid.isEmpty()) {
-            m_sessions->translationPreferenceChanged(enabled, sid);
-            if (enabled && !m_sessions->hasEnabledOwner()) return;
-        }
-        const bool conn = isBridgeConnected(QStringLiteral("web-cdp"));
-        if (conn) {
-            m_activeBridge->setTranslationEnabled(enabled);
-        }
-        emit universalTranslationStateChanged(enabled, enabled && conn);
-        if (!enabled && m_sessions && !sid.isEmpty()) {
-            m_sessions->translationOffConfirmed(sid);
-        }
+    if (enabled && m_activeProfile.hasAntiCheat) {
+        m_nativeTranslationDesired = false;
+        emit universalTranslationStateChanged(false, false);
         return;
     }
 
-    if (family == engine::RuntimeFamily::RenPy) {
+    // 1. Bridge-managed live translation (AgentRpc + LiveTranslation, e.g. WebCdp, RenPy, or live external AgentRpc+LiveTranslation)
+    const bool hasAgentRpcLiveTx = m_activeBridge
+        && engine::hasFacet(m_activeBridge->facets(), engine::BridgeFacet::AgentRpc)
+        && engine::hasFacet(m_activeBridge->facets(), engine::BridgeFacet::LiveTranslation);
+    const bool isAgentRpcLiveTx = enabled
+        ? (isActiveBridgeLiveForTranslation() && engine::hasFacet(m_activeBridge->facets(), engine::BridgeFacet::AgentRpc))
+        : hasAgentRpcLiveTx;
+    if ((desc && desc->launchMode == agt::detect::EngineLaunchMode::BridgeManaged) || isAgentRpcLiveTx) {
         if (m_sessions && !sid.isEmpty()) {
             m_sessions->translationPreferenceChanged(enabled, sid);
             if (enabled && !m_sessions->hasEnabledOwner()) return;
         }
-        const bool conn = isBridgeConnected(QStringLiteral("renpy"));
+        const bool conn = m_activeBridge && m_activeBridge->isConnected()
+            && engine::hasFacet(m_activeBridge->facets(), engine::BridgeFacet::LiveTranslation);
         if (conn) {
             QPointer<SessionOrchestrator> self(this);
             m_activeBridge->setTranslationEnabled(enabled, nullptr, [self, enabled, sid](bool, const QString &) {
@@ -509,126 +458,70 @@ void SessionOrchestrator::applyUniversalTranslationImpl(bool enabled)
         return;
     }
 
-    if (m_activeProfile.kind == engine::EngineKind::RpgMakerRuby) {
-        if (m_sessions && !sid.isEmpty()) {
-            m_sessions->translationPreferenceChanged(enabled, sid);
-            if (enabled && !m_sessions->hasEnabledOwner()) return;
-        }
-        if (enabled) {
-            const qint64 pid = currentEffectivePid();
-            const bool alreadyAttached = m_activeBridge
-                && m_activeBridge->bridgeKey() == QLatin1String("rgss")
-                && m_activeBridge->isAttached(pid);
-            if (pid > 0 && !alreadyAttached) {
-                auto rgss = agt::spi::BridgeRegistry::instance().create(QStringLiteral("rgss"), this);
-                if (rgss) {
-                    ++m_bridgeGen;
-                    wireActiveBridgeSignals(rgss.get());
-                    m_activeBridge = std::move(rgss);
-                    const AppConfig uiCfg = currentConfig();
-                    agt::spi::BridgeAttachParams ap;
-                    ap.session.pid = pid;
-                    ap.session.sessionId = sid;
-                    ap.profile = m_activeProfile;
-                    ap.config = uiCfg;
-                    ap.serverPort = static_cast<quint16>(uiCfg.port);
-                    ap.translationToken = currentTranslationToken();
-                    ap.translationEnabled = true;
-                    ap.hasAntiCheat = m_activeProfile.hasAntiCheat;
-                    QPointer<SessionOrchestrator> self(this);
-                    m_activeBridge->attachExisting(ap, [self, sid](bool ok, const QString &err) {
-                        if (!self || self->m_isClosing) return;
-                        if (!ok) {
-                            emit self->logMessage(self->t("⚠ RGSS 实时翻译钩子挂载失败：%1",
-                                                          "⚠ RGSS live translation hook attach failed: %1")
-                                                      .arg(err.toHtmlEscaped()));
-                            emit self->toastRequested(err, true);
-                            emit self->universalTranslationStateChanged(false, false);
-                            if (self->m_sessions && !sid.isEmpty()) {
-                                self->m_sessions->translationPreferenceChanged(false, sid);
-                                self->m_sessions->translationOffConfirmed(sid);
-                            }
-                            emit self->activeBridgeAttachFinished();
-                            return;
-                        }
-                        emit self->universalTranslationStateChanged(true, self->isRgssHooksReady());
-                        emit self->activeBridgeAttachFinished();
-                    });
-                }
-            } else if (m_activeBridge && m_activeBridge->bridgeKey() == QLatin1String("rgss")) {
-                m_activeBridge->setTranslationEnabled(true);
-                emit universalTranslationStateChanged(true, m_activeBridge->isHooksReady());
-            }
-        } else {
-            if (m_activeBridge && m_activeBridge->bridgeKey() == QLatin1String("rgss")) {
-                m_activeBridge->setTranslationEnabled(false);
-            }
-            if (m_sessions && !sid.isEmpty()) {
-                m_sessions->translationOffConfirmed(sid);
-            }
-        }
-        return;
-    }
+    if (!desc || !desc->usesNativeMemoryConsoleMode) return;
 
-    if (family == engine::RuntimeFamily::NativeMemory) {
-        if (m_activeProfile.kind == engine::EngineKind::Unreal && isUe4ssMounted()) {
-            const bool prevEnabled = m_activeBridge->isTranslationEnabled();
-            QString err;
-            if (!m_activeBridge->setTranslationEnabled(enabled, &err)) {
-                emit logMessage(t("⚠ UE4SS 实时翻译开关切换失败：%1",
-                                  "⚠ UE4SS live translation toggle failed: %1")
-                                    .arg(err.toHtmlEscaped()));
-                emit toastRequested(err, true);
-                m_nativeTranslationDesired = prevEnabled;
-                emit nativeLiveHookKindChanged(QStringLiteral("ue4ss"));
-                emit universalBridgeConnectedChanged(true);
-                emit universalTranslationStateChanged(prevEnabled, prevEnabled);
-                return;
-            }
-            m_nativeTranslationDesired = enabled;
-            if (m_sessions && !sid.isEmpty()) {
-                m_sessions->translationPreferenceChanged(enabled, sid);
-                if (!enabled) {
-                    m_sessions->translationOffConfirmed(sid);
-                } else if (!m_activeBridge->isTranslationEnabled()) {
-                    return; // translationStartFailed fired synchronously and reverted UE4SS
-                }
-            }
-            emit nativeLiveHookKindChanged(QStringLiteral("ue4ss"));
+    // 2. Cooperative pre-launched config-file live bridge (e.g. UE4SS)
+    if (isPreLaunchLiveBridgeMounted()) {
+        const bool prevEnabled = m_activeBridge->isTranslationEnabled();
+        const auto badge = m_activeBridge->liveReadyBadge();
+        QString err;
+        if (!m_activeBridge->setTranslationEnabled(enabled, &err)) {
+            emit logMessage(t("⚠ 实时翻译开关切换失败：%1", "⚠ Live translation toggle failed: %1").arg(err.toHtmlEscaped()));
+            emit toastRequested(err, true);
+            m_nativeTranslationDesired = prevEnabled;
+            emit liveHookBadgeChanged(badge.first, badge.second);
             emit universalBridgeConnectedChanged(true);
-            emit universalTranslationStateChanged(enabled, true);
+            emit universalTranslationStateChanged(prevEnabled, prevEnabled);
             return;
         }
-
         m_nativeTranslationDesired = enabled;
         if (m_sessions && !sid.isEmpty()) {
             m_sessions->translationPreferenceChanged(enabled, sid);
-            if (enabled && !m_sessions->hasEnabledOwner()) return;
-        }
-        if (enabled) {
-            const qint64 pid = resolveEffectiveNativePid();
-            const bool alreadyAttached = m_activeBridge
-                && m_activeBridge->bridgeKey() == QLatin1String("native-text")
-                && pid > 0
-                && m_activeBridge->isAttached(pid);
-            if (alreadyAttached) {
-                m_activeBridge->setTranslationEnabled(true);
-                const bool ready = m_activeBridge->isHooksReady();
-                emit nativeLiveHookKindChanged(ready ? QStringLiteral("native-text") : QString());
-                emit universalBridgeConnectedChanged(ready);
-                emit universalTranslationStateChanged(true, ready);
-            } else {
-                attachNativeTextAndSync(pid, sid, currentTranslationToken(), true, m_activeProfile.hasAntiCheat, true);
-            }
-        } else {
-            if (m_activeBridge && m_activeBridge->bridgeKey() == QLatin1String("native-text")) {
-                m_activeBridge->setTranslationEnabled(false);
-            }
-            if (m_sessions && !sid.isEmpty()) {
+            if (!enabled) {
                 m_sessions->translationOffConfirmed(sid);
+            } else if (!m_activeBridge->isTranslationEnabled()) {
+                return;
             }
-            emit universalTranslationStateChanged(false, false);
         }
+        emit liveHookBadgeChanged(badge.first, badge.second);
+        emit universalBridgeConnectedChanged(true);
+        emit universalTranslationStateChanged(enabled, true);
+        return;
+    }
+
+    // 3. Lazy-attach native hook live translation (e.g. RGSS, NativeText)
+    m_nativeTranslationDesired = enabled;
+    if (m_sessions && !sid.isEmpty()) {
+        m_sessions->translationPreferenceChanged(enabled, sid);
+        if (enabled && !m_sessions->hasEnabledOwner()) return;
+    }
+    const QString lazyKey = lazyTranslationBridgeKeyForProfile(m_activeProfile);
+    if (enabled) {
+        const qint64 pid = desc->supportsShippingPidRedirect ? resolveEffectiveNativePid() : currentEffectivePid();
+        const bool alreadyAttached = m_activeBridge && m_activeBridge->bridgeKey() == lazyKey
+            && pid > 0 && m_activeBridge->isAttached(pid);
+        if (alreadyAttached) {
+            if (m_activeBridgeWiredGen != m_bridgeGen) {
+                disconnect(m_activeBridge.get(), nullptr, this, nullptr);
+                wireActiveBridgeSignals(m_activeBridge.get());
+            }
+            m_activeBridge->setTranslationEnabled(true);
+            const bool ready = m_activeBridge->isHooksReady();
+            const auto badge = ready ? m_activeBridge->liveReadyBadge() : QPair<QString, QString>{};
+            emit liveHookBadgeChanged(badge.first, badge.second);
+            emit universalBridgeConnectedChanged(ready);
+            emit universalTranslationStateChanged(true, ready);
+        } else {
+            attachLazyTranslationBridge(lazyKey, pid, sid, currentTranslationToken(), true, m_activeProfile.hasAntiCheat, true);
+        }
+    } else {
+        if (m_activeBridge && m_activeBridge->bridgeKey() == lazyKey) {
+            m_activeBridge->setTranslationEnabled(false);
+        }
+        if (m_sessions && !sid.isEmpty()) {
+            m_sessions->translationOffConfirmed(sid);
+        }
+        emit universalTranslationStateChanged(false, false);
     }
 }
 
@@ -649,17 +542,16 @@ bool SessionOrchestrator::handleTranslationStartFailed(const QString &sessionId)
     return true;
 }
 
-void SessionOrchestrator::rollbackFailedNativeTranslation(const QString &sid,
-                                                          const QString &reason,
-                                                          bool showUiToast)
+void SessionOrchestrator::rollbackFailedLazyTranslation(const QString &sid,
+                                                        const QString &reason,
+                                                        bool showUiToast)
 {
     m_nativeTranslationDesired = false;
     if (!reason.isEmpty()) {
-        emit logMessage(t("⚠ 原位文本钩子挂载失败：%1",
-                          "⚠ In-place text hook attach failed: %1").arg(reason.toHtmlEscaped()));
+        emit logMessage(t("⚠ 实时翻译钩子挂载失败：%1", "⚠ Live translation hook attach failed: %1").arg(reason.toHtmlEscaped()));
         if (showUiToast) emit toastRequested(reason, true);
     }
-    emit nativeLiveHookKindChanged(QString());
+    emit liveHookBadgeChanged(QString(), QString());
     emit universalBridgeConnectedChanged(false);
     emit universalTranslationStateChanged(false, false);
     if (m_sessions && !sid.isEmpty()) {
@@ -668,34 +560,42 @@ void SessionOrchestrator::rollbackFailedNativeTranslation(const QString &sid,
     }
 }
 
-void SessionOrchestrator::attachNativeTextAndSync(qint64 pid,
-                                                  const QString &sid,
-                                                  const QString &translationToken,
-                                                  bool initiallyEnabled,
-                                                  bool hasAntiCheat,
-                                                  bool showUiToast,
-                                                  std::function<void(bool ok)> onDone)
+void SessionOrchestrator::attachLazyTranslationBridge(const QString &bridgeKey,
+                                                      qint64 pid,
+                                                      const QString &sid,
+                                                      const QString &translationToken,
+                                                      bool initiallyEnabled,
+                                                      bool hasAntiCheat,
+                                                      bool showUiToast,
+                                                      std::function<void(bool ok)> onDone)
 {
-    if (pid <= 0) {
-        rollbackFailedNativeTranslation(
+    if (pid <= 0 || bridgeKey.isEmpty()) {
+        rollbackFailedLazyTranslation(
             sid,
-            t("原生游戏进程未就绪，无法挂载原位文本钩子",
-              "Native game process is not running; cannot attach in-place text hook"),
+            t("原生游戏进程未就绪，无法挂载实时翻译钩子", "Native game process is not running; cannot attach live translation hook"),
             showUiToast);
         if (onDone) onDone(false);
         return;
     }
-    if (!m_activeBridge || m_activeBridge->bridgeKey() != QLatin1String("native-text")) {
-        auto nt = agt::spi::BridgeRegistry::instance().create(QStringLiteral("native-text"), this);
-        if (!nt) {
-            rollbackFailedNativeTranslation(sid, QStringLiteral("native-text bridge unavailable"), showUiToast);
+    if (!m_activeBridge || m_activeBridge->bridgeKey() != bridgeKey) {
+        auto next = agt::spi::BridgeRegistry::instance().create(bridgeKey, this);
+        if (!next) {
+            rollbackFailedLazyTranslation(sid, QStringLiteral("%1 bridge unavailable").arg(bridgeKey), showUiToast);
             if (onDone) onDone(false);
             return;
         }
         ++m_bridgeGen;
-        wireActiveBridgeSignals(nt.get());
-        m_activeBridge = std::move(nt);
+        if (m_activeBridge) {
+            if (m_activeBridge->prefersAsyncDetach()) m_activeBridge->detachAsync(0);
+            else m_activeBridge->detach(0);
+        }
+        wireActiveBridgeSignals(next.get());
+        m_activeBridge = std::move(next);
+    } else if (m_activeBridgeWiredGen != m_bridgeGen) {
+        disconnect(m_activeBridge.get(), nullptr, this, nullptr);
+        wireActiveBridgeSignals(m_activeBridge.get());
     }
+    const quint64 gen = m_bridgeGen;
     const AppConfig uiCfg = currentConfig();
     agt::spi::BridgeAttachParams ap;
     ap.session.pid = pid;
@@ -708,30 +608,33 @@ void SessionOrchestrator::attachNativeTextAndSync(qint64 pid,
     ap.hasAntiCheat = hasAntiCheat;
 
     QPointer<SessionOrchestrator> self(this);
-    m_activeBridge->attachExisting(
-        ap,
-        [self, sid, initiallyEnabled, showUiToast, onDone = std::move(onDone)](bool ok, const QString &ntErr) {
-            if (!self || self->m_isClosing) return;
-            if (!ok) {
-                self->rollbackFailedNativeTranslation(sid, ntErr, showUiToast);
-                if (onDone) onDone(false);
-                emit self->activeBridgeAttachFinished();
-                return;
-            }
-            if (!sid.isEmpty()) self->m_activeSessionId = sid;
-            const bool ready = self->isNativeTextHooksReady();
-            emit self->nativeLiveHookKindChanged(ready ? QStringLiteral("native-text") : QString());
-            emit self->universalBridgeConnectedChanged(ready);
-            emit self->universalTranslationStateChanged(initiallyEnabled, ready);
-            if (onDone) onDone(true);
+    auto attachCb = [self, gen, sid, initiallyEnabled, showUiToast, onDone = std::move(onDone)](bool ok, const QString &err) {
+        if (!self || self->m_isClosing || gen != self->m_bridgeGen) return;
+        if (!ok) {
+            self->rollbackFailedLazyTranslation(sid, err, showUiToast);
+            if (onDone) onDone(false);
             emit self->activeBridgeAttachFinished();
-        });
+            return;
+        }
+        if (!sid.isEmpty()) self->m_activeSessionId = sid;
+        const bool ready = self->m_activeBridge && self->m_activeBridge->isHooksReady();
+        const auto badge = (ready && self->m_activeBridge) ? self->m_activeBridge->liveReadyBadge() : QPair<QString, QString>{};
+        emit self->liveHookBadgeChanged(badge.first, badge.second);
+        emit self->universalBridgeConnectedChanged(ready);
+        emit self->universalTranslationStateChanged(initiallyEnabled, ready);
+        if (onDone) onDone(true);
+        emit self->activeBridgeAttachFinished();
+    };
+    const auto customAttach = agt::spi::BridgeRegistry::instance().attachHook(bridgeKey);
+    if (customAttach) customAttach(*m_activeBridge, ap, std::move(attachCb));
+    else m_activeBridge->attachExisting(ap, std::move(attachCb));
 }
 
 qint64 SessionOrchestrator::resolveEffectiveNativePid()
 {
     qint64 pid = currentEffectivePid();
-    if (pid > 0 && m_activeProfile.kind == engine::EngineKind::Unreal && m_pidResolver) {
+    const auto *desc = agt::detect::findEngineDescriptorForProfile(m_activeProfile);
+    if (pid > 0 && desc && desc->supportsShippingPidRedirect && m_pidResolver) {
         const qint64 resolved = m_pidResolver(pid, m_activeProfile.targetPath);
         if (resolved > 0 && resolved != pid) {
             applyResolvedUnrealPid(resolved, m_activeProfile);
@@ -747,8 +650,8 @@ void SessionOrchestrator::applyResolvedUnrealPid(qint64 resolvedPid, const engin
     const qint64 oldPid = m_activeNonUnityPid;
     m_activeNonUnityPid = resolvedPid;
     emit nonUnityPidChanged(oldPid, resolvedPid, false);
-    emit logMessage(t("🎯 已自动锁定 Unreal 真实游戏主进程（pid %1 → %2）",
-                      "🎯 Redirected Unreal root bootstrapper to Shipping process (pid %1 -> %2)")
+    emit logMessage(t("🎯 已自动锁定真实游戏主进程（pid %1 → %2）",
+                      "🎯 Redirected bootstrapper to target game process (pid %1 -> %2)")
                         .arg(oldPid)
                         .arg(resolvedPid));
 
@@ -756,42 +659,45 @@ void SessionOrchestrator::applyResolvedUnrealPid(qint64 resolvedPid, const engin
         m_fallbackSpeedBridge->redirectPid(resolvedPid);
     }
 
-    if (isUe4ssMounted()) {
+    if (isPreLaunchLiveBridgeMounted()) {
         m_activeBridge->redirectPid(resolvedPid);
         return;
     }
 
-    const bool hasNt = m_activeBridge && m_activeBridge->bridgeKey() == QLatin1String("native-text");
-    const bool wasAttachedOld = hasNt && oldPid > 0 && m_activeBridge->isAttached(oldPid);
+    const QString fallbackKey = lazyTranslationBridgeKeyForProfile(profile);
+    const bool hasLazy = m_activeBridge && m_activeBridge->bridgeKey() == fallbackKey;
+    const bool wasAttachedOld = hasLazy && oldPid > 0 && m_activeBridge->isAttached(oldPid);
     const bool wasEnabledOld = wasAttachedOld && m_activeBridge->isTranslationEnabled();
     if (wasAttachedOld) {
         m_activeBridge->detachAsync(oldPid);
     }
-    if (!profile.hasAntiCheat && (wasAttachedOld || m_nativeTranslationDesired)
-        && !(hasNt && m_activeBridge->isAttached(resolvedPid))) {
-        attachNativeTextAndSync(resolvedPid,
-                                currentSessionId(),
-                                currentTranslationToken(),
-                                wasEnabledOld || m_nativeTranslationDesired,
-                                profile.hasAntiCheat);
+    if (!profile.hasAntiCheat && !fallbackKey.isEmpty() && (wasAttachedOld || m_nativeTranslationDesired)
+        && !(hasLazy && m_activeBridge->isAttached(resolvedPid))) {
+        attachLazyTranslationBridge(fallbackKey,
+                                    resolvedPid,
+                                    currentSessionId(),
+                                    currentTranslationToken(),
+                                    wasEnabledOld || m_nativeTranslationDesired,
+                                    profile.hasAntiCheat);
     }
 }
 
-void SessionOrchestrator::startUnrealShippingPidPolling(const engine::EngineProfile &profile,
-                                                        qint64 rootPid,
-                                                        const QString &sessionId,
-                                                        const QString &translationToken,
-                                                        bool attachNativeTextIfNoUe4ss)
+void SessionOrchestrator::startShippingPidPolling(const engine::EngineProfile &profile,
+                                                  qint64 rootPid,
+                                                  const QString &sessionId,
+                                                  const QString &translationToken,
+                                                  bool attachFallbackIfNotPreMounted)
 {
     if (rootPid <= 0) return;
-    const quint64 gen = ++m_unrealPidPollGen;
+    const quint64 gen = ++m_shippingPidPollGen;
     auto *timer = new QTimer(this);
     timer->setInterval(250);
     auto elapsed = std::make_shared<QElapsedTimer>();
     elapsed->start();
     connect(timer, &QTimer::timeout, this,
-            [this, timer, gen, elapsed, profile, rootPid, sessionId, translationToken, attachNativeTextIfNoUe4ss]() {
-                if (m_isClosing || gen != m_unrealPidPollGen || m_activeProfile.kind != engine::EngineKind::Unreal) {
+            [this, timer, gen, elapsed, profile, rootPid, sessionId, translationToken, attachFallbackIfNotPreMounted]() {
+                const auto *desc = agt::detect::findEngineDescriptorForProfile(m_activeProfile);
+                if (m_isClosing || gen != m_shippingPidPollGen || !desc || !desc->supportsShippingPidRedirect) {
                     timer->stop();
                     timer->deleteLater();
                     return;
@@ -806,12 +712,12 @@ void SessionOrchestrator::startUnrealShippingPidPolling(const engine::EngineProf
                 if (elapsed->elapsed() >= 6000) {
                     timer->stop();
                     timer->deleteLater();
-                    const bool attachedRoot = m_activeBridge
-                        && m_activeBridge->bridgeKey() == QLatin1String("native-text")
+                    const QString fallbackKey = lazyTranslationBridgeKeyForProfile(profile);
+                    const bool attachedRoot = m_activeBridge && m_activeBridge->bridgeKey() == fallbackKey
                         && m_activeBridge->isAttached(rootPid);
-                    if (attachNativeTextIfNoUe4ss && m_nativeTranslationDesired && !isUe4ssMounted()
-                        && !profile.hasAntiCheat && !attachedRoot) {
-                        attachNativeTextAndSync(rootPid, sessionId, translationToken, true, profile.hasAntiCheat);
+                    if (attachFallbackIfNotPreMounted && m_nativeTranslationDesired && !isPreLaunchLiveBridgeMounted()
+                        && !profile.hasAntiCheat && !attachedRoot && !fallbackKey.isEmpty()) {
+                        attachLazyTranslationBridge(fallbackKey, rootPid, sessionId, translationToken, true, profile.hasAntiCheat);
                     }
                 }
             });

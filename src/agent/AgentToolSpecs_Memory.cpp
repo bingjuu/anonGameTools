@@ -24,8 +24,18 @@ void registerMemoryToolSpecs(ToolRegistry &reg)
         s.schemaOrder = 350;
         s.displayLabelEn = QStringLiteral("Attach game process");
         s.displayLabelZh = QStringLiteral("附加游戏进程");
+        s.safetyTier = SafetyTier::T0;
         s.progressKind = ProgressKind::Neutral;
         s.availabilityPred = hasMemory;
+        s.errorHintFn = [](const QString &error, int) -> QString {
+            if (error == QLatin1String("pid-or-filter-required")) {
+                return QStringLiteral("mem_attach_game with action \"attach\" requires either pid or name_filter.");
+            }
+            if (error == QLatin1String("invalid-mem-action")) {
+                return QStringLiteral("Provide a valid action for this memory tool and retry.");
+            }
+            return {};
+        };
         s.descriptionBuilder = [](const ToolSchemaContext &) {
             return QStringLiteral(
                 "Discover or attach to any running single-player Windows game process for native memory editing (works directly for non-Unity games such as RPG Maker MZ/MV/VX Ace, NW.js/Electron, Unreal, Godot, Ren'Py, native C++, or Unity games without Bridge — NO injection or Launch tab needed). "
@@ -56,8 +66,18 @@ void registerMemoryToolSpecs(ToolRegistry &reg)
         s.schemaOrder = 360;
         s.displayLabelEn = QStringLiteral("Locate memory value");
         s.displayLabelZh = QStringLiteral("定位内存数值");
+        s.safetyTier = SafetyTier::T0;
         s.progressKind = ProgressKind::Neutral;
         s.availabilityPred = hasMemory;
+        s.errorHintFn = [](const QString &error, int) -> QString {
+            if (error == QLatin1String("mem-not-attached")) {
+                return QStringLiteral("No target process is attached yet. Call mem_attach_game with action \"list\" or \"attach\" first.");
+            }
+            if (error == QLatin1String("invalid-mem-action")) {
+                return QStringLiteral("Provide a valid action for this memory tool and retry.");
+            }
+            return {};
+        };
         s.descriptionBuilder = [](const ToolSchemaContext &) {
             return QStringLiteral(
                 "Goal-oriented bounded-memory scanner for finding gold, HP, ammo, stats, or items in the attached process (action: start | narrow | status | reset). "
@@ -90,7 +110,7 @@ void registerMemoryToolSpecs(ToolRegistry &reg)
                 {QStringLiteral("limit"), described("integer", QStringLiteral("Optional: maximum candidates to return, default 24."))}
             }, QJsonArray{QStringLiteral("action")});
         };
-        s.isEmptyResultPred = [](const QJsonObject &args, const QJsonObject &result, GameBackendKind) {
+        s.isEmptyResultPred = [](const QJsonObject &args, const QJsonObject &result, const QString &) {
             return args.value(QStringLiteral("action")).toString() != QLatin1String("reset")
                 && result.value(QStringLiteral("totalHits")).toInteger(-1) == 0;
         };
@@ -106,11 +126,30 @@ void registerMemoryToolSpecs(ToolRegistry &reg)
         s.schemaOrder = 370;
         s.displayLabelEn = QStringLiteral("Apply memory cheat");
         s.displayLabelZh = QStringLiteral("修改内存数值");
+        s.safetyTier = SafetyTier::T3;
         s.mutating = true;
         s.confirmPolicy = ConfirmPolicy::ConfirmationCard;
         s.listInConfirmationPrompt = true;
         s.progressKind = ProgressKind::Mutation;
         s.availabilityPred = hasMemory;
+        s.errorHintFn = [](const QString &error, int) -> QString {
+            if (error == QLatin1String("mem-not-attached")) {
+                return QStringLiteral("No target process is attached yet. Call mem_attach_game with action \"list\" or \"attach\" first.");
+            }
+            if (error == QLatin1String("invalid-mem-action")) {
+                return QStringLiteral("Provide a valid action for this memory tool and retry.");
+            }
+            if (error == QLatin1String("mem-targets-required")) {
+                return QStringLiteral("mem_apply_value_cheat with set/freeze/unfreeze requires a non-empty targets array with valid hex addresses.");
+            }
+            if (error == QLatin1String("stale-memory-target") || error == QLatin1String("stale-tagged-slot")) {
+                return QStringLiteral("One or more target addresses failed live pre-read or no longer hold a valid V8 Smi / Ruby Fixnum (likely relocated by GC into a pointer). Run mem_locate_value(action=\"narrow\") or start a fresh scan and only pass verified live addresses.");
+            }
+            if (error == QLatin1String("invalid-address")) {
+                return QStringLiteral("Pass a valid memory address as a hex string copied from mem_locate_value, mem_inspect_memory, or mem_analyze_value_writer, e.g. \"0x7FF612340000\".");
+            }
+            return {};
+        };
         s.confirmTitleBuilder = [](const QJsonObject &summary) -> BilingualTitle {
             const QString act = summary.value(QStringLiteral("action")).toString();
             if (act == QLatin1String("revert") || act == QLatin1String("clear_all")) {
@@ -164,8 +203,21 @@ void registerMemoryToolSpecs(ToolRegistry &reg)
         s.schemaOrder = 380;
         s.displayLabelEn = QStringLiteral("Inspect process memory");
         s.displayLabelZh = QStringLiteral("检查进程内存");
+        s.safetyTier = SafetyTier::T0;
         s.progressKind = ProgressKind::TargetedRead;
         s.availabilityPred = hasMemory;
+        s.errorHintFn = [](const QString &error, int) -> QString {
+            if (error == QLatin1String("mem-not-attached")) {
+                return QStringLiteral("No target process is attached yet. Call mem_attach_game with action \"list\" or \"attach\" first.");
+            }
+            if (error == QLatin1String("invalid-mem-action")) {
+                return QStringLiteral("Provide a valid action for this memory tool and retry.");
+            }
+            if (error == QLatin1String("invalid-address")) {
+                return QStringLiteral("Pass a valid memory address as a hex string copied from mem_locate_value, mem_inspect_memory, or mem_analyze_value_writer, e.g. \"0x7FF612340000\".");
+            }
+            return {};
+        };
         s.descriptionBuilder = [](const ToolSchemaContext &) {
             return QStringLiteral(
                 "Read-only escape hatch for native process memory when mem_locate_value is not enough: read a single address (action \"read\"), scan for an AOB hex byte pattern with ?? wildcards (\"aob_scan\"), resolve a multi-level pointer chain (\"pointer_chain\"), or list active freezes (\"list_freezes\").");
@@ -206,8 +258,21 @@ void registerMemoryToolSpecs(ToolRegistry &reg)
         s.schemaOrder = 390;
         s.displayLabelEn = QStringLiteral("Analyze memory writer");
         s.displayLabelZh = QStringLiteral("分析内存改写指令");
+        s.safetyTier = SafetyTier::T0;
         s.progressKind = ProgressKind::TargetedRead;
         s.availabilityPred = hasMemory;
+        s.errorHintFn = [](const QString &error, int) -> QString {
+            if (error == QLatin1String("mem-not-attached")) {
+                return QStringLiteral("No target process is attached yet. Call mem_attach_game with action \"list\" or \"attach\" first.");
+            }
+            if (error == QLatin1String("invalid-address")) {
+                return QStringLiteral("Pass a valid memory address as a hex string copied from mem_locate_value, mem_inspect_memory, or mem_analyze_value_writer, e.g. \"0x7FF612340000\".");
+            }
+            if (error == QLatin1String("debug-attach-failed")) {
+                return QStringLiteral("Could not attach hardware breakpoint debugger to this process (another debugger may be attached or target requires administrator privileges).");
+            }
+            return {};
+        };
         s.descriptionBuilder = [](const ToolSchemaContext &) {
             return QStringLiteral(
                 "Read-only goal-oriented hardware write breakpoint (DR0) debugger + automatic Zydis disassembler for finding which game instruction writes to a located address (for god mode, infinite ammo, no spend, or stopping a value from decreasing). "
@@ -241,11 +306,36 @@ void registerMemoryToolSpecs(ToolRegistry &reg)
         s.schemaOrder = 400;
         s.displayLabelEn = QStringLiteral("Apply code patch");
         s.displayLabelZh = QStringLiteral("应用代码补丁");
+        s.safetyTier = SafetyTier::T3;
         s.mutating = true;
         s.confirmPolicy = ConfirmPolicy::ConfirmationCard;
         s.listInConfirmationPrompt = true;
         s.progressKind = ProgressKind::Mutation;
         s.availabilityPred = hasMemory;
+        s.errorHintFn = [](const QString &error, int) -> QString {
+            if (error == QLatin1String("mem-not-attached")) {
+                return QStringLiteral("No target process is attached yet. Call mem_attach_game with action \"list\" or \"attach\" first.");
+            }
+            if (error == QLatin1String("invalid-patch-action")) {
+                return QStringLiteral("mem_apply_code_patch requires action: nop_instruction, custom_asm, revert_patch, revert_all, or list_patches.");
+            }
+            if (error == QLatin1String("patch-not-found")) {
+                return QStringLiteral("That patch_id is not active; call mem_apply_code_patch with action \"list_patches\" to see active patch IDs.");
+            }
+            if (error == QLatin1String("patch-bytes-changed")) {
+                return QStringLiteral("Live code bytes at that patch address changed externally or the page was remapped; revert was skipped to avoid corrupting unrelated code.");
+            }
+            if (error == QLatin1String("address-already-patched")) {
+                return QStringLiteral("An active code patch already overlaps this address; revert that patch_id first before patching here again.");
+            }
+            if (error == QLatin1String("asm-assemble-failed")) {
+                return QStringLiteral("Check the Intel x86/x64 assembly syntax in asm_code (separate multiple instructions with ';' or newline) and match the target architecture.");
+            }
+            if (error == QLatin1String("invalid-address")) {
+                return QStringLiteral("Pass a valid memory address as a hex string copied from mem_locate_value, mem_inspect_memory, or mem_analyze_value_writer, e.g. \"0x7FF612340000\".");
+            }
+            return {};
+        };
         s.confirmTitleBuilder = [](const QJsonObject &summary) -> BilingualTitle {
             const QString act = summary.value(QStringLiteral("action")).toString();
             if (act == QLatin1String("revert_patch") || act == QLatin1String("revert_all")) {

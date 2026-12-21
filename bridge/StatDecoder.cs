@@ -47,6 +47,8 @@ namespace UnityTools
         public bool ExplicitlyMentionsNoiseWord;
         public int Limit;
         public int MaxDepth;
+        public WeakHandleRegistry HitHandles;
+        public long SnapshotEpoch;
     }
 
     internal sealed class StatPathStep
@@ -87,11 +89,12 @@ namespace UnityTools
 
     internal sealed class StatHitRecord
     {
-        public object Root;
+        public TrackedWeakHandle RootHandle;
         public string Source;
         public List<StatPathStep> Path;
-        public object SiblingOwner;
+        public TrackedWeakHandle SiblingOwnerHandle;
         public string SiblingExcludeKey;
+        public long SnapshotEpoch;
         public object Value;
         public string ValueText;
         public string ValueTypeName;
@@ -104,6 +107,25 @@ namespace UnityTools
         public string MatchedVia;
         public int Score;
         public string Reason;
+
+        internal object ResolveRoot(WeakHandleRegistry reg)
+        {
+            object target;
+            return reg != null && RootHandle != null && reg.TryResolve(RootHandle, out target, requireCurrentEpoch: false, checkMonoAlive: false) ? target : null;
+        }
+
+        internal object ResolveSiblingOwner(WeakHandleRegistry reg)
+        {
+            object target;
+            return reg != null && SiblingOwnerHandle != null && reg.TryResolve(SiblingOwnerHandle, out target, requireCurrentEpoch: false, checkMonoAlive: false) ? target : null;
+        }
+
+        internal void ReleaseHandles(WeakHandleRegistry reg)
+        {
+            if (reg == null) return;
+            if (RootHandle != null) { reg.Release(RootHandle); RootHandle = null; }
+            if (SiblingOwnerHandle != null) { reg.Release(SiblingOwnerHandle); SiblingOwnerHandle = null; }
+        }
     }
 
     // ACTk Obscured* 解码、包装器解包、查询解析/值比较与反射类型判别工具。
@@ -120,7 +142,7 @@ namespace UnityTools
             return obj;
         }
 
-        internal static bool TryDecodeObscured(object value, out object decoded, out Type decodedType, out string label, ScanDiagnostics diag = null)
+        internal static bool TryDecodeObscured(object value, out object decoded, out Type decodedType, out string label, ScanDiagnostics diag = null, StatHost host = null)
         {
             decoded = null;
             decodedType = null;
@@ -163,11 +185,16 @@ namespace UnityTools
             }
             if ((keyField == null && keyProp == null) || (hiddenField == null && hiddenProp == null)) return false;
 
-            object keyObj, hiddenObj;
+            object keyObj = null, hiddenObj = null;
             try
             {
-                keyObj = keyField != null ? keyField.GetValue(value) : keyProp.GetValue(value, null);
-                hiddenObj = hiddenField != null ? hiddenField.GetValue(value) : hiddenProp.GetValue(value, null);
+                if (keyField != null) keyObj = keyField.GetValue(value);
+                else if (host != null && host.TryReadMember != null && host.TryReadMember(value, keyProp, out keyObj)) { }
+                else return false;
+
+                if (hiddenField != null) hiddenObj = hiddenField.GetValue(value);
+                else if (host != null && host.TryReadMember != null && host.TryReadMember(value, hiddenProp, out hiddenObj)) { }
+                else return false;
             }
             catch (Exception error)
             {
@@ -296,7 +323,11 @@ namespace UnityTools
             if (candidate == null) return false;
             if (!looksLikeWrapper && !(scalarFieldCount == 1 && members.Count <= 4)) return false;
 
-            try { innerValue = ReadMember(candidate, obj); }
+            try
+            {
+                if (host == null || host.TryReadMember == null || !host.TryReadMember(obj, candidate, out innerValue))
+                    innerValue = ReadMember(candidate, obj);
+            }
             catch (Exception error)
             {
                 if (diag != null) diag.RecordMemberFault(error, candidate.Name);
@@ -726,12 +757,11 @@ namespace UnityTools
             return p != null && p.CanWrite;
         }
 
+        // T1 Fields-Only: only reads FieldInfo.GetValue; IL2CPP FieldBacked properties must go through host.TryReadMember -> SafeNativeMemory.
         internal static object ReadMember(MemberInfo m, object owner)
         {
             var f = m as FieldInfo;
-            if (f != null) return f.GetValue(owner);
-            var p = m as PropertyInfo;
-            return p == null ? null : p.GetValue(owner, null);
+            return f != null ? f.GetValue(owner) : null;
         }
 
         internal static bool IsPlainScalar(Type t)
@@ -894,16 +924,16 @@ namespace UnityTools
             MethodInfo get;
             object dynEnum;
             MethodInfo move;
-            PropertyInfo current;
+            MethodInfo getCurrent;
             try
             {
                 get = sequence.GetType().GetMethod("GetEnumerator", Type.EmptyTypes);
-                if (get == null) yield break;
+                if (get == null || !UnsafeInteropGuard.IsSafe(get)) yield break;
                 dynEnum = get.Invoke(sequence, null);
                 if (dynEnum == null) yield break;
                 move = dynEnum.GetType().GetMethod("MoveNext");
-                current = dynEnum.GetType().GetProperty("Current");
-                if (move == null || current == null) yield break;
+                getCurrent = dynEnum.GetType().GetMethod("get_Current", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
+                if (move == null || getCurrent == null || !UnsafeInteropGuard.IsSafe(move) || !UnsafeInteropGuard.IsSafe(getCurrent)) yield break;
             }
             catch (Exception error)
             {
@@ -924,7 +954,7 @@ namespace UnityTools
                     }
                     if (!moved) yield break;
                     object item;
-                    try { item = current.GetValue(dynEnum, null); }
+                    try { item = getCurrent.Invoke(dynEnum, null); }
                     catch (Exception error)
                     {
                         if (diag != null) diag.RecordEntryFault(error, "DynamicEnumerator.Current");

@@ -662,9 +662,12 @@ namespace UnityTools
                     object nativeVal;
                     if (TryReadMember(parent, step.CachedMember, out nativeVal)) return nativeVal;
                 }
-                return step.CachedField != null
-                    ? step.CachedField.GetValue(Instance(parent))
-                    : step.CachedProperty.GetValue(Instance(parent), null);
+                if (step.CachedField != null)
+                    return step.CachedField.GetValue(Instance(parent));
+                object propVal;
+                if (!UnsafeInteropGuard.TryGetPropertyValue(step.CachedProperty, Instance(parent), null, out propVal))
+                    throw new InvalidOperationException("unsafe-interop-member");
+                return propVal;
             }
             if (step.Kind == StepKind.DictKey)
             {
@@ -674,7 +677,10 @@ namespace UnityTools
                     if (!dict.Contains(step.CachedKey)) throw new InvalidOperationException("missing-key");
                     return dict[step.CachedKey];
                 }
-                return step.CachedIndexer.GetValue(parent, step.CachedArgs);
+                object keyedVal;
+                if (!UnsafeInteropGuard.TryGetPropertyValue(step.CachedIndexer, parent, step.CachedArgs, out keyedVal))
+                    throw new InvalidOperationException("unsafe-interop-member");
+                return keyedVal;
             }
             if (step.CachedIsIList)
             {
@@ -682,7 +688,10 @@ namespace UnityTools
                 if (step.Index < 0 || step.Index >= list.Count) throw new InvalidOperationException("index-out-of-range");
                 return list[step.Index];
             }
-            return step.CachedIndexer.GetValue(parent, step.CachedArgs);
+            object idxVal;
+            if (!UnsafeInteropGuard.TryGetPropertyValue(step.CachedIndexer, parent, step.CachedArgs, out idxVal))
+                throw new InvalidOperationException("unsafe-interop-member");
+            return idxVal;
         }
 
         private void SetStep(object parent, ResolvedStep step, object value)
@@ -699,7 +708,8 @@ namespace UnityTools
                     managedVal = WrapIl2CppNullable(step.CachedDeclaredType, managedVal, managedVal == null);
                 }
                 if (step.CachedField != null) step.CachedField.SetValue(Instance(parent), managedVal);
-                else step.CachedProperty.SetValue(Instance(parent), managedVal, null);
+                else if (!UnsafeInteropGuard.TrySetPropertyValue(step.CachedProperty, Instance(parent), managedVal, null))
+                    throw new InvalidOperationException("unsafe-interop-member");
                 return;
             }
             if (step.Kind == StepKind.DictKey)
@@ -711,7 +721,8 @@ namespace UnityTools
                     dict[step.CachedKey] = value;
                     return;
                 }
-                step.CachedIndexer.SetValue(parent, value, step.CachedArgs);
+                if (!UnsafeInteropGuard.TrySetPropertyValue(step.CachedIndexer, parent, value, step.CachedArgs))
+                    throw new InvalidOperationException("unsafe-interop-member");
                 return;
             }
             if (step.CachedIsIList)
@@ -721,7 +732,8 @@ namespace UnityTools
                 list[step.Index] = value;
                 return;
             }
-            step.CachedIndexer.SetValue(parent, value, step.CachedArgs);
+            if (!UnsafeInteropGuard.TrySetPropertyValue(step.CachedIndexer, parent, value, step.CachedArgs))
+                throw new InvalidOperationException("unsafe-interop-member");
         }
 
         private object ConvertKey(object dictObj, JSONNode keyNode)
@@ -773,13 +785,13 @@ namespace UnityTools
             const BindingFlags instFlags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
             var hasProp = target.GetProperty("hasValue", instFlags) ?? target.GetProperty("has_value", instFlags);
             var valProp = target.GetProperty("value", instFlags);
-            if (hasProp != null && hasProp.CanWrite && hasProp.GetIndexParameters().Length == 0
-                && valProp != null && valProp.CanWrite && valProp.GetIndexParameters().Length == 0)
+            if (hasProp != null && hasProp.GetIndexParameters().Length == 0 && UnsafeInteropGuard.IsSafeProperty(hasProp, false, true)
+                && valProp != null && valProp.GetIndexParameters().Length == 0 && UnsafeInteropGuard.IsSafeProperty(valProp, false, true))
             {
                 var boxed = Activator.CreateInstance(target);
-                valProp.SetValue(boxed, inner, null);
-                hasProp.SetValue(boxed, true, null);
-                return boxed;
+                if (UnsafeInteropGuard.TrySetPropertyValue(valProp, boxed, inner, null)
+                    && UnsafeInteropGuard.TrySetPropertyValue(hasProp, boxed, true, null))
+                    return boxed;
             }
             var hasField = target.GetField("hasValue", instFlags) ?? target.GetField("has_value", instFlags);
             var valField = target.GetField("value", instFlags);

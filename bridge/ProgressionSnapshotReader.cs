@@ -149,7 +149,7 @@ namespace UnityTools
                         var clean = NormalizeMemberName(m.Name ?? "");
                         if (ShouldSkipMemberName(clean) || obj[clean] != null) continue;
                         object fv;
-                        try { fv = ReadMember(m, projected); }
+                        try { fv = ReadMember(m, projected, host); }
                         catch { continue; }
                         if (fv == null) continue;
                         obj[clean] = ExpandValue(fv, depth + 1, maxDepth, host, visited, ref budget);
@@ -203,6 +203,7 @@ namespace UnityTools
                 if (f != null && f.IsStatic != staticOnly) continue;
                 if (p != null)
                 {
+                    if (host == null || host.TryReadMember == null) continue;
                     var getter = p.GetGetMethod(true);
                     if (getter == null || getter.IsStatic != staticOnly) continue;
                 }
@@ -223,25 +224,30 @@ namespace UnityTools
             return p != null ? p.PropertyType : null;
         }
 
-        internal static object ReadMember(MemberInfo m, object owner)
+        // T1 Fields-Only: reads FieldInfo directly; IL2CPP FieldBacked properties read natively via host.TryReadMember -> SafeNativeMemory.
+        internal static object ReadMember(MemberInfo m, object owner, ProgressionHost host = null)
         {
             var f = m as FieldInfo;
             if (f != null) return f.GetValue(owner);
-            var p = m as PropertyInfo;
-            return p != null ? p.GetValue(owner, null) : null;
+            object nativeVal;
+            if (host != null && host.TryReadMember != null && host.TryReadMember(owner ?? m.DeclaringType, m, out nativeVal))
+                return nativeVal;
+            return null;
         }
 
         internal static string ReadStringMember(object target, string name)
         {
             if (target == null) return null;
+            if (name == "name" && UnityHostReflect.IsUnityObject(target))
+            {
+                var uName = UnityHostReflect.GetObjectName(target);
+                if (!String.IsNullOrEmpty(uName)) return uName;
+            }
             const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
             for (var t = target.GetType(); t != null && !TypeSearch.IsHierarchyStop(t); t = t.BaseType)
             {
                 try
                 {
-                    var p = t.GetProperty(name, flags | BindingFlags.DeclaredOnly);
-                    if (p != null && p.CanRead && p.GetIndexParameters().Length == 0 && p.PropertyType == typeof(string))
-                        return p.GetValue(target, null) as string;
                     var f = t.GetField(name, flags | BindingFlags.DeclaredOnly);
                     if (f != null && f.FieldType == typeof(string))
                         return f.GetValue(target) as string;
@@ -287,17 +293,17 @@ namespace UnityTools
                 yield break;
             }
             var type = dict.GetType();
-            var keysProp = type.GetProperty("Keys", BindingFlags.Instance | BindingFlags.Public);
-            PropertyInfo indexer = null;
+            var keysGetter = type.GetMethod("get_Keys", BindingFlags.Instance | BindingFlags.Public, null, Type.EmptyTypes, null);
+            MethodInfo idxGetter = null;
             foreach (var p in type.GetProperties(BindingFlags.Instance | BindingFlags.Public))
-                if (p.Name == "Item" && p.GetIndexParameters().Length == 1) { indexer = p; break; }
-            if (keysProp == null || indexer == null) yield break;
+                if (p.Name == "Item" && p.GetIndexParameters().Length == 1) { idxGetter = p.GetGetMethod(true); break; }
+            if (keysGetter == null || idxGetter == null || !UnsafeInteropGuard.IsSafe(keysGetter) || !UnsafeInteropGuard.IsSafe(idxGetter)) yield break;
             object keysObj;
-            try { keysObj = keysProp.GetValue(dict, null); } catch { yield break; }
+            try { keysObj = keysGetter.Invoke(dict, null); } catch { yield break; }
             foreach (var key in EnumerateSequence(keysObj))
             {
                 object val;
-                try { val = indexer.GetValue(dict, new[] { key }); } catch { continue; }
+                try { val = idxGetter.Invoke(dict, new[] { key }); } catch { continue; }
                 yield return new KeyValuePair<object, object>(key, val);
             }
         }
@@ -313,16 +319,16 @@ namespace UnityTools
             }
             object enumerator;
             MethodInfo moveNext;
-            PropertyInfo current;
+            MethodInfo getCurrent;
             try
             {
                 var getEnum = seq.GetType().GetMethod("GetEnumerator", Type.EmptyTypes);
-                if (getEnum == null) yield break;
+                if (getEnum == null || !UnsafeInteropGuard.IsSafe(getEnum)) yield break;
                 enumerator = getEnum.Invoke(seq, null);
                 if (enumerator == null) yield break;
                 moveNext = enumerator.GetType().GetMethod("MoveNext", Type.EmptyTypes);
-                current = enumerator.GetType().GetProperty("Current");
-                if (moveNext == null || current == null) yield break;
+                getCurrent = enumerator.GetType().GetMethod("get_Current", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null);
+                if (moveNext == null || getCurrent == null || !UnsafeInteropGuard.IsSafe(moveNext) || !UnsafeInteropGuard.IsSafe(getCurrent)) yield break;
             }
             catch { yield break; }
 
@@ -332,7 +338,7 @@ namespace UnityTools
                 try { moved = (bool)moveNext.Invoke(enumerator, null); } catch { yield break; }
                 if (!moved) yield break;
                 object item;
-                try { item = current.GetValue(enumerator, null); } catch { continue; }
+                try { item = getCurrent.Invoke(enumerator, null); } catch { continue; }
                 yield return item;
             }
         }

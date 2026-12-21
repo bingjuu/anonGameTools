@@ -92,6 +92,7 @@ namespace UnityTools
                 MethodInfo cast;
                 if (!_castMethods.TryGetValue(targetType, out cast))
                     _castMethods[targetType] = cast = CastMethod.MakeGenericMethod(targetType);
+                if (cast == null || !UnsafeInteropGuard.IsSafe(cast)) return native;
                 return cast.Invoke(native, null) ?? native;
             }
             catch (Exception error)
@@ -100,7 +101,7 @@ namespace UnityTools
                 while (inner is TargetInvocationException && inner.InnerException != null)
                     inner = inner.InnerException;
                 if (inner is TypeInitializationException || inner is MissingMethodException || inner is NotSupportedException)
-                    Il2CppObjectAccess.FailedCastTypes.Add(targetType);
+                    Il2CppObjectAccess.AddFailedCastType(targetType);
                 return native;
             }
         }
@@ -157,6 +158,49 @@ namespace UnityTools
                 if (parms.Length == 1) return parms[0].ParameterType;
             }
             return null;
+        }
+
+        internal List<object> TryReadListPage(object target, int startIndex, int pageSize, string expectedVersionTag, out int nextIndex, out bool hasNextPage, out int version, out int totalKnown, out bool staleCursor)
+        {
+            nextIndex = startIndex;
+            hasNextPage = false;
+            version = 0;
+            totalKnown = -1;
+            staleCursor = false;
+            var native = target as Il2CppObjectBase;
+            if (native == null || native.WasCollected || native.Pointer == IntPtr.Zero) return null;
+            List<object> raw;
+            if (!Il2CppNativeRuntime.TryReadNativeListPage(native.Pointer, startIndex, pageSize, expectedVersionTag, out raw, out nextIndex, out hasNextPage, out version, out totalKnown, out staleCursor))
+            {
+                if (staleCursor) return null;
+                var full = Il2CppObjectAccess.NativeTypeName(native, true);
+                if (String.IsNullOrEmpty(full) || !full.EndsWith("[]", StringComparison.Ordinal)) return null;
+                if (!Il2CppNativeRuntime.TryReadNativeArrayPage(native.Pointer, startIndex, pageSize, expectedVersionTag, out raw, out nextIndex, out hasNextPage, out totalKnown, out staleCursor)) return null;
+                version = totalKnown;
+            }
+            var elemType = InferCollectionValueType(target.GetType(), false);
+            var wrapped = new List<object>(raw.Count);
+            for (int i = 0; i < raw.Count; ++i) wrapped.Add(WrapNativeValue(raw[i], elemType));
+            return wrapped;
+        }
+
+        internal List<KeyValuePair<object, object>> TryReadDictionaryPage(object target, int startSlot, int pageSize, string expectedVersionTag, out int nextSlot, out bool hasNextPage, out int version, out int totalKnown, out bool staleCursor)
+        {
+            nextSlot = startSlot;
+            hasNextPage = false;
+            version = 0;
+            totalKnown = -1;
+            staleCursor = false;
+            var native = target as Il2CppObjectBase;
+            if (native == null || native.WasCollected || native.Pointer == IntPtr.Zero) return null;
+            List<KeyValuePair<object, object>> raw;
+            if (!Il2CppNativeRuntime.TryReadNativeDictionaryPage(native.Pointer, startSlot, pageSize, expectedVersionTag, out raw, out nextSlot, out hasNextPage, out version, out totalKnown, out staleCursor)) return null;
+            var keyType = InferDictionaryKeyType(target.GetType());
+            var valType = InferCollectionValueType(target.GetType(), true);
+            var wrapped = new List<KeyValuePair<object, object>>(raw.Count);
+            for (int i = 0; i < raw.Count; ++i)
+                wrapped.Add(new KeyValuePair<object, object>(WrapNativeValue(raw[i].Key, keyType), WrapNativeValue(raw[i].Value, valType)));
+            return wrapped;
         }
 
         internal List<object> TryReadList(object target, int maxItems)
@@ -221,8 +265,10 @@ namespace UnityTools
                     return nativeCount;
             }
             var count = value.GetType().GetProperty("Count") ?? value.GetType().GetProperty("Length");
-            if (count == null) throw new InvalidOperationException("unsupported-collection");
-            return Convert.ToInt32(count.GetValue(value), CultureInfo.InvariantCulture);
+            object countVal;
+            if (count == null || !UnsafeInteropGuard.TryGetPropertyValue(count, value, null, out countVal))
+                throw new InvalidOperationException("unsupported-collection");
+            return Convert.ToInt32(countVal, CultureInfo.InvariantCulture);
         }
 
         internal static object Version(object value)
@@ -239,8 +285,13 @@ namespace UnityTools
                     return verObj;
             }
             var property = value.GetType().GetProperty("_version", Flags) ?? value.GetType().GetProperty("version", Flags);
+            if (property != null)
+            {
+                object verVal;
+                if (UnsafeInteropGuard.TryGetPropertyValue(property, value, null, out verVal)) return verVal;
+            }
             var field = value.GetType().GetField("_version", Flags);
-            return property != null ? property.GetValue(value) : field == null ? null : field.GetValue(value);
+            return field == null ? null : field.GetValue(value);
         }
 
         internal static string TryGetNativeFieldName(object parent, MemberInfo member)
@@ -394,7 +445,11 @@ namespace UnityTools
                 object nativeVal;
                 if (TryNativeMemberRead(parent, member, out nativeVal)) return nativeVal;
                 var field = member as FieldInfo;
-                return field != null ? field.GetValue(Instance(parent)) : ((PropertyInfo)member).GetValue(Instance(parent));
+                if (field != null) return field.GetValue(Instance(parent));
+                object propVal;
+                if (!UnsafeInteropGuard.TryGetPropertyValue((PropertyInfo)member, Instance(parent), null, out propVal))
+                    throw new InvalidOperationException("unsafe-interop-member");
+                return propVal;
             }
             if (step["index"] != null && Int32.TryParse(step["index"].Value, out var nativeIndex))
             {
@@ -428,11 +483,19 @@ namespace UnityTools
                 if (indexer == null) throw new InvalidOperationException("unsupported-collection");
                 var key = Key(parent, step, indexer);
                 var contains = parent.GetType().GetMethod("ContainsKey", new[] { key.GetType() });
-                if (contains == null || !(bool)contains.Invoke(parent, new[] { key })) throw new InvalidOperationException("missing-key");
-                return indexer.GetValue(parent, new[] { key });
+                object hasKey;
+                if (contains == null || !UnsafeInteropGuard.TryInvoke(contains, parent, new[] { key }, out hasKey) || !(hasKey is bool) || !(bool)hasKey)
+                    throw new InvalidOperationException("missing-key");
+                object keyedVal;
+                if (!UnsafeInteropGuard.TryGetPropertyValue(indexer, parent, new[] { key }, out keyedVal))
+                    throw new InvalidOperationException("unsafe-interop-member");
+                return keyedVal;
             }
             if (indexer == null) throw new InvalidOperationException("unsupported-collection");
-            return indexer.GetValue(parent, new[] { Key(parent, step, indexer) });
+            object indexedVal;
+            if (!UnsafeInteropGuard.TryGetPropertyValue(indexer, parent, new[] { Key(parent, step, indexer) }, out indexedVal))
+                throw new InvalidOperationException("unsafe-interop-member");
+            return indexedVal;
         }
 
         internal void Set(object parent, JSONNode step, object value)
@@ -448,13 +511,15 @@ namespace UnityTools
                 if (NullableValue.IsIl2CppNullableType(declared) && (managedVal == null || !declared.IsInstanceOfType(managedVal)))
                     managedVal = BoxIl2CppNullable(declared, managedVal);
                 if (field != null) field.SetValue(Instance(parent), managedVal);
-                else ((PropertyInfo)member).SetValue(Instance(parent), managedVal);
+                else if (!UnsafeInteropGuard.TrySetPropertyValue((PropertyInfo)member, Instance(parent), managedVal, null))
+                    throw new InvalidOperationException("unsafe-interop-member");
                 return;
             }
             var indexer = Indexer(parent.GetType());
             if (indexer == null) throw new InvalidOperationException("unsupported-collection");
             Get(parent, step);
-            indexer.SetValue(parent, value, new[] { Key(parent, step, indexer) });
+            if (!UnsafeInteropGuard.TrySetPropertyValue(indexer, parent, value, new[] { Key(parent, step, indexer) }))
+                throw new InvalidOperationException("unsafe-interop-member");
         }
 
         internal static void Writable(object parent, JSONNode step)
@@ -515,13 +580,13 @@ namespace UnityTools
             const BindingFlags instFlags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
             var hasProp = type.GetProperty("hasValue", instFlags) ?? type.GetProperty("has_value", instFlags);
             var valProp = type.GetProperty("value", instFlags);
-            if (hasProp != null && hasProp.CanWrite && hasProp.GetIndexParameters().Length == 0
-                && valProp != null && valProp.CanWrite && valProp.GetIndexParameters().Length == 0)
+            if (hasProp != null && hasProp.GetIndexParameters().Length == 0 && UnsafeInteropGuard.IsSafeProperty(hasProp, false, true)
+                && valProp != null && valProp.GetIndexParameters().Length == 0 && UnsafeInteropGuard.IsSafeProperty(valProp, false, true))
             {
                 var boxed = Activator.CreateInstance(type);
-                valProp.SetValue(boxed, plainInner, null);
-                hasProp.SetValue(boxed, true, null);
-                return boxed;
+                if (UnsafeInteropGuard.TrySetPropertyValue(valProp, boxed, plainInner, null)
+                    && UnsafeInteropGuard.TrySetPropertyValue(hasProp, boxed, true, null))
+                    return boxed;
             }
             return Activator.CreateInstance(type, plainInner);
         }

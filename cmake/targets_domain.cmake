@@ -10,6 +10,8 @@ add_library(agt_bridge_spi STATIC
     src/bridge_spi/BridgeCapabilities.h
     src/bridge_spi/BridgeRpcEnvelope.h
     src/bridge_spi/BridgeRpcEnvelope.cpp
+    src/bridge_spi/BridgeRpcCodec.h
+    src/bridge_spi/BridgeRpcCodec.cpp
     src/bridge_spi/IGameBridge.h
     src/bridge_spi/IGameBridge.cpp
     src/bridge_spi/BridgeRegistry.h
@@ -272,6 +274,8 @@ add_library(agt_bridges STATIC
     src/bridges/web/WebCdpBridge_Transport.cpp
     src/bridges/web/detail/WebCdpGameBridge.h
     src/bridges/web/detail/WebCdpGameBridge.cpp
+    src/bridges/web/detail/WebCdpRpcAdapter.h
+    src/bridges/web/detail/WebCdpRpcAdapter.cpp
     src/bridges/nwjs/detail/NwjsPluginBridge.h
     src/bridges/nwjs/detail/NwjsPluginBridgeInternal.h
     src/bridges/nwjs/NwjsPluginBridge.cpp
@@ -280,6 +284,8 @@ add_library(agt_bridges STATIC
     src/bridges/renpy/RenPyBridge.cpp
     src/bridges/renpy/detail/RenPyGameBridge.h
     src/bridges/renpy/detail/RenPyGameBridge.cpp
+    src/bridges/renpy/detail/RenPyRpcAdapter.h
+    src/bridges/renpy/detail/RenPyRpcAdapter.cpp
     src/bridges/rgss/detail/RgssLiveBridge.h
     src/bridges/rgss/RgssLiveBridge.cpp
     src/bridges/rgss/detail/RgssGameBridge.h
@@ -300,6 +306,8 @@ add_library(agt_bridges STATIC
     src/bridges/speedhack/NativeSpeedhack.cpp
     src/bridges/speedhack/detail/NativeSpeedhackBridge.h
     src/bridges/speedhack/detail/NativeSpeedhackBridge.cpp
+    src/bridges/memory_oop/detail/MemoryOopGameBridge.h
+    src/bridges/memory_oop/detail/MemoryOopGameBridge.cpp
 )
 target_include_directories(agt_bridges
     PUBLIC
@@ -315,6 +323,7 @@ target_include_directories(agt_bridges
         "${CMAKE_SOURCE_DIR}/src/bridges/ue4ss/detail"
         "${CMAKE_SOURCE_DIR}/src/bridges/native_text/detail"
         "${CMAKE_SOURCE_DIR}/src/bridges/speedhack/detail"
+        "${CMAKE_SOURCE_DIR}/src/bridges/memory_oop/detail"
 )
 target_link_libraries(agt_bridges
     PUBLIC
@@ -322,6 +331,7 @@ target_link_libraries(agt_bridges
         agt_net_runtime
         agt_bridge_spi
         agt_engine_detect
+        agt_memory_cheat
         Qt6::Core
         Qt6::Network
     PRIVATE

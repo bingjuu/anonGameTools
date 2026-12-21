@@ -24,10 +24,10 @@
                 try:
                     if isinstance(obj, _PY_DICT):
                         try:
-                            items = _PY_LIST(obj.items())
+                            dict_iter = _iter_dict_items(obj)
                         except Exception:
                             return
-                        for k, v in items:
+                        for k, v in dict_iter:
                             if _at_cap(root_name):
                                 return
                             try:
@@ -65,31 +65,22 @@
                             except Exception:
                                 continue
                     else:
-                        try:
-                            d = getattr(obj, "__dict__", None)
-                        except Exception:
-                            return
-                        if isinstance(d, _PY_DICT):
-                            try:
-                                items = _PY_LIST(d.items())
-                            except Exception:
+                        items = _iter_object_data_fields(obj)
+                        for ks, v in items:
+                            if _at_cap(root_name):
                                 return
-                            for k, v in items:
-                                if _at_cap(root_name):
-                                    return
-                                try:
-                                    ks = _to_text(k)
-                                    if ks.startswith(u"_"):
-                                        continue
-                                    if _is_skippable_value(v):
-                                        continue
-                                    child_segs = segs + _PY_LIST([ks])
-                                    if _is_scalar(v):
-                                        _append_entry(root_name, _format_path(root_name, child_segs), ks, v)
-                                    elif depth < max_depth:
-                                        _walk_container(v, root_name, child_segs, depth + 1)
-                                except Exception:
+                            try:
+                                if ks.startswith(u"_"):
                                     continue
+                                if _is_skippable_value(v):
+                                    continue
+                                child_segs = segs + _PY_LIST([ks])
+                                if _is_scalar(v):
+                                    _append_entry(root_name, _format_path(root_name, child_segs), ks, v)
+                                elif depth < max_depth:
+                                    _walk_container(v, root_name, child_segs, depth + 1)
+                            except Exception:
+                                continue
                 except Exception:
                     pass
                 finally:
@@ -107,12 +98,12 @@
                 if isinstance(pd, _PY_DICT):
                     visited.add(id(pers))
                     visited.add(id(pd))
-                    try:
-                        p_items = _PY_LIST(pd.items())
-                    except Exception:
-                        p_items = _PY_LIST()
                     p_nested = _PY_LIST()
-                    for k, v in p_items:
+                    try:
+                        p_iter = _iter_dict_items(pd)
+                    except Exception:
+                        p_iter = ()
+                    for k, v in p_iter:
                         try:
                             ks = _to_text(k)
                             if ks.startswith(u"_"):
@@ -143,12 +134,12 @@
                 if isinstance(sd, _PY_DICT):
                     visited.add(id(st))
                     visited.add(id(sd))
-                    try:
-                        s_items = _PY_LIST(sd.items())
-                    except Exception:
-                        s_items = _PY_LIST()
                     s_nested = _PY_LIST()
-                    for k, v in s_items:
+                    try:
+                        s_iter = _iter_dict_items(sd)
+                    except Exception:
+                        s_iter = ()
+                    for k, v in s_iter:
                         try:
                             ks = _to_text(k)
                             if ks.startswith(u"_") or ks in _SKIP_STORE_KEYS:
@@ -239,11 +230,11 @@
 
                 showing = getattr(images, "showing", None)
                 if isinstance(showing, _PY_DICT):
-                    for k, v in _PY_LIST(showing.items()):
+                    for k, v in _iter_dict_items(showing):
                         if isinstance(k, (_PY_TUPLE, _PY_LIST)) and len(k) >= 2:
                             _add(k[0], k[1], v if isinstance(v, (_PY_TUPLE, _PY_LIST)) else ())
                         elif isinstance(v, _PY_DICT):
-                            for tg, attrs in _PY_LIST(v.items()):
+                            for tg, attrs in _iter_dict_items(v):
                                 _add(k, tg, attrs if isinstance(attrs, (_PY_TUPLE, _PY_LIST)) else ())
 
             get_tags = getattr(_renpy_api, "get_showing_tags", None)
@@ -320,6 +311,11 @@
                 oldest = order.pop(0)
                 sessions.pop(oldest, None)
 
+        def _unpack_search_session(entry):
+            if isinstance(entry, _PY_DICT):
+                return entry.get("paths", _PY_LIST()), entry.get("total", len(entry.get("paths", ()))), bool(entry.get("truncated", False))
+            return entry, len(entry), False
+
         def _handle_stats_find(body):
             raw_terms = _PY_LIST()
             for field in (u"category", u"keyword", u"query"):
@@ -333,12 +329,42 @@
             has_cur_val = (u"currentValue" in body and body.get(u"currentValue") is not None)
             cur_val = body.get(u"currentValue")
             prev_id = _to_text(body.get(u"previousSearchId") or u"")
-            max_results = _py_builtins.int(body.get(u"maxResults") or 50)
+            offset = max(0, _py_builtins.int(body.get(u"offset") or 0))
+            max_results = max(1, min(257, _py_builtins.int(body.get(u"maxResults") or 50)))
 
+            from_session = bool(prev_id and prev_id in _state["search_sessions"])
+            is_pure_page = from_session and (not terms) and (not has_cur_val)
+            if is_pure_page:
+                saved_paths, saved_total, saved_truncated = _unpack_search_session(_state["search_sessions"][prev_id])
+                matches = _PY_LIST()
+                for p in saved_paths[offset : offset + max_results]:
+                    ok, _par, _seg, val, canonical = _resolve_path(p, fields_only=True)
+                    if ok and _is_scalar(val):
+                        matches.append(_PY_DICT([
+                            (u"path", canonical),
+                            (u"name", canonical.split(u".")[-1]),
+                            (u"value", _json_safe_value(val)),
+                            (u"type", _type_name(val)),
+                            (u"score", 50),
+                            (u"frozen", canonical in _state["freezes"]),
+                        ]))
+                res = _PY_DICT([
+                    (u"searchId", prev_id),
+                    (u"matches", matches),
+                    (u"total", saved_total),
+                    (u"offset", offset),
+                    (u"offsetApplied", True),
+                ])
+                if saved_truncated:
+                    res[u"truncated"] = True
+                return res
+
+            parent_truncated = False
             candidates = _PY_LIST()
-            if prev_id and prev_id in _state["search_sessions"]:
-                for p in _state["search_sessions"][prev_id]:
-                    ok, _par, _seg, val, canonical = _resolve_path(p)
+            if from_session:
+                saved_paths, _st, parent_truncated = _unpack_search_session(_state["search_sessions"][prev_id])
+                for p in saved_paths:
+                    ok, _par, _seg, val, canonical = _resolve_path(p, fields_only=True)
                     if ok and _is_scalar(val):
                         candidates.append((canonical, canonical.split(u".")[-1], val))
             else:
@@ -368,10 +394,13 @@
             scored.sort(key=lambda item: (-item[0], item[1]))
             _state["search_seq"] += 1
             search_id = u"renpy_stat_%d" % _state["search_seq"]
-            _store_search_session(search_id, _PY_LIST([item[1] for item in scored[:max_results * 4]]))
+            stat_session_cap = 4096
+            stored_paths = _PY_LIST([item[1] for item in scored[:stat_session_cap]])
+            truncated = parent_truncated or (len(scored) > stat_session_cap)
+            _store_search_session(search_id, _PY_DICT([("paths", stored_paths), ("total", len(scored)), ("truncated", truncated)]))
 
             matches = _PY_LIST()
-            for score, path, name, val in scored[:max_results]:
+            for score, path, name, val in scored[offset : offset + max_results]:
                 matches.append(_PY_DICT([
                     (u"path", path),
                     (u"name", name),
@@ -380,7 +409,16 @@
                     (u"score", score),
                     (u"frozen", path in _state["freezes"]),
                 ]))
-            return _PY_DICT([(u"searchId", search_id), (u"matches", matches), (u"total", len(scored))])
+            res = _PY_DICT([
+                (u"searchId", search_id),
+                (u"matches", matches),
+                (u"total", len(scored)),
+                (u"offset", offset),
+                (u"offsetApplied", True),
+            ])
+            if truncated:
+                res[u"truncated"] = True
+            return res
 
         def _handle_values_search(body):
             has_val = (u"value" in body) or (u"currentValue" in body)
@@ -391,8 +429,9 @@
 
             candidates = _PY_LIST()
             if prev_id and prev_id in _state["search_sessions"]:
-                for p in _state["search_sessions"][prev_id]:
-                    ok, _par, _seg, val, canonical = _resolve_path(p)
+                saved_paths, _st, _tr = _unpack_search_session(_state["search_sessions"][prev_id])
+                for p in saved_paths:
+                    ok, _par, _seg, val, canonical = _resolve_path(p, fields_only=True)
                     if ok and _is_scalar(val):
                         candidates.append((canonical, canonical.split(u".")[-1], val))
             else:
@@ -413,7 +452,7 @@
 
             _state["search_seq"] += 1
             search_id = u"renpy_val_%d" % _state["search_seq"]
-            _store_search_session(search_id, _PY_LIST([item[0] for item in matched[:max_results * 4]]))
+            _store_search_session(search_id, _PY_LIST([item[0] for item in matched[:max(max_results * 4, 256)]]))
 
             out = _PY_LIST()
             for path, name, val in matched[:max_results]:
@@ -426,61 +465,219 @@
                 ]))
             return _PY_DICT([(u"searchId", search_id), (u"matches", out), (u"total", len(matched))])
 
+        _INSPECT_CURSOR_CAP = 8
+        _INSPECT_CURSOR_MAX_KEYS = 4096
+        _INSPECT_CURSOR_TTL_SEC = 30.0
+
+        def _prune_inspect_cursors(now_ts):
+            cache = _state["inspect_cursors"]
+            expired = _PY_LIST()
+            for cid, entry in _iter_dict_items(cache):
+                if (now_ts - entry["created"]) > _INSPECT_CURSOR_TTL_SEC:
+                    expired.append(cid)
+            for cid in expired:
+                cache.pop(cid, None)
+
+        def _parse_inspect_cursor(cursor_str):
+            if not cursor_str or not cursor_str.startswith(u"v1:"):
+                return None, None
+            rest = cursor_str[3:]
+            sep = rest.rfind(u":")
+            if sep <= 0 or sep >= len(rest) - 1:
+                return None, None
+            try:
+                off = _py_builtins.int(rest[sep + 1:])
+            except Exception:
+                return None, None
+            if off < 0:
+                return None, None
+            return rest[:sep], off
+
         def _handle_objects_inspect(body):
             path_str = _to_text(body.get(u"path") or u"store")
-            max_entries = _py_builtins.int(body.get(u"maxEntries") or 100)
-            ok, _par, _seg, obj, canonical = _resolve_path(path_str)
+            raw_ps = body.get(u"pageSize")
+            if raw_ps is None:
+                raw_ps = 32
+            try:
+                page_size = _py_builtins.int(raw_ps)
+            except Exception:
+                page_size = 32
+            if page_size < 1:
+                page_size = 1
+            elif page_size > 256:
+                page_size = 256
+            cursor_str = _to_text(body.get(u"cursor") or u"").strip()
+
+            ok, _par, _seg, obj, canonical = _resolve_path(path_str, fields_only=True)
             if not ok:
                 raise KeyError(u"Path not found: %s" % path_str)
 
-            entries = _PY_LIST()
-            if isinstance(obj, _PY_DICT):
-                root_name, segs = _parse_path(canonical)
-                for k, v in _PY_LIST(obj.items())[:max_entries]:
-                    ks = _to_text(k)
-                    if ks.startswith(u"_") or _is_skippable_value(v):
-                        continue
-                    entries.append(_PY_DICT([
-                        (u"name", ks),
-                        (u"path", _format_path(root_name, segs + _PY_LIST([k]))),
-                        (u"type", _type_name(v)),
-                        (u"value", _json_safe_value(v)),
-                    ]))
-            elif isinstance(obj, (_PY_LIST, _PY_TUPLE)):
-                root_name, segs = _parse_path(canonical)
-                for idx in range(min(len(obj), max_entries)):
+            now_ts = time.time()
+            _prune_inspect_cursors(now_ts)
+            root_name, segs = _parse_path(canonical)
+            items = _PY_LIST()
+
+            # O(pageSize) direct-index paging for list/tuple without copying keys
+            if isinstance(obj, (_PY_LIST, _PY_TUPLE)):
+                total_len = len(obj)
+                start_idx = 0
+                if cursor_str:
+                    tok, off = _parse_inspect_cursor(cursor_str)
+                    expected_tok = u"seq_%d_%d" % (id(obj), total_len)
+                    if tok != expected_tok:
+                        raise ValueError(u"cursor-stale")
+                    start_idx = off
+                end_idx = min(total_len, start_idx + page_size)
+                for idx in range(start_idx, end_idx):
                     v = obj[idx]
-                    entries.append(_PY_DICT([
+                    items.append(_PY_DICT([
                         (u"name", u"[%d]" % idx),
                         (u"path", _format_path(root_name, segs + _PY_LIST([idx]))),
                         (u"type", _type_name(v)),
                         (u"value", _json_safe_value(v)),
                     ]))
-            else:
-                d = getattr(obj, "__dict__", None)
-                if isinstance(d, _PY_DICT):
-                    root_name, segs = _parse_path(canonical)
-                    is_store_root = (canonical == u"store")
-                    for k, v in _PY_LIST(d.items()):
+                has_next = end_idx < total_len
+                end_cursor = (u"v1:seq_%d_%d:%d" % (id(obj), total_len, end_idx)) if has_next else u""
+                page_info = _PY_DICT([
+                    (u"hasNextPage", has_next),
+                    (u"endCursor", end_cursor),
+                    (u"totalKnown", total_len),
+                ])
+                return _PY_DICT([
+                    (u"path", canonical),
+                    (u"type", _type_name(obj)),
+                    (u"value", _json_safe_value(obj)),
+                    (u"items", items),
+                    (u"pageInfo", page_info),
+                ])
+
+            is_dict = isinstance(obj, _PY_DICT)
+            total_known = len(obj) if is_dict else -1
+            cache = _state["inspect_cursors"]
+
+            if cursor_str:
+                cid, start_idx = _parse_inspect_cursor(cursor_str)
+                if not cid or cid not in cache:
+                    raise ValueError(u"cursor-stale")
+                entry = cache.pop(cid)
+                if (now_ts - entry["created"]) > _INSPECT_CURSOR_TTL_SEC:
+                    raise ValueError(u"cursor-stale")
+                if entry["path"] != canonical or entry["obj_id"] != id(obj):
+                    cache[cid] = entry
+                    raise ValueError(u"cursor-stale")
+                if is_dict and len(obj) != entry["container_len"]:
+                    raise ValueError(u"cursor-stale")
+                # Touch MRU (Py2.7 + Py3 compatible OrderedDict reinsert)
+                cache[cid] = entry
+                keys = entry["keys"]
+                truncated = entry["truncated"]
+                end_idx = min(len(keys), start_idx + page_size)
+                for idx in range(start_idx, end_idx):
+                    k = keys[idx]
+                    if is_dict:
+                        if k not in obj:
+                            cache.pop(cid, None)
+                            raise ValueError(u"cursor-stale")
+                        v = obj[k]
                         ks = _to_text(k)
-                        if ks.startswith(u"_") or _is_skippable_value(v):
-                            continue
-                        if is_store_root and ks in _SKIP_STORE_KEYS:
-                            continue
-                        entries.append(_PY_DICT([
+                        items.append(_PY_DICT([
+                            (u"name", ks),
+                            (u"path", _format_path(root_name, segs + _PY_LIST([k]))),
+                            (u"type", _type_name(v)),
+                            (u"value", _json_safe_value(v)),
+                        ]))
+                    else:
+                        ks, v = k
+                        items.append(_PY_DICT([
                             (u"name", ks),
                             (u"path", _format_path(root_name, segs + _PY_LIST([ks]))),
                             (u"type", _type_name(v)),
                             (u"value", _json_safe_value(v)),
                         ]))
-                        if len(entries) >= max_entries:
-                            break
+                has_next = end_idx < len(keys)
+                if not has_next:
+                    cache.pop(cid, None)
+                end_cursor = (u"v1:%s:%d" % (cid, end_idx)) if has_next else u""
+                page_info = _PY_DICT([
+                    (u"hasNextPage", has_next),
+                    (u"endCursor", end_cursor),
+                    (u"totalKnown", total_known),
+                ])
+                if truncated and (not has_next):
+                    page_info[u"truncated"] = True
+                return _PY_DICT([
+                    (u"path", canonical),
+                    (u"type", _type_name(obj)),
+                    (u"value", _json_safe_value(obj)),
+                    (u"items", items),
+                    (u"pageInfo", page_info),
+                ])
+
+            # First page: collect up to _INSPECT_CURSOR_MAX_KEYS lazily without full list(obj.items())
+            collected = _PY_LIST()
+            truncated = False
+            if is_dict:
+                for k, v in _iter_dict_items(obj):
+                    ks = _to_text(k)
+                    if ks.startswith(u"_") or _is_skippable_value(v):
+                        continue
+                    if len(collected) >= _INSPECT_CURSOR_MAX_KEYS:
+                        truncated = True
+                        break
+                    collected.append((k, ks, v))
+            else:
+                is_store_root = (canonical == u"store")
+                for ks, v in _iter_object_data_fields(obj):
+                    if ks.startswith(u"_") or _is_skippable_value(v):
+                        continue
+                    if is_store_root and ks in _SKIP_STORE_KEYS:
+                        continue
+                    if len(collected) >= _INSPECT_CURSOR_MAX_KEYS:
+                        truncated = True
+                        break
+                    collected.append((ks, ks, v))
+
+            end_idx = min(len(collected), page_size)
+            for idx in range(end_idx):
+                raw_k, ks, v = collected[idx]
+                items.append(_PY_DICT([
+                    (u"name", ks),
+                    (u"path", _format_path(root_name, segs + _PY_LIST([raw_k]))),
+                    (u"type", _type_name(v)),
+                    (u"value", _json_safe_value(v)),
+                ]))
+
+            has_next = end_idx < len(collected)
+            end_cursor = u""
+            if has_next:
+                _state["inspect_cursor_seq"] += 1
+                cid = u"rc_%d" % _state["inspect_cursor_seq"]
+                while len(cache) >= _INSPECT_CURSOR_CAP:
+                    cache.popitem(last=False)
+                stored_keys = _PY_LIST([c[0] for c in collected]) if is_dict else _PY_LIST([(c[1], c[2]) for c in collected])
+                cache[cid] = _PY_DICT([
+                    ("path", canonical),
+                    ("obj_id", id(obj)),
+                    ("container_len", total_known),
+                    ("keys", stored_keys),
+                    ("truncated", truncated),
+                    ("created", now_ts),
+                ])
+                end_cursor = u"v1:%s:%d" % (cid, end_idx)
+
+            page_info = _PY_DICT([
+                (u"hasNextPage", has_next),
+                (u"endCursor", end_cursor),
+                (u"totalKnown", total_known),
+            ])
+            if truncated and (not has_next):
+                page_info[u"truncated"] = True
             return _PY_DICT([
                 (u"path", canonical),
                 (u"type", _type_name(obj)),
                 (u"value", _json_safe_value(obj)),
-                (u"entries", entries),
-                (u"total", len(entries)),
+                (u"items", items),
+                (u"pageInfo", page_info),
             ])
 
         def _handle_members_read(body):

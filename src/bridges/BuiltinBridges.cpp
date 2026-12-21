@@ -4,6 +4,7 @@
 #include "bridges/BuiltinBridges.h"
 
 #include "bridge_spi/BridgeRegistry.h"
+#include "bridges/memory_oop/detail/MemoryOopGameBridge.h"
 #include "bridges/native_text/detail/NativeTextGameBridge.h"
 #include "bridges/nwjs/detail/NwjsPluginBridge.h"
 #include "bridges/renpy/detail/RenPyGameBridge.h"
@@ -43,6 +44,9 @@ void registerBuiltinBridges()
         });
         reg.registerFactory(QStringLiteral("native-speedhack"), [](QObject *parent) {
             return std::make_unique<detail::NativeSpeedhackBridge>(parent);
+        });
+        reg.registerFactory(QStringLiteral("memory-oop"), [](QObject *parent) {
+            return std::make_unique<detail::MemoryOopGameBridge>(parent);
         });
 
         reg.registerAssetProvider(QStringLiteral("web"), []() {

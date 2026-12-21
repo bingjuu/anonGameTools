@@ -125,8 +125,22 @@ bool isUrpUnityGame(const QString &gameDir)
     for (const QFileInfo &di : d.entryInfoList(QStringList() << QStringLiteral("*_Data"), QDir::Dirs)) {
         if (QFile::exists(di.absoluteFilePath() + QStringLiteral("/Managed/") + QLatin1String(kUrpDll)))
             return true;
+        QFile sa(di.absoluteFilePath() + QStringLiteral("/ScriptingAssemblies.json"));
+        if (sa.open(QIODevice::ReadOnly)) {
+            const QByteArray body = sa.read(2 * 1024 * 1024);
+            if (body.contains(kUrpDll))
+                return true;
+        }
     }
     return false;
+}
+
+bool isUnity6Il2CppUrpGame(const QString &gameDir)
+{
+    if (gameDir.isEmpty()) return false;
+    if (!isIl2CppGame(gameDir) || !isUrpUnityGame(gameDir)) return false;
+    const UnityVersion ver = detectUnityVersion(gameDir);
+    return ver.valid() && ver.major >= 6000;
 }
 
 bool isPureAscii(const QString &s)

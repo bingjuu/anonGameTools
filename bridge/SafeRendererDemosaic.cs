@@ -41,14 +41,6 @@ namespace UnityTools
             public override int GetHashCode() { return ((Source != null ? Source.GetHashCode() : 0) * 397) ^ (Target != null ? Target.GetHashCode() : 0); }
         }
 
-        internal sealed class FindQuery
-        {
-            public bool Resolved;
-            public MethodInfo Method;
-            public object Arg;
-            public bool TakesArg;
-        }
-
         public sealed class RuntimeEnv
         {
             public Type RendererType;
@@ -58,8 +50,6 @@ namespace UnityTools
             public Type Il2CppTypeHelper;
             public Type DelegateSupportType;
             public Func<IEnumerable<object>> FindRenderersOverride;
-            internal readonly FindQuery _rendererQuery = new FindQuery();
-            internal readonly FindQuery _cubismQuery = new FindQuery();
         }
 
         private static bool _installed;
@@ -86,11 +76,13 @@ namespace UnityTools
         private static readonly object _castCacheLock = new object();
         private static readonly Dictionary<TypePair, MethodInfo> _castMethodCache = new Dictionary<TypePair, MethodInfo>();
         private const long FrameBudgetMs = 4;
-        private static IList _pendingScanRenderers;
+        private static readonly WeakHandleRegistry _pendingHandles = new WeakHandleRegistry(NativeWeakRefOps.CreateRuntimeDefault(), null);
+        private static List<TrackedWeakHandle> _pendingScanRenderers;
         private static int _scanCursor;
-        private static IList _pendingCubismRenderers;
+        private static List<TrackedWeakHandle> _pendingCubismRenderers;
         private static int _cubismCursor;
         public static long FrameBudgetMsOverride = -1;
+        public static int ActivePendingNativeHandleCount { get { return _pendingHandles.ActiveNativeHandleCount; } }
 
         public static float ScanIntervalSeconds = DefaultScanIntervalSeconds;
         public static ConfigFile Config { get { return _config; } }
@@ -110,6 +102,19 @@ namespace UnityTools
             }
         }
 
+        private static void ReleasePendingHandles()
+        {
+            if (_pendingScanRenderers != null)
+                _pendingHandles.ReleaseMany(_pendingScanRenderers);
+            if (_pendingCubismRenderers != null)
+                _pendingHandles.ReleaseMany(_pendingCubismRenderers);
+            _pendingHandles.Clear();
+            _pendingScanRenderers = null;
+            _scanCursor = 0;
+            _pendingCubismRenderers = null;
+            _cubismCursor = 0;
+        }
+
         private static void ClearCleanRenderers()
         {
             _cleanPtrPrimary = new HashSet<long>();
@@ -118,10 +123,7 @@ namespace UnityTools
             _cleanManagedSecondary = new ConditionalWeakTable<object, object>();
             _cleanManagedPrimaryCount = 0;
             _cleanManagedSecondaryCount = 0;
-            _pendingScanRenderers = null;
-            _scanCursor = 0;
-            _pendingCubismRenderers = null;
-            _cubismCursor = 0;
+            ReleasePendingHandles();
         }
 
         private static bool IsCleanRenderer(object renderer, long nativePtr)
@@ -187,6 +189,8 @@ namespace UnityTools
             _activeEnv = null;
             _activeLog = null;
             ClearCleanRenderers();
+            RuntimeIndex.Shared.Clear();
+            UnityCoreReflect.ClearOverrideFindCacheForTests();
             lock (_castCacheLock) { _castMethodCache.Clear(); }
             ScanIntervalSeconds = DefaultScanIntervalSeconds;
             FrameBudgetMsOverride = -1;
@@ -284,10 +288,7 @@ namespace UnityTools
         {
             if (!_enabled || _keywords == null || _keywords.Length == 0 || _activeEnv == null)
             {
-                _pendingScanRenderers = null;
-                _scanCursor = 0;
-                _pendingCubismRenderers = null;
-                _cubismCursor = 0;
+                ReleasePendingHandles();
                 return 0;
             }
 
@@ -296,22 +297,22 @@ namespace UnityTools
             {
                 if (!budgetSliced || !HasPendingSlicedScan)
                 {
+                    ReleasePendingHandles();
                     if (_activeEnv.FindRenderersOverride != null)
                     {
-                        _pendingScanRenderers = ToRawList(_activeEnv.FindRenderersOverride());
+                        _pendingScanRenderers = TrackEnumerable(_activeEnv.FindRenderersOverride());
                         _pendingCubismRenderers = null;
                     }
                     else
                     {
-                        _pendingScanRenderers = EnumerateByType(_activeEnv, _activeEnv.RendererType, _activeEnv._rendererQuery);
-                        _pendingCubismRenderers = EnumerateByType(_activeEnv, _activeEnv.CubismRendererType, _activeEnv._cubismQuery);
+                        _pendingScanRenderers = CaptureTypeWeakHandles(_activeEnv, _activeEnv.RendererType);
+                        _pendingCubismRenderers = CaptureTypeWeakHandles(_activeEnv, _activeEnv.CubismRendererType);
                     }
                     _scanCursor = 0;
                     _cubismCursor = 0;
                     if (!HasPendingSlicedScan)
                     {
-                        _pendingScanRenderers = null;
-                        _pendingCubismRenderers = null;
+                        ReleasePendingHandles();
                         return 0;
                     }
                 }
@@ -328,9 +329,12 @@ namespace UnityTools
                     if (budgetSliced && processedInSlice > 0 && clock.ElapsedMilliseconds >= budgetMs)
                         return disabled;
 
-                    var raw = _pendingScanRenderers[_scanCursor++];
+                    var handle = _pendingScanRenderers[_scanCursor++];
+                    object raw;
+                    bool resolved = _pendingHandles.TryResolve(handle, out raw, requireCurrentEpoch: false, checkMonoAlive: false);
+                    _pendingHandles.Release(handle);
                     ++processedInSlice;
-                    if (ProcessComponentCandidate(raw, rendererType, fallbackType))
+                    if (resolved && ProcessComponentCandidate(raw, rendererType, fallbackType))
                         ++disabled;
                 }
 
@@ -339,23 +343,20 @@ namespace UnityTools
                     if (budgetSliced && processedInSlice > 0 && clock.ElapsedMilliseconds >= budgetMs)
                         return disabled;
 
-                    var raw = _pendingCubismRenderers[_cubismCursor++];
+                    var handle = _pendingCubismRenderers[_cubismCursor++];
+                    object raw;
+                    bool resolved = _pendingHandles.TryResolve(handle, out raw, requireCurrentEpoch: false, checkMonoAlive: false);
+                    _pendingHandles.Release(handle);
                     ++processedInSlice;
-                    if (ProcessComponentCandidate(raw, cubismType, null))
+                    if (resolved && ProcessComponentCandidate(raw, cubismType, null))
                         ++disabled;
                 }
 
-                _pendingScanRenderers = null;
-                _scanCursor = 0;
-                _pendingCubismRenderers = null;
-                _cubismCursor = 0;
+                ReleasePendingHandles();
             }
             catch (Exception error)
             {
-                _pendingScanRenderers = null;
-                _scanCursor = 0;
-                _pendingCubismRenderers = null;
-                _cubismCursor = 0;
+                ReleasePendingHandles();
                 SafeLog(_activeLog, "[SafeRendererDemosaic] Scan failed: " + Unwrap(error).Message);
             }
             return disabled;
@@ -604,75 +605,27 @@ namespace UnityTools
             };
         }
 
-        private static IList EnumerateByType(RuntimeEnv env, Type targetType, FindQuery query)
+        private static List<TrackedWeakHandle> CaptureTypeWeakHandles(RuntimeEnv env, Type targetType)
         {
-            if (env == null || env.ResourcesType == null || targetType == null || query == null) return null;
-
-            if (!query.Resolved)
-            {
-                query.Resolved = true;
-                var monoMethod = env.ResourcesType.GetMethod("FindObjectsOfTypeAll", StaticFlags, null, new[] { typeof(Type) }, null);
-                if (monoMethod != null)
-                {
-                    query.Method = monoMethod;
-                    query.Arg = targetType;
-                    query.TakesArg = true;
-                }
-                else if (env.Il2CppTypeHelper != null)
-                {
-                    var fromMethod = env.Il2CppTypeHelper.GetMethod("From", StaticFlags, null, new[] { typeof(Type) }, null);
-                    if (fromMethod != null)
-                    {
-                        var il2cppType = fromMethod.Invoke(null, new object[] { targetType });
-                        if (il2cppType != null)
-                        {
-                            var il2cppMethod = env.ResourcesType.GetMethod("FindObjectsOfTypeAll", StaticFlags, null, new[] { il2cppType.GetType() }, null);
-                            if (il2cppMethod == null)
-                            {
-                                foreach (var m in env.ResourcesType.GetMethods(StaticFlags))
-                                {
-                                    if (m.Name != "FindObjectsOfTypeAll" || m.IsGenericMethodDefinition) continue;
-                                    var mp = m.GetParameters();
-                                    if (mp.Length == 1 && mp[0].ParameterType.IsInstanceOfType(il2cppType)) { il2cppMethod = m; break; }
-                                }
-                            }
-                            if (il2cppMethod != null)
-                            {
-                                query.Method = il2cppMethod;
-                                query.Arg = il2cppType;
-                                query.TakesArg = true;
-                            }
-                        }
-                    }
-                }
-                if (query.Method == null)
-                {
-                    foreach (var m in env.ResourcesType.GetMethods(StaticFlags))
-                    {
-                        if (m.Name == "FindObjectsOfTypeAll" && m.IsGenericMethodDefinition && m.GetParameters().Length == 0)
-                        {
-                            query.Method = m.MakeGenericMethod(targetType);
-                            query.Arg = null;
-                            query.TakesArg = false;
-                            break;
-                        }
-                    }
-                }
-            }
-
-            if (query.Method == null) return null;
-            var raw = query.Method.Invoke(null, query.TakesArg ? new[] { query.Arg } : null);
-            return ToRawList(raw);
+            if (env == null || targetType == null) return null;
+            var handles = RuntimeIndex.Shared.CaptureWeakHandlesByType(
+                targetType, _pendingHandles, refresh: true,
+                resourcesTypeOverride: env.ResourcesType,
+                il2cppTypeHelperOverride: env.Il2CppTypeHelper);
+            return handles != null && handles.Count > 0 ? handles : null;
         }
 
-        private static IList ToRawList(object raw)
+        private static List<TrackedWeakHandle> TrackEnumerable(IEnumerable<object> items)
         {
-            if (raw == null) return null;
-            var ilist = raw as IList;
-            if (ilist != null && (ilist.IsFixedSize || raw is Array)) return ilist;
-            var list = new List<object>();
-            foreach (var item in EnumerateAny(raw)) list.Add(item);
-            return list;
+            if (items == null) return null;
+            var list = new List<TrackedWeakHandle>();
+            foreach (var item in items)
+            {
+                if (item == null) continue;
+                var h = _pendingHandles.Track(item, checkUnityAlive: true);
+                if (h != null) list.Add(h);
+            }
+            return list.Count > 0 ? list : null;
         }
 
         private static void SubscribeSceneLoaded(RuntimeEnv env, Action<string> log)
@@ -713,7 +666,7 @@ namespace UnityTools
                 }
                 if (handlerArg == null) return;
 
-                if (addMethod != null)
+                if (addMethod != null && UnsafeInteropGuard.IsSafe(addMethod))
                 {
                     try
                     {
@@ -731,9 +684,9 @@ namespace UnityTools
                     }
                 }
 
-                if (prop != null && prop.CanWrite)
+                if (prop != null && prop.CanWrite && UnsafeInteropGuard.IsSafe(prop.GetSetMethod(true)))
                 {
-                    var current = prop.CanRead ? prop.GetValue(null, null) : null;
+                    var current = (prop.CanRead && UnsafeInteropGuard.IsSafe(prop.GetGetMethod(true))) ? prop.GetValue(null, null) : null;
                     var combined = FontFallback.CombineSceneLoadedHandler(current, handlerArg, handlerType, log);
                     if (combined != null)
                     {
@@ -755,15 +708,20 @@ namespace UnityTools
                 foreach (var method in delegateSupportType.GetMethods(StaticFlags))
                 {
                     if (method.Name == "ConvertDelegate" && method.IsGenericMethodDefinition && method.GetParameters().Length == 1)
-                        return method.MakeGenericMethod(targetHandlerType).Invoke(null, new object[] { clrDelegate });
+                    {
+                        var closed = method.MakeGenericMethod(targetHandlerType);
+                        if (UnsafeInteropGuard.IsSafe(closed))
+                            return closed.Invoke(null, new object[] { clrDelegate });
+                    }
                 }
             }
             var implicitOp = targetHandlerType.GetMethod("op_Implicit", StaticFlags, null, new[] { clrDelegate.GetType() }, null);
-            return implicitOp != null ? implicitOp.Invoke(null, new object[] { clrDelegate }) : null;
+            return implicitOp != null && UnsafeInteropGuard.IsSafe(implicitOp) ? implicitOp.Invoke(null, new object[] { clrDelegate }) : null;
         }
 
         private static void OnSceneLoaded<TScene, TMode>(TScene scene, TMode mode)
         {
+            RuntimeIndex.Shared.Invalidate();
             if (!_installed || !_enabled) return;
             if (_activeEnv != null && _activeEnv.CubismRendererType == null && _activeEnv.FindRenderersOverride == null)
                 _activeEnv.CubismRendererType = FontFallback.FindType("Live2D.Cubism.Rendering.CubismRenderer");
@@ -805,7 +763,7 @@ namespace UnityTools
                 }
                 lock (_castCacheLock) { _castMethodCache[key] = closed; }
             }
-            if (closed == null) return obj;
+            if (closed == null || !UnsafeInteropGuard.IsSafe(closed)) return obj;
             try { return closed.Invoke(obj, null); } catch { return obj; }
         }
 
@@ -820,8 +778,9 @@ namespace UnityTools
             }
             var type = collection.GetType();
             var countProp = type.GetProperty("Count", InstanceFlags) ?? type.GetProperty("Length", InstanceFlags);
+            var countGet = countProp != null ? countProp.GetGetMethod(true) : null;
             var getItem = type.GetMethod("get_Item", InstanceFlags, null, new[] { typeof(int) }, null);
-            if (countProp == null || getItem == null) yield break;
+            if (countGet == null || !UnsafeInteropGuard.IsSafe(countGet) || getItem == null || !UnsafeInteropGuard.IsSafe(getItem)) yield break;
             var count = Convert.ToInt32(countProp.GetValue(collection, null));
             for (int i = 0; i < count; ++i) yield return getItem.Invoke(collection, new object[] { i });
         }
@@ -835,7 +794,8 @@ namespace UnityTools
                 if (pathsType != null)
                 {
                     var prop = pathsType.GetProperty("ConfigPath", StaticFlags);
-                    var dir = prop != null ? prop.GetValue(null, null) as string : null;
+                    var getM = prop != null ? prop.GetGetMethod(true) : null;
+                    var dir = (prop != null && getM != null && UnsafeInteropGuard.IsSafe(getM)) ? prop.GetValue(null, null) as string : null;
                     if (!String.IsNullOrEmpty(dir)) return Path.Combine(dir, ConfigFileName);
                 }
             }

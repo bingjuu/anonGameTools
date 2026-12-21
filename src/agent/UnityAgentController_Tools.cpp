@@ -12,6 +12,7 @@ agt::agent::ToolContext UnityAgentController::makeToolContext(const QString &nam
     ctx.lang = m_lang;
     ctx.controller = this;
     ctx.backend = m_turnBackend.get();
+    ctx.appState = &m_appState;
     ctx.complete = [this](const QJsonObject &res, bool isErr, const QJsonObject &img) { completeTool(res, isErr, img); };
     ctx.toolError = [this](const QString &err, const QString &exec, const QJsonObject &extra) { toolError(err, exec, extra); };
     ctx.fail = [this](const QString &reason, const QString &st) { fail(reason, st); };
@@ -22,6 +23,7 @@ agt::agent::ToolContext UnityAgentController::makeToolContext(const QString &nam
     ctx.isRepliedAuthorized = [this](const QString &t, const QJsonObject &a) { return isRepliedAuthorized(t, a); };
     ctx.clearRepliedKey = [this]() { clearRepliedKey(); };
     ctx.sendBridge = [this](const QString &p, const QJsonObject &a, const QString &st) { sendBridge(p, a, st); };
+    ctx.lookupInspection = [this](const QString &oid) { return m_inspections.value(oid); };
     return ctx;
 }
 
@@ -77,7 +79,7 @@ void UnityAgentController::dispatchToolCall(const agt::agent::ToolSpec *spec, co
     env.callId = callId;
     env.rawArguments = rawArguments;
     env.args = m_arguments;
-    env.backendKind = turnBackendKind();
+    env.backendKey = turnBackendKey();
 
     agt::agent::ToolContext ctx = makeToolContext(name, callId, rawArguments);
 
@@ -92,17 +94,12 @@ void UnityAgentController::dispatchToolCall(const agt::agent::ToolSpec *spec, co
         return;
     }
 
-    if (name == QLatin1String("search_types") && m_arguments.value("query").toString().trimmed().isEmpty()) {
-        toolError("query-required");
-        return;
-    }
-
     if (spec->emitWorkEvents) {
         emitWorkEvent(QJsonObject{
             {"phase", "start"},
             {"tool", name},
             {"arguments", m_arguments.isEmpty() ? QJsonValue(rawArguments)
-                                                : agt::agent::SecretMaskingMiddleware::maskSecrets(m_arguments)}
+                                                : agt::agent::SecretMaskingMiddleware::maskSecrets(m_arguments, spec->secretArgKeys)}
         });
     }
 
@@ -116,11 +113,213 @@ void UnityAgentController::dispatchToolCall(const agt::agent::ToolSpec *spec, co
         return;
     }
 
-    if (!spec->handler) {
-        toolError("tool-handler-missing");
+    if (spec->handler) {
+        spec->handler(ctx);
         return;
     }
-    spec->handler(ctx);
+    if (!spec->bridgeRoute.isEmpty()) {
+        execDeclarativeBridgeTool(*spec, ctx);
+        return;
+    }
+    toolError("tool-handler-missing");
+}
+
+void UnityAgentController::execDeclarativeBridgeTool(const agt::agent::ToolSpec &spec, agt::agent::ToolContext &ctx)
+{
+    QJsonObject mappedArgs = m_arguments;
+    if (spec.argMapper) {
+        QString validationError;
+        QJsonObject validationExtra;
+        mappedArgs = spec.argMapper(m_arguments, &validationError, &validationExtra);
+        if (!validationError.isEmpty()) {
+            toolError(validationError, QStringLiteral("not-executed"), validationExtra);
+            return;
+        }
+    }
+    if (spec.confirmPolicy == agt::agent::ConfirmPolicy::KeyInputCard) {
+        toolError(QStringLiteral("key-input-card-requires-custom-handler"));
+        return;
+    }
+    if (spec.confirmPolicy == agt::agent::ConfirmPolicy::ConfirmationCard) {
+        if (!isRepliedAuthorized(spec.name, m_arguments)) {
+            QJsonObject summary = spec.confirmSummaryFn
+                ? spec.confirmSummaryFn(ctx)
+                : QJsonObject{{QStringLiteral("tool"), spec.name},
+                              {QStringLiteral("arguments"), agt::agent::SecretMaskingMiddleware::maskSecrets(mappedArgs, spec.secretArgKeys)}};
+            summary[QStringLiteral("tool")] = spec.name;
+            requestConfirmation(summary);
+            return;
+        }
+        clearRepliedKey();
+    }
+    const QString stage = spec.bridgeStage.isEmpty() ? QStringLiteral("tool") : spec.bridgeStage;
+    sendBridge(spec.bridgeRoute, mappedArgs, stage);
+}
+
+void UnityAgentController::execFindGameStat()
+{
+    const auto hasCap = [this](const char *key) {
+        return m_requestCaps.value(QLatin1String(key)).toObject().value(QLatin1String("status"))
+            == QLatin1String("available");
+    };
+    if (hasTurnBackend() && (hasCap("stats.find") || hasCap("values.search"))) {
+        sendBridge(QStringLiteral("/stats/find"), m_arguments, QStringLiteral("tool"));
+        return;
+    }
+
+    // Honest T1 -> T0 (memory-oop) fallback: ONLY when ALL 4 preconditions hold.
+    if (m_hasUncertainWrite) {
+        completeTool(QJsonObject{
+            {QStringLiteral("fallbackAvailable"), false},
+            {QStringLiteral("reason"), QStringLiteral("memory-oop-blocked-uncertain-write")},
+            {QStringLiteral("candidates"), QJsonArray{}}
+        });
+        return;
+    }
+    const bool hasAntiCheat = m_activeEngineProfile.hasAntiCheat
+        || m_appState.value(QStringLiteral("game")).toObject().value(QStringLiteral("hasAntiCheat")).toBool();
+    if (hasAntiCheat) {
+        completeTool(QJsonObject{
+            {QStringLiteral("fallbackAvailable"), false},
+            {QStringLiteral("reason"), QStringLiteral("memory-oop-blocked-anticheat")},
+            {QStringLiteral("candidates"), QJsonArray{}}
+        });
+        return;
+    }
+
+    const QString curVal = m_arguments.value(QStringLiteral("currentValue")).toVariant().toString().trimmed();
+    const QString compare = m_arguments.value(QStringLiteral("compare")).toString().trimmed().toLower();
+    const QString prevId = m_arguments.value(QStringLiteral("previousSearchId")).toString().trimmed();
+    const QString cursor = m_arguments.value(QStringLiteral("cursor")).toVariant().toString().trimmed();
+    if (!cursor.isEmpty()) {
+        completeTool(QJsonObject{
+            {QStringLiteral("fallbackAvailable"), false},
+            {QStringLiteral("reason"), QStringLiteral("memory-oop-cursor-unsupported-use-narrowing")},
+            {QStringLiteral("hint"), QStringLiteral("Out-of-process memory scan does not support cursor pagination. Ask the user to change the value in-game and pass previousSearchId with currentValue or compare instead of cursor.")},
+            {QStringLiteral("candidates"), QJsonArray{}}
+        });
+        return;
+    }
+    const bool hasValueOrUnknown = !curVal.isEmpty() || compare == QLatin1String("unknown") || !prevId.isEmpty();
+    if (!hasValueOrUnknown) {
+        completeTool(QJsonObject{
+            {QStringLiteral("fallbackAvailable"), false},
+            {QStringLiteral("reason"), QStringLiteral("memory-oop-requires-current-value-or-unknown-scan")},
+            {QStringLiteral("candidates"), QJsonArray{}}
+        });
+        return;
+    }
+
+    if (!m_memoryEngine) {
+        completeTool(QJsonObject{
+            {QStringLiteral("fallbackAvailable"), false},
+            {QStringLiteral("reason"), QStringLiteral("memory-oop-unavailable")},
+            {QStringLiteral("candidates"), QJsonArray{}}
+        });
+        return;
+    }
+    const qint64 targetPid = m_activeEnginePid > 0 ? m_activeEnginePid : m_session.pid;
+    if (targetPid > 0) {
+        QString attachErr;
+        if (!attachMemoryEngineForProfile(targetPid, &attachErr)) {
+            completeTool(QJsonObject{
+                {QStringLiteral("fallbackAvailable"), false},
+                {QStringLiteral("reason"), QStringLiteral("memory-oop-no-valid-target-pid")},
+                {QStringLiteral("candidates"), QJsonArray{}}
+            });
+            return;
+        }
+    } else if (!m_memoryEngine->isAttached()) {
+        completeTool(QJsonObject{
+            {QStringLiteral("fallbackAvailable"), false},
+            {QStringLiteral("reason"), QStringLiteral("memory-oop-no-valid-target-pid")},
+            {QStringLiteral("candidates"), QJsonArray{}}
+        });
+        return;
+    }
+
+    const bool isNarrow = !prevId.isEmpty();
+    QJsonObject locateArgs;
+    locateArgs[QStringLiteral("action")] = isNarrow ? QStringLiteral("narrow") : QStringLiteral("start");
+    locateArgs[QStringLiteral("type")] = QStringLiteral("auto");
+    const QString effectiveCompare = !compare.isEmpty()
+        ? compare
+        : (!curVal.isEmpty() ? QStringLiteral("exact") : QStringLiteral("changed"));
+    locateArgs[QStringLiteral("compare")] = effectiveCompare;
+    if (!curVal.isEmpty()) locateArgs[QStringLiteral("value")] = curVal;
+    const int pageSize = qBound(1, m_arguments.value(QStringLiteral("pageSize")).toInt(
+        m_arguments.value(QStringLiteral("limit")).toInt(24)), 256);
+    locateArgs[QStringLiteral("limit")] = pageSize;
+
+    MemoryCheatEngine *engine = m_memoryEngine.data();
+    const QString searchId = isNarrow
+        ? prevId
+        : QStringLiteral("mem-oop-%1").arg(++m_memFallbackSearchSeq);
+    runAsyncTool(
+        [engine, locateArgs]() -> QJsonObject {
+            return engine->locateValue(locateArgs);
+        },
+        [this, searchId, isNarrow, effectiveCompare, pageSize](const QJsonObject &raw) {
+            if (!raw.value(QStringLiteral("ok")).toBool()) {
+                toolError(raw.value(QStringLiteral("error")).toString(QStringLiteral("memory-oop-scan-failed")),
+                          QStringLiteral("not-executed"), raw);
+                return;
+            }
+            const qint64 totalHits = raw.value(QStringLiteral("totalHits")).toInteger(0);
+            const QString rawNext = raw.value(QStringLiteral("next_action")).toString();
+            QString mappedNext = QStringLiteral("ask_user_to_change");
+            if (rawNext == QLatin1String("ready_to_apply")) {
+                mappedNext = QStringLiteral("mem_apply_value_cheat");
+            } else if (rawNext == QLatin1String("escalate_unknown_scan")) {
+                mappedNext = QStringLiteral("escalate_unknown_scan");
+            }
+
+            QJsonArray cleanCandidates;
+            for (const QJsonValue &v : raw.value(QStringLiteral("candidates")).toArray()) {
+                const QJsonObject src = v.toObject();
+                QJsonObject row;
+                row[QStringLiteral("address")] = src.value(QStringLiteral("address"));
+                if (src.contains(QStringLiteral("moduleOffset"))) row[QStringLiteral("moduleOffset")] = src.value(QStringLiteral("moduleOffset"));
+                if (src.contains(QStringLiteral("type"))) row[QStringLiteral("type")] = src.value(QStringLiteral("type"));
+                if (src.contains(QStringLiteral("value"))) row[QStringLiteral("value")] = src.value(QStringLiteral("value"));
+                row[QStringLiteral("backend")] = QStringLiteral("memory-oop");
+                row[QStringLiteral("idKind")] = QStringLiteral("mem-address");
+                row[QStringLiteral("writable")] = true;
+                cleanCandidates.append(row);
+            }
+
+            const bool requiresNarrowing = (mappedNext != QLatin1String("mem_apply_value_cheat"))
+                || (effectiveCompare == QLatin1String("unknown") && !isNarrow)
+                || (totalHits > pageSize);
+
+            const bool truncated = totalHits > cleanCandidates.size();
+            QJsonObject pageInfo{
+                {QStringLiteral("hasNextPage"), false},
+                {QStringLiteral("endCursor"), QString()},
+                {QStringLiteral("totalKnown"), totalHits}
+            };
+            if (truncated) {
+                pageInfo[QStringLiteral("truncated")] = true;
+            }
+            QJsonObject out{
+                {QStringLiteral("ok"), true},
+                {QStringLiteral("backend"), QStringLiteral("memory-oop")},
+                {QStringLiteral("idKind"), QStringLiteral("mem-address")},
+                {QStringLiteral("searchId"), searchId},
+                {QStringLiteral("totalMatched"), totalHits},
+                {QStringLiteral("narrowed"), isNarrow},
+                {QStringLiteral("requiresNarrowing"), requiresNarrowing},
+                {QStringLiteral("nextAction"), mappedNext},
+                {QStringLiteral("candidates"), cleanCandidates},
+                {QStringLiteral("pageInfo"), pageInfo}
+            };
+            if (truncated) {
+                out[QStringLiteral("truncated")] = true;
+            }
+            if (raw.contains(QStringLiteral("nearbyMirrors"))) out[QStringLiteral("nearbyMirrors")] = raw.value(QStringLiteral("nearbyMirrors"));
+            if (!m_evidence.contains(QStringLiteral("target"))) m_evidence[QStringLiteral("state")] = QStringLiteral("read");
+            completeTool(out);
+        });
 }
 
 void UnityAgentController::execQueryGameDatabase()
@@ -147,8 +346,7 @@ void UnityAgentController::execQueryGameDatabase()
         completeTool(res);
         return;
     }
-    if ((turnBackendKind() == agt::agent::GameBackendKind::RenPy || m_activeEngineProfile.family == engine::RuntimeFamily::RenPy)
-        && m_bridge && m_bridge->bridgeKey() == QLatin1String("renpy") && m_bridge->isConnected()) {
+    if (m_bridge && m_bridge->isConnected() && m_bridge->supportsRuntimeDatabase()) {
         if (!sameSession()) { fail(QStringLiteral("session-changed")); return; }
         if (m_turnBackend) {
             sendBridge(QStringLiteral("/database/summary"), queryArgs, QStringLiteral("tool"));
@@ -284,7 +482,7 @@ void UnityAgentController::execWriteMember()
     if (!path.isEmpty() && !path.first().isString()) {
         const auto step = path.first().toObject();
         bool observed = false;
-        for (const auto &item : inspection["entries"].toArray()) {
+        for (const auto &item : inspection["items"].toArray()) {
             const auto entry = item.toObject();
             if (step.contains("index") && entry.contains("index") && step["index"] == entry["index"]) observed = true;
             if (step.contains("key") && entry.contains("key") && step["key"] == entry["key"]) observed = true;
@@ -304,109 +502,46 @@ void UnityAgentController::execWriteMember()
 
 void UnityAgentController::execDemosaicConfig(bool isSet)
 {
-    const auto wanted = m_arguments.value("module").toString();
-    QJsonArray modules, installed;
-    for (const auto &item : deployment::demosaicConfigs(m_gameDir)) {
-        installed.append(item.toObject().value("module"));
-        if (wanted.isEmpty() || item.toObject().value("module").toString() == wanted) modules.append(item);
+    if (const auto *hooks = activeAgentHooks()) {
+        auto hctx = makeHooksContext();
+        if (hooks->handleDemosaicConfig(hctx, isSet)) return;
     }
-    const bool connected = !m_session.sessionId.isEmpty();
-    if (!isSet) {
-        m_demosaic = {{"modules", modules}, {"log", QJsonArray::fromStringList(boundToolOutput(deployment::demosaicLogLines(m_gameDir)))}};
-        QJsonArray guids;
-        for (const auto &item : modules) guids.append(item.toObject().value("guid"));
-        if (connected && !guids.isEmpty()) sendBridge("/demosaic/config", {{"guids", guids}}, "demosaic-get");
-        else completeTool(m_demosaic);
-        return;
-    }
-    if (wanted.isEmpty() || modules.size() != 1) { toolError("demosaic-module-not-installed", "not-executed", {{"installed", installed}}); return; }
-    const auto module = modules.first().toObject();
-    QHash<QString, QJsonObject> entries;
-    for (const auto &entry : module.value("entries").toArray()) entries.insert(entry.toObject().value("key").toString(), entry.toObject());
-    const auto changes = m_arguments.value("changes").toObject();
-    QJsonArray rows, ignored;
-    for (auto it = changes.begin(); it != changes.end(); ++it) {
-        const bool uud = it.key() == "General/Mozaic search strings";
-        QString value;
-        if (it.value().isArray()) {
-            QStringList items;
-            for (const auto &item : it.value().toArray()) items << item.toVariant().toString();
-            value = items.join(uud ? "/" : ",");
-        } else if (it.value().isBool() || it.value().isDouble()) {
-            value = QString::fromUtf8(QJsonDocument(QJsonArray{it.value()}).toJson(QJsonDocument::Compact)).mid(1).chopped(1);
-        } else if (it.value().isString()) {
-            value = it.value().toString();
-        } else {
-            toolError("value-must-be-text", "not-executed", {{"key", it.key()},
-                {"hint", QStringLiteral("Give each setting's full new value as text (a number or true/false also works; a keyword list may be an array of strings), e.g. {\"%1\":\"%2\"}.")
-                    .arg(it.key(), uud ? QStringLiteral("mozaic/mosaic/censor") : QStringLiteral("mosaic,censored"))}});
-            return;
-        }
-        if (!entries.isEmpty() && !entries.contains(it.key())) { ignored.append(it.key()); continue; }
-        const auto entry = entries.value(it.key());
-        rows.append(QJsonObject{{"key", it.key()}, {"old", entry.value("value")}, {"new", deployment::normalizeDemosaicValue(it.key(), value)},
-                                {"restart", entry.value("applies") == "restart" || (entry.isEmpty() && module.value("module") == "DumbType")}});
-    }
-    if (rows.isEmpty()) {
-        completeTool({{"executed", false}, {"state", "not-executed"}, {"module", module.value("module")}, {"ignored", ignored},
-                      {"hint", QStringLiteral("None of these keys is in this module's config; use the Section/Key names from get_demosaic_config.")}});
-        return;
-    }
-    m_demosaic = {{"module", module.value("module")}, {"guid", module.value("guid")}, {"cfg", module.value("cfg")}, {"changes", rows}, {"ignored", ignored}};
-    if (!isRepliedAuthorized(QStringLiteral("set_demosaic_config"), m_arguments)) {
-        requestConfirmation({{"tool", "set_demosaic_config"}, {"module", module.value("module")}, {"changes", rows}});
-        return;
-    }
-    clearRepliedKey(); applyDemosaicConfig();
+    toolError(QStringLiteral("demosaic-config-unsupported"));
 }
 
 void UnityAgentController::execSetDemosaicModules()
 {
-    const auto known = deployment::demosaicModules(m_session.runtime == "il2cpp");
-    QJsonArray modules, dropped;
-    for (const auto &item : m_arguments.value("modules").toArray()) (known.contains(item.toString()) ? modules : dropped).append(item);
-    m_arguments["modules"] = modules; m_arguments["dropped"] = dropped;
-    if (!isRepliedAuthorized(QStringLiteral("set_demosaic_modules"), m_arguments)) {
-        requestConfirmation({{"tool", "set_demosaic_modules"}, {"modules", modules}});
-        return;
+    if (const auto *hooks = activeAgentHooks()) {
+        auto hctx = makeHooksContext();
+        if (hooks->handleSetDemosaicModules(hctx, m_arguments)) return;
     }
-    clearRepliedKey(); saveDemosaicModules();
+    toolError(QStringLiteral("demosaic-modules-unsupported"));
 }
 
 void UnityAgentController::execInspectDemosaicScene()
 {
-    auto args = m_arguments;
-    QJsonArray modules, guids;
-    if (!m_gameDir.isEmpty()) {
-        modules = deployment::demosaicConfigs(m_gameDir);
-        for (const auto &item : modules) {
-            const auto guid = item.toObject().value("guid").toString();
-            if (!guid.isEmpty()) guids.append(guid);
-        }
+    if (const auto *hooks = activeAgentHooks()) {
+        auto hctx = makeHooksContext();
+        if (hooks->handleInspectDemosaicScene(hctx)) return;
     }
-    m_demosaic = {{"modules", modules}};
-    if (!guids.isEmpty()) args["configGuids"] = guids;
-    sendBridge(QStringLiteral("/mosaic/inspect"), args, QStringLiteral("mosaic-inspect"));
+    sendBridge(QStringLiteral("/mosaic/inspect"), m_arguments, QStringLiteral("mosaic-inspect"));
 }
 
 void UnityAgentController::execApplyDemosaicLive()
 {
     const bool revert = m_arguments.value("revert").toBool();
-    const auto backendKind = turnBackendKind();
+    const auto *hooks = activeAgentHooks();
     if (!revert) {
         const auto actions = m_arguments.value("actions").toArray();
         if (actions.isEmpty()) { toolError("actions-required"); return; }
         for (const auto &item : actions) {
             const auto a = item.toObject();
-            const auto mode = a.value("mode").toString().trimmed().toLower();
             const auto id = a.value("objectId").toString();
-            const bool webDirectId = (backendKind == agt::agent::GameBackendKind::WebCdp)
-                && ((mode == QLatin1String("set-switch") && a.value("switchId").toInt(0) > 0)
-                    || (mode == QLatin1String("hide-picture") && a.value("pictureId").toInt(0) > 0));
-            if (!webDirectId && (id.isEmpty() || !m_observedObjects.contains(id))) {
+            const bool directAllowed = m_bridge && m_bridge->allowsUnobservedMosaicAction(a);
+            if (!directAllowed && (id.isEmpty() || !m_observedObjects.contains(id))) {
                 QJsonObject extra;
-                if (backendKind != agt::agent::GameBackendKind::Unity) {
-                    extra["hint"] = QStringLiteral("Run find_mosaic_candidates or query_game_database again in this request.");
+                if (!hooks || !hooks->releasesBridgeResourcesOnTaskEnd()) {
+                    extra["hint"] = QStringLiteral("Run inspect_demosaic_scene or query_game_database again in this request.");
                 } else if (m_releasedObjects.contains(id)) {
                     extra["hint"] = QStringLiteral("This objectId came from an earlier request and has been released. Run inspect_demosaic_scene again in this request.");
                 }
@@ -416,16 +551,13 @@ void UnityAgentController::execApplyDemosaicLive()
         }
     }
     if (!isRepliedAuthorized(QStringLiteral("apply_demosaic_live"), m_arguments)) {
-        QJsonObject summary{{"tool", "apply_demosaic_live"}};
-        if (revert) {
-            summary["revert"] = true;
-            if (!m_arguments.value("batchId").toString().isEmpty()) summary["batchId"] = m_arguments.value("batchId");
-            if (m_arguments.value("all").toBool()) summary["all"] = true;
-        } else {
-            const auto actions = m_arguments.value("actions").toArray();
-            summary["actions"] = actions;
-            summary["count"] = actions.size();
-        }
+        const auto *spec = agt::agent::ToolRegistry::instance().find(QStringLiteral("apply_demosaic_live"));
+        const auto callId = m_call.value(QStringLiteral("id")).toString();
+        const auto rawArgs = m_call.value(QStringLiteral("function")).toObject().value(QStringLiteral("arguments")).toString();
+        auto ctx = makeToolContext(QStringLiteral("apply_demosaic_live"), callId, rawArgs);
+        QJsonObject summary = (spec && spec->confirmSummaryFn)
+            ? spec->confirmSummaryFn(ctx)
+            : QJsonObject{{QStringLiteral("tool"), QStringLiteral("apply_demosaic_live")}};
         requestConfirmation(summary);
         return;
     }
@@ -436,83 +568,32 @@ void UnityAgentController::execApplyDemosaicLive()
 
 void UnityAgentController::execInspectGameCode()
 {
-    const auto mode = m_arguments.value("mode").toString().trimmed().toLower();
-    if (mode != "find_refs" && mode != "read_method") { toolError("invalid-code-inspect-mode"); return; }
-    const bool hasMonoCodeCap = m_requestCaps.value("code").toObject().value("status").toString() == "available";
-    const bool isIl2Cpp = !hasMonoCodeCap && (
-        m_session.runtime.compare(QStringLiteral("il2cpp"), Qt::CaseInsensitive) == 0
-        || m_requestCaps.value("runtime").toString().compare(QStringLiteral("il2cpp"), Qt::CaseInsensitive) == 0
-        || (!m_gameDir.isEmpty() && deployment::isIl2CppGame(m_gameDir)));
-    if (mode == "find_refs") {
-        const auto q = m_arguments.value("query").toString().trimmed();
-        if (q.isEmpty()) { toolError("query-required"); return; }
-        if (!isIl2Cpp) { sendBridge(QStringLiteral("/code/inspect"), m_arguments, QStringLiteral("code-inspect")); return; }
-        const int limit = m_arguments.value("limit").toInt() > 0 ? m_arguments.value("limit").toInt() : 25;
-        const int offset = qMax(0, m_arguments.value("offset").toInt());
-        if (m_requestCaps.value("types.search").toObject().value("status").toString() == "available") {
-            sendBridge(QStringLiteral("/types/search"), QJsonObject{{"query", q}, {"offset", offset}}, QStringLiteral("code-inspect-il2cpp-refs"));
-            return;
-        }
-        const QString gameDir = m_gameDir;
-        runAsyncTool(
-            [gameDir, q, limit, offset]() -> QJsonObject {
-                const auto meta = hostinspect::searchIl2CppMetadataStrings(gameDir, q, limit, offset);
-                return QJsonObject{{"mode", "find_refs"}, {"runtime", "il2cpp"}, {"query", q}, {"metadataStrings", meta}, {"types", QJsonArray{}}};
-            },
-            [this](const QJsonObject &out) {
-                if (!m_evidence.contains("target")) m_evidence["state"] = "read";
-                completeTool(out);
-            });
-        return;
+    if (const auto *hooks = activeAgentHooks()) {
+        auto hctx = makeHooksContext();
+        if (hooks->handleInspectGameCode(hctx)) return;
     }
-    const auto typeName = m_arguments.value("type").toString().trimmed();
-    if (typeName.isEmpty()) { toolError("type-required"); return; }
-    if (!isIl2Cpp) {
-        if (m_arguments.value("method").toString().trimmed().isEmpty()) { toolError("method-required"); return; }
-        sendBridge(QStringLiteral("/code/inspect"), m_arguments, QStringLiteral("code-inspect"));
-        return;
-    }
-    if (m_requestCaps.value("types.search").toObject().value("status").toString() == "available") {
-        sendBridge(QStringLiteral("/types/search"), QJsonObject{{"query", typeName}, {"offset", 0}}, QStringLiteral("code-inspect-il2cpp-method"));
-        return;
-    }
-    if (!m_evidence.contains("target")) m_evidence["state"] = "read";
-    completeTool(QJsonObject{
-        {"mode", "read_method"}, {"runtime", "il2cpp"}, {"ilAvailable", false},
-        {"type", typeName}, {"method", m_arguments.value("method").toString().trimmed()}, {"types", QJsonArray{}},
-        {"note", QStringLiteral("Native IL2CPP builds compile C# to native code and do not contain managed IL bodies. Use inspect_game_code with mode \"find_refs\" (global-metadata.dat string literals) or inspect_game_progression to trace conditions and state.")}
-    });
+    sendBridge(QStringLiteral("/code/inspect"), m_arguments, QStringLiteral("code-inspect"));
 }
 
 void UnityAgentController::execApplyGameCheats()
 {
     const auto actions = m_arguments.value("actions").toArray();
     if (actions.isEmpty()) { toolError("cheat-actions-required"); return; }
-    const auto backendKind = turnBackendKind();
-    const bool isUnityBackend = (backendKind == agt::agent::GameBackendKind::Unity);
+    const bool noclipNeedsTarget = m_bridge && m_bridge->noclipRequiresTarget();
     for (const auto &item : actions) {
         const auto action = item.toObject();
         const auto actionType = action.value("type").toString(action.value("mode").toString()).trimmed().toLower();
         const auto id = action.value("objectId").toString();
         const bool enabled = action.contains("enabled") ? action.value("enabled").toBool(true) : true;
-        if (!isUnityBackend) {
-            const bool webNoclipOk = (backendKind == agt::agent::GameBackendKind::WebCdp
-                && m_requestCaps.value(QStringLiteral("adapter")).toString() == QLatin1String("rpgmaker"));
-            const bool supported = actionType == QLatin1String("batch-write")
-                || actionType == QLatin1String("freeze")
-                || actionType == QLatin1String("unfreeze")
-                || actionType == QLatin1String("clear-all")
-                || (actionType == QLatin1String("noclip") && webNoclipOk);
-            if (!supported) {
-                toolError(QStringLiteral("unsupported-cheat-action"), QStringLiteral("not-executed"), QJsonObject{
-                    {QStringLiteral("actionType"), actionType},
-                    {QStringLiteral("backend"), backendKind == agt::agent::GameBackendKind::WebCdp ? QStringLiteral("web-cdp") : QStringLiteral("renpy")}
-                });
-                return;
-            }
+        if (m_bridge && !m_bridge->supportsCheatAction(actionType, m_requestCaps)) {
+            toolError(QStringLiteral("unsupported-cheat-action"), QStringLiteral("not-executed"), QJsonObject{
+                {QStringLiteral("actionType"), actionType},
+                {QStringLiteral("backend"), m_bridge->bridgeKey()}
+            });
+            return;
         }
         const bool needsTarget = actionType == "batch-write" || actionType == "freeze" || actionType == "teleport"
-            || ((actionType == "noclip" && isUnityBackend) && enabled)
+            || (actionType == "noclip" && noclipNeedsTarget && enabled)
             || (actionType == "hook" && enabled);
         if (needsTarget && (id.isEmpty() || !m_observedObjects.contains(id))) {
             toolError("target-not-observed", "not-executed", m_releasedObjects.contains(id)
@@ -529,7 +610,14 @@ void UnityAgentController::execApplyGameCheats()
         }
     }
     if (!isRepliedAuthorized(QStringLiteral("apply_game_cheats"), m_arguments)) {
-        requestConfirmation({{"tool", "apply_game_cheats"}, {"actions", actions}, {"count", actions.size()}});
+        const auto *spec = agt::agent::ToolRegistry::instance().find(QStringLiteral("apply_game_cheats"));
+        const auto callId = m_call.value(QStringLiteral("id")).toString();
+        const auto rawArgs = m_call.value(QStringLiteral("function")).toObject().value(QStringLiteral("arguments")).toString();
+        auto ctx = makeToolContext(QStringLiteral("apply_game_cheats"), callId, rawArgs);
+        QJsonObject summary = (spec && spec->confirmSummaryFn)
+            ? spec->confirmSummaryFn(ctx)
+            : QJsonObject{{QStringLiteral("tool"), QStringLiteral("apply_game_cheats")}, {QStringLiteral("actions"), actions}, {QStringLiteral("count"), actions.size()}};
+        requestConfirmation(summary);
         return;
     }
     clearRepliedKey();
@@ -538,7 +626,8 @@ void UnityAgentController::execApplyGameCheats()
 
 void UnityAgentController::execBridgeRoutedTool(const QString &name, const QString &route)
 {
-    if (name == QLatin1String("find_objects") || name == QLatin1String("search_values")) {
+    const auto *spec = agt::agent::ToolRegistry::instance().find(name);
+    if (name == QLatin1String("find_objects")) {
         const auto raw = m_arguments.take("offset");
         const double value = raw.toDouble(-1);
         m_findOffset = raw.isDouble() && value >= 0 && value == std::floor(value) && value < 2147483647 ? int(value) : 0;
@@ -554,68 +643,49 @@ void UnityAgentController::execBridgeRoutedTool(const QString &name, const QStri
         if (!observed) { toolError("entry-not-observed"); return; }
     }
     const auto objectId = m_arguments.value("objectId").toString();
-    const bool hookOn = name == QLatin1String("set_method_hook") && m_arguments.value("enabled").toBool();
-    if (name == QLatin1String("inspect_object") || name == QLatin1String("read_member") || name == QLatin1String("invoke_method") || hookOn) {
+    if (name == QLatin1String("inspect_object") || name == QLatin1String("read_member") || name == QLatin1String("invoke_method")) {
         if (objectId.isEmpty() || !m_observedObjects.contains(objectId)) {
             toolError("target-not-observed", "not-executed", m_releasedObjects.contains(objectId)
                 ? QJsonObject{{"hint", QStringLiteral("This objectId came from an earlier request and has been released. Find the object again with find_objects in this request.")}} : QJsonObject{});
             return;
         }
     }
-    if (name == QLatin1String("invoke_method") || hookOn) {
-        if (!m_inspections.contains(objectId)) { toolError("target-inspection-required"); return; }
+    if (name == QLatin1String("invoke_method") && !m_inspections.contains(objectId)) {
+        toolError("target-inspection-required");
+        return;
     }
-    const bool hook = name == QLatin1String("set_method_hook");
-    if (name == QLatin1String("set_game_speed")) {
-        const double rawMult = m_arguments.value(QStringLiteral("multiplier")).toDouble(-1.0);
-        if (!m_arguments.value(QStringLiteral("multiplier")).isDouble() || !std::isfinite(rawMult) || rawMult <= 0.0) {
-            toolError(QStringLiteral("invalid-multiplier"), QStringLiteral("not-executed"), QJsonObject{
-                {QStringLiteral("hint"), QStringLiteral("set_game_speed requires a positive finite numeric multiplier, e.g. {\"multiplier\":2.0}.")}
-            });
+
+    QJsonObject mappedArgs = m_arguments;
+    if (spec && spec->argMapper) {
+        QString validationError;
+        QJsonObject validationExtra;
+        mappedArgs = spec->argMapper(m_arguments, &validationError, &validationExtra);
+        if (!validationError.isEmpty()) {
+            toolError(validationError, QStringLiteral("not-executed"), validationExtra);
             return;
         }
     }
-    if (name == QLatin1String("invoke_method") || name == QLatin1String("send_game_command") || name == QLatin1String("set_game_speed") || hook) {
+
+    if (spec && spec->confirmPolicy == agt::agent::ConfirmPolicy::ConfirmationCard) {
         if (!isRepliedAuthorized(name, m_arguments)) {
-            QJsonObject summary{{"tool", name}};
-            if (name == QLatin1String("invoke_method") || hook) {
-                const auto methodId = m_arguments.value("methodId").toString();
-                QString methodName = methodId;
-                summary["targetType"] = shortTypeName(m_inspections.value(objectId).value("type").toString());
-                for (const auto &item : m_inspections.value(objectId).value("methods").toArray()) {
-                    if (item.toObject().value("methodId").toString() == methodId) {
-                        methodName = item.toObject().value("name").toString(methodId);
-                        if (hook && item.toObject().contains("declaringType"))
-                            summary["targetType"] = shortTypeName(item.toObject().value("declaringType").toString());
-                    }
-                }
-                for (const auto &item : m_hooks) {
-                    if (item.toObject().value("methodId").toString() == methodId) {
-                        methodName = item.toObject().value("name").toString(methodId);
-                        summary["targetType"] = shortTypeName(item.toObject().value("declaringType").toString());
-                    }
-                }
-                summary["methodName"] = methodName;
-                if (hook) summary["enabled"] = m_arguments.value("enabled").toBool();
-                else summary["arguments"] = m_arguments.value("arguments");
-            } else if (name == QLatin1String("set_game_speed")) {
-                summary["multiplier"] = m_arguments.value("multiplier");
-            } else {
-                summary["cmd"] = m_arguments.value("cmd");
-            }
+            const auto callId = m_call.value(QStringLiteral("id")).toString();
+            const auto rawArgs = m_call.value(QStringLiteral("function")).toObject().value(QStringLiteral("arguments")).toString();
+            auto ctx = makeToolContext(name, callId, rawArgs);
+            QJsonObject summary = spec->confirmSummaryFn
+                ? spec->confirmSummaryFn(ctx)
+                : QJsonObject{{QStringLiteral("tool"), name}};
+            summary[QStringLiteral("tool")] = name;
             requestConfirmation(summary);
             return;
         }
         clearRepliedKey();
     }
-    if (name == QLatin1String("set_game_speed") && turnBackendKind() == agt::agent::GameBackendKind::None) {
+    if (name == QLatin1String("set_game_speed") && !hasTurnBackend()) {
         m_stage = QStringLiteral("command");
         setState(QStringLiteral("reading"));
         applyAppTool(QStringLiteral("set_game_speed"));
         return;
     }
-    sendBridge(route, m_arguments,
-               name == QLatin1String("invoke_method") || hook ? QStringLiteral("invoke")
-             : name == QLatin1String("send_game_command") || name == QLatin1String("set_game_speed") ? QStringLiteral("command")
-             : QStringLiteral("tool"));
+    const QString stage = (spec && !spec->bridgeStage.isEmpty()) ? spec->bridgeStage : QStringLiteral("tool");
+    sendBridge(route, mappedArgs, stage);
 }

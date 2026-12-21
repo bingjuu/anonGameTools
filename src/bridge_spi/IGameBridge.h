@@ -6,12 +6,14 @@
 #include "bridge_spi/BridgeCapabilities.h"
 #include "bridge_spi/BridgeRpcEnvelope.h"
 #include "bridge_spi/BridgeTypes.h"
+#include "detect/EngineDescriptor.h"
 #include "detect/EngineDetector.h"
 #include "foundation/ConfigManager.h"
 
 #include <QByteArray>
 #include <QJsonObject>
 #include <QObject>
+#include <QPair>
 #include <QString>
 #include <QStringList>
 #include <QVariantMap>
@@ -64,6 +66,7 @@ public:
     ~IGameBridge() override = default;
 
     virtual QString bridgeKey() const = 0;
+    virtual engine::BridgeFacets facets() const;
     virtual EngineCapabilities capabilities() const = 0;
     virtual BridgeState state() const = 0;
     virtual GameSession session() const = 0;
@@ -71,6 +74,7 @@ public:
     virtual bool isConnected() const { return state() == BridgeState::Connected; }
     virtual bool isAttaching() const { return state() == BridgeState::Attaching; }
     virtual bool isAttached(qint64 pid = 0) const;
+    virtual bool matchesSession(const GameSession &expected) const;
 
     virtual BridgeLaunchResult launchAndAttach(const BridgeLaunchParams &params);
     virtual void attachExisting(const BridgeAttachParams &params,
@@ -116,6 +120,23 @@ public:
     virtual bool acceptResponse(const CheatResponse &response) const;
 
     virtual QString transportTag() const { return bridgeKey(); }
+    virtual QString liveBackendTag() const { return bridgeKey(); }
+    virtual QPair<QString, QString> liveReadyBadge() const { return {}; }
+    virtual bool prefersAsyncDetach() const { return false; }
+    virtual bool usesPidScopedDetach() const { return false; }
+    virtual bool supportsLazyLiveAttach() const { return false; }
+    virtual bool reportsConfigUpdateFailure() const { return false; }
+    virtual bool lastAttachSkippedOptional() const { return false; }
+    virtual bool notifiesSessionEndOnCleanup() const { return false; }
+    virtual bool allowSpeedFallbackOnAttachFailure() const { return false; }
+    virtual bool supportsRuntimeDatabase() const;
+    virtual bool supportsGameDatabaseTool() const;
+    virtual bool needsBeforeValueOnAddWrite() const { return false; }
+    virtual bool allowsUnobservedMosaicAction(const QJsonObject &) const { return false; }
+    virtual bool supportsCheatAction(const QString &, const QJsonObject &) const { return true; }
+    virtual bool noclipRequiresTarget() const { return false; }
+    virtual QString agentPromptHint() const { return {}; }
+    virtual QJsonObject normalizedAgentCapabilities(const QJsonObject &rawOverride = {}) const;
     virtual QVariantMap diagnostics() const { return {}; }
 
 signals:

@@ -51,6 +51,7 @@ namespace UnityTools
 
         public override void Load()
         {
+            UnsafeInteropGuard.InitializeFromBepInEx(Paths.BepInExRootPath, Log.LogInfo, Log.LogWarning);
             NullableValue.NativeBoxedUnwrapper = Il2CppNativeRuntime.TryUnwrapBoxedNullable;
             SceneLoadedShim.InstallSceneLoadedUnstripShim(UnityHostReflect.SceneManagerType, Log.LogInfo, Log.LogWarning);
             FontFallback.EnqueueMainThread = action => Queue.Enqueue(action);
@@ -66,6 +67,7 @@ namespace UnityTools
                 return;
             }
             AddComponent<BridgeDispatcher>();
+            RuntimeIndex.EnsureSceneLifecycleHooks();
             // 失焦时 Unity 按 runInBackground=false 暂停 player loop，排队的桥接请求会一直等到超时
             UnityCoreReflect.TrySetRunInBackground(true);
             access = new Il2CppObjectAccess();
@@ -143,6 +145,7 @@ namespace UnityTools
                 IsAlive = Il2CppObjectAccess.Alive,
                 SameObject = Il2CppObjectAccess.Same,
                 IsField = Il2CppObjectAccess.FieldBacked,
+                TryReadMember = access.TryNativeMemberReadForBridge,
                 FindRenderers = () => FindLoadedIl2Cpp(UnityHostReflect.RendererType, project: false),
                 FindGraphics = () => FindLoadedIl2Cpp(Type.GetType("UnityEngine.UI.Graphic, UnityEngine.UI"), project: false),
                 FindCameras = () => FindLoadedIl2Cpp(UnityHostReflect.CameraType, project: false),
@@ -204,9 +207,9 @@ namespace UnityTools
 
         private static IEnumerable<object> FindIl2CppUiObjects(Type textType)
         {
-            var items = UnityCoreReflect.FindObjectsOfTypeAll(textType);
+            var items = RuntimeIndex.Shared.ByType(textType);
             if (items == null) yield break;
-            for (int i = 0; i < items.Length; ++i)
+            for (int i = 0; i < items.Count; ++i)
                 yield return items[i];
         }
 
@@ -268,13 +271,17 @@ namespace UnityTools
             }
             if (!readNative && fallbackProp != null)
             {
-                try
+                var getter = fallbackProp.GetGetMethod(true);
+                if (getter != null && UnsafeInteropGuard.IsSafe(getter))
                 {
-                    var projected = access.ProjectForBridge(native);
-                    if (projected != null && textType.IsInstanceOfType(projected))
-                        text = fallbackProp.GetValue(projected, null) as string;
+                    try
+                    {
+                        var projected = access.ProjectForBridge(native);
+                        if (projected != null && textType.IsInstanceOfType(projected))
+                            text = fallbackProp.GetValue(projected, null) as string;
+                    }
+                    catch { }
                 }
-                catch { }
             }
             return text;
         }
@@ -349,6 +356,7 @@ namespace UnityTools
                 IsAlive = Il2CppObjectAccess.Alive,
                 SameObject = Il2CppObjectAccess.Same,
                 IsField = Il2CppObjectAccess.FieldBacked,
+                TryReadMember = access.TryNativeMemberReadForBridge,
                 NameOf = SafeNameOfIl2Cpp,
                 FindMonoBehaviours = () => FindLoadedIl2Cpp(UnityHostReflect.MonoBehaviourType, gameOnly: true),
                 FindScriptableObjects = FindLoadedScriptableObjectsIl2Cpp,
@@ -376,11 +384,11 @@ namespace UnityTools
 
         private static IEnumerable<object> FindLoadedTextAssetsIl2Cpp()
         {
-            object[] items;
-            try { items = UnityCoreReflect.FindObjectsOfTypeAll(UnityHostReflect.TextAssetType); }
+            List<object> items;
+            try { items = RuntimeIndex.Shared.TextAssets(); }
             catch { yield break; }
             if (items == null) yield break;
-            for (int i = 0; i < items.Length; ++i)
+            for (int i = 0; i < items.Count; ++i)
             {
                 object ta = null;
                 try
@@ -396,11 +404,11 @@ namespace UnityTools
 
         private static IEnumerable<object> FindLoadedGameObjectsIl2Cpp()
         {
-            object[] items;
-            try { items = UnityCoreReflect.FindObjectsOfTypeAll(UnityHostReflect.GameObjectType); }
+            List<object> items;
+            try { items = RuntimeIndex.Shared.GameObjects(); }
             catch { yield break; }
             if (items == null) yield break;
-            for (int i = 0; i < items.Length; ++i)
+            for (int i = 0; i < items.Count; ++i)
             {
                 object go = null;
                 try
@@ -417,11 +425,11 @@ namespace UnityTools
 
         private static IEnumerable<object> FindLoadedScriptableObjectsIl2Cpp()
         {
-            object[] items;
-            try { items = UnityCoreReflect.FindObjectsOfTypeAll(UnityHostReflect.ScriptableObjectType); }
+            List<object> items;
+            try { items = RuntimeIndex.Shared.ScriptableObjects(); }
             catch { yield break; }
             if (items == null) yield break;
-            for (int i = 0; i < items.Length; ++i)
+            for (int i = 0; i < items.Count; ++i)
             {
                 object projected = null;
                 try
@@ -439,11 +447,11 @@ namespace UnityTools
         private static IEnumerable<object> FindLoadedIl2Cpp(Type type, bool gameOnly = false, bool project = true)
         {
             if (type == null) yield break;
-            object[] items;
-            try { items = UnityCoreReflect.FindObjectsOfTypeAll(type); }
+            List<object> items;
+            try { items = RuntimeIndex.Shared.ByType(type); }
             catch { yield break; }
             if (items == null) yield break;
-            for (int i = 0; i < items.Length; ++i)
+            for (int i = 0; i < items.Count; ++i)
             {
                 object found = null;
                 try
@@ -485,7 +493,7 @@ namespace UnityTools
                     IncludeCodeInspector = false
                 });
             }
-            if (path == "/objects/release" && args["all"].AsBool) { entries.Clear(); statFinder.Clear(); }
+            if (path == "/objects/release" && args["all"].AsBool) { entries.Clear(); statFinder.Clear(); RuntimeIndex.Shared.Clear(); }
             if (path.StartsWith("/objects/", StringComparison.Ordinal)) return access.Execute(path.Substring(9), args);
             return BridgeRouter.DispatchCommonRoute(path, args, commonRoutes)
                 ?? BridgeRouter.Unavailable("capability-unavailable");
@@ -499,6 +507,7 @@ namespace UnityTools
             access?.Clear();
             entries?.Clear();
             statFinder.Clear();
+            RuntimeIndex.Shared.Clear();
         }
     }
 
@@ -570,7 +579,7 @@ namespace UnityTools
                 var prop = sceneManagerType.GetProperty("sceneLoaded", staticFlags);
                 var getMethod = sceneManagerType.GetMethod("get_sceneLoaded", staticFlags) ?? (prop != null ? prop.GetGetMethod(true) : null);
                 var setMethod = sceneManagerType.GetMethod("set_sceneLoaded", staticFlags) ?? (prop != null ? prop.GetSetMethod(true) : null);
-                if (getMethod == null || setMethod == null) return false;
+                if (getMethod == null || setMethod == null || !UnsafeInteropGuard.IsSafe(getMethod) || !UnsafeInteropGuard.IsSafe(setMethod)) return false;
                 var setParams = setMethod.GetParameters();
                 if (setParams.Length != 1) return false;
                 var handlerType = setParams[0].ParameterType;

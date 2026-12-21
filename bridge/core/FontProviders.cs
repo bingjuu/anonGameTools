@@ -174,7 +174,12 @@ namespace UnityTools
             if (FontReflectionOps.IsUnityNull(uguiText)) return null;
             var members = GetUguiTextMembers(uguiText.GetType());
             if (members == null || members.GetText == null) return null;
-            try { return members.GetText.Invoke(uguiText, null) as string; } catch { return null; }
+            try
+            {
+                object raw;
+                return UnsafeInteropGuard.TryInvoke(members.GetText, uguiText, null, out raw) ? raw as string : null;
+            }
+            catch { return null; }
         }
 
         // ---- SDF Shader Fidelity ----
@@ -251,8 +256,9 @@ namespace UnityTools
             {
                 try
                 {
-                    var found = findMethod.Invoke(null, new object[] { names[i] });
-                    if (!FontReflectionOps.IsUnityNull(found)) return found;
+                    object found;
+                    if (UnsafeInteropGuard.TryInvoke(findMethod, null, new object[] { names[i] }, out found) && !FontReflectionOps.IsUnityNull(found))
+                        return found;
                 }
                 catch { }
             }
@@ -451,14 +457,15 @@ namespace UnityTools
         {
             try
             {
+                object ignored;
                 if (!isActive)
                 {
-                    if (members.SetAllDirty != null) members.SetAllDirty.Invoke(txt, null);
+                    if (members.SetAllDirty != null) UnsafeInteropGuard.TryInvoke(members.SetAllDirty, txt, null, out ignored);
                     return;
                 }
-                if (members.ForceMeshUpdate0 != null) { members.ForceMeshUpdate0.Invoke(txt, null); return; }
-                if (members.ForceMeshUpdate2 != null) { members.ForceMeshUpdate2.Invoke(txt, new object[] { false, false }); return; }
-                if (members.SetAllDirty != null) { members.SetAllDirty.Invoke(txt, null); }
+                if (members.ForceMeshUpdate0 != null && UnsafeInteropGuard.TryInvoke(members.ForceMeshUpdate0, txt, null, out ignored)) return;
+                if (members.ForceMeshUpdate2 != null && UnsafeInteropGuard.TryInvoke(members.ForceMeshUpdate2, txt, new object[] { false, false }, out ignored)) return;
+                if (members.SetAllDirty != null) UnsafeInteropGuard.TryInvoke(members.SetAllDirty, txt, null, out ignored);
             }
             catch { }
         }
@@ -468,11 +475,9 @@ namespace UnityTools
             try
             {
                 var staticProp = tmpSettingsType.GetProperty("defaultFontAsset", FontReflectionOps.StaticFlags);
-                if (staticProp != null && staticProp.CanRead)
-                {
-                    var val = staticProp.GetValue(null, null);
-                    if (!FontReflectionOps.IsUnityNull(val)) return val;
-                }
+                object val;
+                if (staticProp != null && UnsafeInteropGuard.TryGetPropertyValue(staticProp, null, null, out val) && !FontReflectionOps.IsUnityNull(val))
+                    return val;
             }
             catch { }
             return FontReflectionOps.GetMemberValue(settingsInstance, "m_defaultFontAsset")
@@ -525,11 +530,9 @@ namespace UnityTools
                     return;
                 }
                 var prop = type.GetProperty(memberName, FontReflectionOps.StaticFlags);
-                if (prop != null && prop.CanRead)
-                {
-                    var val = prop.GetValue(null, null);
-                    if (val != null) FontReflectionOps.ClearCollection(val);
-                }
+                object propVal;
+                if (prop != null && UnsafeInteropGuard.TryGetPropertyValue(prop, null, null, out propVal) && propVal != null)
+                    FontReflectionOps.ClearCollection(propVal);
             }
             catch { }
         }
@@ -545,7 +548,7 @@ namespace UnityTools
                 else
                 {
                     var prop = eventManagerType.GetProperty("ON_FONT_ASSET_CHANGED", FontReflectionOps.StaticFlags);
-                    if (prop != null && prop.CanRead) evObj = prop.GetValue(null, null);
+                    if (prop != null) UnsafeInteropGuard.TryGetPropertyValue(prop, null, null, out evObj);
                 }
                 if (evObj == null) return;
                 foreach (var m in evObj.GetType().GetMethods(FontReflectionOps.InstanceFlags))
@@ -554,8 +557,9 @@ namespace UnityTools
                     var p = m.GetParameters();
                     if (p.Length == 2 && p[0].ParameterType == typeof(bool) && p[1].ParameterType.IsInstanceOfType(targetFont))
                     {
-                        m.Invoke(evObj, new[] { (object)true, targetFont });
-                        return;
+                        object ignored;
+                        if (UnsafeInteropGuard.TryInvoke(m, evObj, new[] { (object)true, targetFont }, out ignored))
+                            return;
                     }
                 }
             }
@@ -592,7 +596,11 @@ namespace UnityTools
             if (members == null || members.GetFont == null || members.SetFont == null) return false;
 
             object currentFont;
-            try { currentFont = members.GetFont.Invoke(textComponent, null); }
+            try
+            {
+                if (!UnsafeInteropGuard.TryInvoke(members.GetFont, textComponent, null, out currentFont))
+                    return false;
+            }
             catch { return false; }
 
             var probeStr = new string(nonAscii.ToArray());
@@ -644,7 +652,9 @@ namespace UnityTools
 
             try
             {
-                members.SetFont.Invoke(textComponent, new[] { bestFallback });
+                object ignored;
+                if (!UnsafeInteropGuard.TryInvoke(members.SetFont, textComponent, new[] { bestFallback }, out ignored))
+                    return false;
                 ++_uguiSwapCount;
                 return true;
             }
@@ -674,16 +684,19 @@ namespace UnityTools
             hasCoverageApi = false;
             var missing = new List<char>();
             var cov = GetFontCoverageMembers(font.GetType());
-            if (cov == null || (cov.HasCharacter == null && cov.GetCharacterInfo2 == null))
+            bool canHasChar = cov != null && cov.HasCharacter != null && UnsafeInteropGuard.IsSafe(cov.HasCharacter);
+            bool canGetInfo = cov != null && cov.GetCharacterInfo2 != null && UnsafeInteropGuard.IsSafe(cov.GetCharacterInfo2);
+            if (!canHasChar && !canGetInfo)
                 return missing;
 
             hasCoverageApi = true;
             if (cov.RequestChars1 != null)
             {
-                try { cov.RequestChars1.Invoke(font, new object[] { probeString }); } catch { }
+                object ignored;
+                try { UnsafeInteropGuard.TryInvoke(cov.RequestChars1, font, new object[] { probeString }, out ignored); } catch { }
             }
 
-            if (cov.HasCharacter != null)
+            if (canHasChar)
             {
                 var arg = new object[1];
                 for (int i = 0; i < chars.Count; ++i)
@@ -691,8 +704,9 @@ namespace UnityTools
                     arg[0] = chars[i];
                     try
                     {
-                        var ok = cov.HasCharacter.Invoke(font, arg);
-                        if (!(ok is bool) || !(bool)ok) missing.Add(chars[i]);
+                        object ok;
+                        if (!UnsafeInteropGuard.TryInvoke(cov.HasCharacter, font, arg, out ok) || !(ok is bool) || !(bool)ok)
+                            missing.Add(chars[i]);
                     }
                     catch
                     {
@@ -709,8 +723,9 @@ namespace UnityTools
                 outArgs[1] = null;
                 try
                 {
-                    var ok = cov.GetCharacterInfo2.Invoke(font, outArgs);
-                    if (!(ok is bool) || !(bool)ok) missing.Add(chars[i]);
+                    object ok;
+                    if (!UnsafeInteropGuard.TryInvoke(cov.GetCharacterInfo2, font, outArgs, out ok) || !(ok is bool) || !(bool)ok)
+                        missing.Add(chars[i]);
                 }
                 catch
                 {
@@ -823,8 +838,8 @@ namespace UnityTools
             for (int i = 0; i < names.Length; ++i)
             {
                 var prop = type.GetProperty(names[i], FontReflectionOps.InstanceFlags);
-                if (prop != null && prop.CanRead && prop.GetIndexParameters().Length == 0)
-                    return target => prop.GetValue(target, null);
+                if (prop != null && prop.GetIndexParameters().Length == 0 && UnsafeInteropGuard.IsSafeProperty(prop, true, false))
+                    return target => { object v; return UnsafeInteropGuard.TryGetPropertyValue(prop, target, null, out v) ? v : null; };
                 var field = type.GetField(names[i], FontReflectionOps.InstanceFlags);
                 if (field != null)
                     return target => field.GetValue(target);

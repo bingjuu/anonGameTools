@@ -13,8 +13,16 @@ agt::agent::ToolAvailabilityContext UnityAgentController::buildAvailabilityConte
     ctx.gameDir = m_gameDir;
     ctx.hasMemoryEngine = (m_memoryEngine != nullptr);
     ctx.hasGameDatabase = (m_gameDatabase != nullptr);
-    ctx.renpyBridgeConnected = (m_bridge && m_bridge->bridgeKey() == QLatin1String("renpy") && m_bridge->isConnected());
-    ctx.isNonUnityBridge = (ctx.runtime == QLatin1String("web-cdp") || ctx.runtime == QLatin1String("renpy"));
+    const auto *hooks = activeAgentHooks();
+    const auto *desc = agt::detect::findEngineDescriptorForProfile(m_activeEngineProfile);
+    ctx.supportsDemosaicConfigTools = (hooks && hooks->supportsDemosaicConfigTools());
+    ctx.supportsIl2CppCodeFallback = (hooks && hooks->supportsIl2CppCodeFallback());
+    ctx.supportsRuntimeDatabase = (m_bridge && m_bridge->isConnected() && m_bridge->supportsRuntimeDatabase())
+        || (desc && desc->supportsRuntimeDatabase);
+    const bool bridgeSupportsDbTool = m_bridge && m_bridge->isConnected() && m_bridge->supportsGameDatabaseTool();
+    const bool profileSupportsDbTool = desc && desc->supportsGameDatabaseTool;
+    ctx.supportsGameDatabaseTool = ctx.hasGameDatabase || ctx.supportsRuntimeDatabase
+        || bridgeSupportsDbTool || profileSupportsDbTool;
     ctx.activeEngineProfile = m_activeEngineProfile;
     ctx.activeEnginePid = m_activeEnginePid;
     return ctx;
@@ -41,34 +49,33 @@ QString UnityAgentController::start(const QString &request, const GameSession &s
 
     m_turnBackend.reset();
     m_session = session;
-    const QString boundKey = (m_bridge && m_bridge->isConnected()) ? m_bridge->bridgeKey() : QString();
-    if (!m_session.sessionId.isEmpty() && boundKey == QLatin1String("unity")
-        && m_session.sessionId == m_bridge->session().sessionId
-        && m_session.pid == m_bridge->session().pid
-        && m_session.runtime == m_bridge->session().runtime
-        && m_session.token == m_bridge->session().token) {
-        m_turnBackend = agt::agent::createBridgeBackend(m_bridge.data());
-        m_requestCaps = m_capabilities;
-    } else if (boundKey == QLatin1String("web-cdp")) {
-        const GameSession bs = m_bridge->session();
-        m_turnBackend = agt::agent::createBridgeBackend(m_bridge.data());
-        m_session = GameSession{};
-        m_session.pid = bs.pid > 0 ? bs.pid : m_activeEnginePid;
-        m_session.port = bs.port;
-        m_session.runtime = QStringLiteral("web-cdp");
-        m_session.sessionId = QStringLiteral("webcdp:%1:%2").arg(m_session.port).arg(m_session.pid);
-        m_requestCaps = m_turnBackend ? m_turnBackend->normalizeCapabilities(m_bridge->capabilities().raw) : QJsonObject{};
-    } else if (boundKey == QLatin1String("renpy")) {
-        const GameSession bs = m_bridge->session();
-        m_turnBackend = agt::agent::createBridgeBackend(m_bridge.data());
-        m_session = GameSession{};
-        m_session.pid = bs.pid > 0 ? bs.pid : m_activeEnginePid;
-        m_session.port = bs.port;
-        m_session.runtime = QStringLiteral("renpy");
-        m_session.sessionId = bs.sessionId.isEmpty()
-            ? QStringLiteral("renpy:%1:%2").arg(m_session.port).arg(m_session.pid)
-            : QStringLiteral("renpy:%1").arg(bs.sessionId);
-        m_requestCaps = m_turnBackend ? m_turnBackend->normalizeCapabilities(m_bridge->capabilities().raw) : QJsonObject{};
+    if (m_bridge && m_bridge->isConnected()
+        && engine::hasFacet(m_bridge->facets(), engine::BridgeFacet::AgentRpc)) {
+        const auto *bridgeHooks = agt::agent::BackendHooksRegistry::instance().find(m_bridge->bridgeKey());
+        const bool strictSession = bridgeHooks && bridgeHooks->requiresExplicitSessionStart();
+        if (strictSession) {
+            if (!m_session.sessionId.isEmpty() && m_bridge->matchesSession(m_session)) {
+                m_turnBackend = agt::agent::createBridgeBackend(m_bridge.data());
+                m_requestCaps = m_turnBackend
+                    ? m_turnBackend->normalizeCapabilities(m_capabilities.isEmpty() ? m_bridge->capabilities().raw : m_capabilities)
+                    : QJsonObject{};
+            } else {
+                m_session = {};
+                m_requestCaps = {};
+            }
+        } else {
+            const GameSession bs = m_bridge->session();
+            m_turnBackend = agt::agent::createBridgeBackend(m_bridge.data());
+            m_session = bs;
+            if (m_session.pid <= 0) m_session.pid = m_activeEnginePid;
+            if (m_session.runtime.isEmpty()) m_session.runtime = m_bridge->bridgeKey();
+            if (m_session.sessionId.isEmpty()) {
+                m_session.sessionId = QStringLiteral("%1:%2:%3").arg(m_bridge->bridgeKey()).arg(m_session.port).arg(m_session.pid);
+            }
+            m_requestCaps = m_turnBackend
+                ? m_turnBackend->normalizeCapabilities(m_capabilities.isEmpty() ? m_bridge->capabilities().raw : m_capabilities)
+                : QJsonObject{};
+        }
     } else {
         m_session = {};
         m_requestCaps = {};
@@ -83,12 +90,13 @@ QString UnityAgentController::start(const QString &request, const GameSession &s
     m_visionStripRetried = false;
     m_taskId = QUuid::createUuid().toString(QUuid::WithoutBraces);
     m_evidence = {}; m_calls = {}; m_callIndex = 0; m_bridgeId.clear(); m_stage.clear();
+    m_settledBridgeIds.clear();
     m_observedObjects.clear(); m_inspections.clear(); m_snapshots.clear(); m_uncertainRequest.clear();
     m_pendingConfirmation = {}; m_findKey.clear(); m_findResult = {}; m_demosaic = {};
     m_mwState.resetForNewTask();
 
-    const auto backendKind = turnBackendKind();
-    const QString sessionKey = QStringLiteral("%1|%2|%3").arg(int(backendKind)).arg(m_session.sessionId).arg(m_session.port);
+    const QString backendKey = turnBackendKey();
+    const QString sessionKey = QStringLiteral("%1|%2|%3").arg(backendKey, m_session.sessionId).arg(m_session.port);
     if (m_capsSessionKey != sessionKey) {
         m_capabilitiesFetched = false;
         m_capsSessionKey = sessionKey;
@@ -111,17 +119,11 @@ QString UnityAgentController::start(const QString &request, const GameSession &s
              providers.isEmpty() ? QStringLiteral("none") : providers.join(QStringLiteral(", ")),
              consoles.isEmpty() ? QStringLiteral("none") : consoles.join(QStringLiteral(", ")));
 
-    const QString demosaic = (m_gameDir.isEmpty() || backendKind == agt::agent::GameBackendKind::WebCdp || backendKind == agt::agent::GameBackendKind::RenPy) ? QString() : [&] {
-        const bool il2cpp = m_appState.value("game").toObject().value("runtime") == "il2cpp";
-        const auto selected = ConfigManager::loadDemosaicModulesForGame(m_gameDir, deployment::defaultDemosaicModules(m_gameDir, il2cpp));
-        return QStringLiteral("Demosaic modules (take effect on the next launch): current %1; available for this runtime %2.\n"
-            "When the user says a mosaic is still there or something vanished, troubleshoot it yourself without asking the user to press hotkeys: "
-            "1) call inspect_demosaic_scene FIRST to inspect renderers, material slots, shader properties/keywords, camera effects, switches, demosaic configs and logs in one shot (do NOT call capture_game_screenshot in parallel in step 1; capture a screenshot only after inspection/removal if visual verification is actually needed) (fallback: find_mosaic_candidates, get_demosaic_config, run_demosaic_action); "
-            "2) remove mosaics live in one batch with apply_demosaic_live (use revert:true if something vanished), or change the narrowest persistent module setting with set_demosaic_config (both show one confirmation card); "
-            "3) verify the mosaic is gone and nothing else (characters, UI) vanished (inspect_demosaic_scene / run_demosaic_action rescan / capture_game_screenshot); "
-            "4) report plainly what you changed and whether it applied live or needs a scene reload or game restart.\n").arg(
-            selected.isEmpty() ? QStringLiteral("none") : selected.join(QStringLiteral(", ")), deployment::demosaicModules(il2cpp).join(QStringLiteral(", ")));
-    }();
+    QString demosaic;
+    QString hookRouting;
+    if (const auto *hooks = activeAgentHooks()) {
+        hooks->enrichPrompt(m_appState, m_requestCaps, m_gameDir, allowedNow, m_session, demosaic, hookRouting);
+    }
 
     QString gameDbContext;
     if (allowedNow.contains(QStringLiteral("query_game_database"))) {
@@ -135,15 +137,15 @@ QString UnityAgentController::start(const QString &request, const GameSession &s
                 .arg(m_gameDatabase->items.size() + m_gameDatabase->weapons.size() + m_gameDatabase->armors.size() + m_gameDatabase->skills.size())
                 .arg(m_gameDatabase->events.size())
                 .arg(m_gameDatabase->demosaicHints.size());
-        } else if (backendKind == agt::agent::GameBackendKind::RenPy) {
+        } else if (m_bridge && m_bridge->isConnected() && m_bridge->supportsRuntimeDatabase()) {
             gameDbContext = QStringLiteral(
-                "Ren'Py runtime database index is available via query_game_database (script namemap labels, store/persistent variables, and demosaic hints). "
+                "Live runtime database index is available via query_game_database (script labels, store/persistent variables, and demosaic hints). "
                 "Call query_game_database FIRST for script labels, flags, and built-in demosaic switches.\n");
         }
     }
 
     QString preAttachedContext;
-    if (backendKind == agt::agent::GameBackendKind::None && m_memoryEngine && m_memoryEngine->isAttached()) {
+    if (!hasTurnBackend() && m_memoryEngine && m_memoryEngine->isAttached()) {
         const auto proc = m_memoryEngine->attachedProcess();
         const QString effEngine = proc.engineHint.isEmpty() ? QStringLiteral("native") : proc.engineHint;
         preAttachedContext = QStringLiteral(
@@ -154,52 +156,15 @@ QString UnityAgentController::start(const QString &request, const GameSession &s
     }
 
     QString backendRouting;
-    if (backendKind == agt::agent::GameBackendKind::Unity && !m_session.sessionId.isEmpty()) {
-        backendRouting = capabilities
-            + QStringLiteral("Task routing (prefer these compound tools first; fall back to fine-grained tools below only if needed):\n"
-                "- Stats, currency, HP, MP, stamina, ammo, inventory, affection, level, flags, or hidden fields: ALWAYS try find_game_stat first (set includePlayerPrefs:true when needed) → write_member or apply_game_cheats (batch-write / freeze). "
-                "find_game_stat automatically checks backing fields up to depth 5 (including Nullable<T>, ACTk Obscured*, ReactiveProperty, and native collections), PlayerPrefs, AND live UI text labels (e.g. \"好感度 37.7%\" with automatic % and 0..1 ratio matching) even on obfuscated IL2CPP games (field_Public_*).\n"
-                "- Obfuscated / UI-only results: if find_game_stat returns uiMatches with the exact displayed value and the user only asked for the current value (not a modification), answer directly without wasted probing; if the user wants to modify it and candidates has no direct writable field, try find_game_stat(currentValue=\"37.7\") (or \"37.7%\") without query/category or jump straight to mem_attach_game + mem_locate_value with the extracted number. "
-                "inspect_object already returns inline \"value\" previews for scalar, Nullable<T>, enum, and short-string fields — never call read_member repeatedly on fields already previewed in inspect_object.\n"
-                "- Demosaic: call inspect_demosaic_scene FIRST (do NOT call capture_game_screenshot in step 1; only capture a screenshot after inspection/removal if visual verification is actually needed) → apply_demosaic_live (or set_demosaic_config for persistent module settings) → verify or revert.\n"
-                "- Unremovable / Baked-In Mosaic Rule: distinguish runtime-removable mosaics (dedicated overlay renderer/UI graphic, mosaic shader/material/property/keyword, camera post-effect, or code switch) from baked-in / unremovable mosaics (pixelation drawn directly into CG textures, Live2D texture atlases, sprites, or pre-rendered video). "
-                "When inspect_demosaic_scene reports strongCount == 0 / assessment == \"no-runtime-mosaic-detected\" (and installed demosaic plugins also report 0 real mosaic hits), do at most 1 confirming search_types or inspect_game_code check for mosaic|censor|syusei|bokashi (if code tools are available). "
-                "If that also returns 0 real matches and active character/CG renderers use standard shaders (such as Live2D Cubism/Unlit, Sprites/Default, or URP/Lit), STOP immediately and tell the user clearly and directly that no runtime mosaic mechanism exists in this game — the mosaic is baked into the textures/CG and cannot be removed by runtime demosaic (requires an external uncensored texture patch). NEVER loop trying random keywords or inspecting unrelated UI components.\n"
-                "- God mode, infinite ammo/stamina, noclip, teleport, or combat hooks: inspect_player_and_world → apply_game_cheats (hook / freeze / noclip / teleport / teleport-back / clear-all).\n"
-                "- Walkthrough, story conditions, achievements, or next-stage triggers: inspect_game_progression + inspect_game_code (find_refs then read_method with filter) in parallel.\n")
-            + (allowedNow.contains(QStringLiteral("search_types"))
-                ? QStringLiteral("Where to start (fine-grained fallback): for non-stat custom types or methods, use search_types with one focused keyword (English, Japanese kanji/kana, or Romaji such as \"Gold\", \"koukando\", \"好感度\", \"okane\", \"save\", \"data\") → find_objects (type = returned fullName) ")
-                : QStringLiteral("Where to start (fine-grained fallback): call find_objects first, e.g. {\"type\":\"PlayerData\"} (short class name or object name filter) "))
-            + QStringLiteral(
-                "→ inspect_object (read inline \"value\" previews first; call read_member only when needed). For a plain question, answer as soon as you have the value; answer small talk directly without tools. "
-                "find_objects returns 20 per page; when total is large, narrow down with another keyword instead of paging through; when hasMore is true you cannot conclude the target does not exist.\n")
-            + (allowedNow.contains(QStringLiteral("search_values"))
-                ? QStringLiteral("If you know the value shown on screen and find_game_stat missed it, you can also use search_values with the current value and narrow down with searchId after the value changes.\n") : QString());
-    } else if (backendKind == agt::agent::GameBackendKind::WebCdp) {
-        const QString adapter = m_requestCaps.value(QStringLiteral("adapter")).toString(QStringLiteral("generic-web"));
-        const QString hint = m_requestCaps.value(QStringLiteral("engineHint")).toString(adapter);
-        backendRouting = capabilities
-            + QStringLiteral("Active backend: Web CDP Bridge (adapter: %1, engine: %2). "
-                "Talk directly to the live JavaScript runtime using the compound tools (query_game_database, find_game_stat, search_values, inspect_object, read_member, write_member, inspect_game_progression, apply_game_cheats, find_mosaic_candidates, apply_demosaic_live, set_game_speed) — do NOT use V8 memory scanning (mem_*) while the Web CDP Bridge is connected.\n"
-                "Task routing:\n"
-                "- Switches, variables, items, event conditions, and demosaic hints: call query_game_database FIRST (0ms host-side index), then read/write directly.\n"
-                "- Stats, gold, HP, variables, switches: call find_game_stat (or search_values when searching by current number) → write_member or apply_game_cheats (confirmation card and readback verification apply).\n"
-                "- Progression / map / passage / flags: call inspect_game_progression.\n"
-                "- Demosaic: call find_mosaic_candidates (discovers RPG Maker switches, pictures, PixiJS filters/sprites, and DOM/CSS layers) → apply_demosaic_live (supports set-switch and layer hiding; never modifies image files on disk; use revert:true to restore).\n"
-                "- Speed: call set_game_speed.\n")
-                .arg(adapter, hint);
-    } else if (backendKind == agt::agent::GameBackendKind::RenPy) {
-        const QString pyVer = m_requestCaps.value(QStringLiteral("pythonVersion")).toString(QStringLiteral("unknown"));
-        backendRouting = capabilities
-            + QStringLiteral("Active backend: Ren'Py Bridge (Python %1). "
-                "Talk directly to renpy.store and persistent variables using the compound tools (query_game_database, find_game_stat, search_values, inspect_object, read_member, write_member, inspect_game_progression, apply_game_cheats, find_mosaic_candidates, apply_demosaic_live) — do NOT use memory scanning (mem_*) while the Ren'Py Bridge is connected.\n"
-                "Task routing:\n"
-                "- Script labels, store/persistent overview, and demosaic hints: call query_game_database FIRST.\n"
-                "- Stats, money, affection, flags in renpy.store / persistent: call find_game_stat first (or search_values when searching by current number) → write_member or apply_game_cheats (confirmation card and readback verification apply).\n"
-                "- Script location, active screen, store/persistent flags: call inspect_game_progression.\n"
-                "- Demosaic: call find_mosaic_candidates (discovers both overlay image tags and mosaic/censor switches in store/persistent) → apply_demosaic_live (supports set-switch and overlay hiding; never modifies image files on disk; use revert:true to restore).\n"
-                "- Speed: call set_game_speed (when available).\n")
-                .arg(pyVer);
+    if (hasTurnBackend()) {
+        if (!hookRouting.isEmpty()) {
+            backendRouting = capabilities + hookRouting;
+        } else if (m_bridge) {
+            const QString hint = m_bridge->agentPromptHint();
+            backendRouting = hint.isEmpty()
+                ? (capabilities + QStringLiteral("Active backend: %1 SPI Bridge. Use the provided compound bridge tools directly.\n").arg(backendKey))
+                : (capabilities + hint);
+        }
     }
 
     const bool zh = m_lang == 1;
@@ -234,7 +199,7 @@ QString UnityAgentController::start(const QString &request, const GameSession &s
         + QStringLiteral("Tool rules: when a tool returns an error, read its hint and fix the arguments; never resend an identical call, and never retry a result with retryable:false as-is.\n"
         "Choosing the target: when there are several candidates, compare their ranked scores, inline preview values, field names, and type names (SaveData, PlayData, Player and the like usually beat UI display or debug objects; only call inspect_object or read_member on ambiguous candidates whose value is not already shown). "
         "Only if you still cannot decide, use ask_user: write the question and its options in %1 plain words with current values, e.g. %2; do not paste full type names or object ids.\n"
-        "Changing values: set means set to the target value, add means add to the current value; never mix them up. Before changing, inspect and read the original value. For write_member, invoke_method, send_game_command, set_game_speed, set_method_hook, apply_demosaic_live, apply_game_cheats, mem_apply_value_cheat and mem_apply_code_patch, anonGameTools first shows the user a confirmation card and runs the call only after the user confirms: "
+        "Changing values: set means set to the target value, add means add to the current value; never mix them up. Before changing, inspect and read the original value. For write_member, invoke_method, send_game_command, set_game_speed, apply_demosaic_live, apply_game_cheats, mem_apply_value_cheat and mem_apply_code_patch, anonGameTools first shows the user a confirmation card and runs the call only after the user confirms: "
         "if the result contains cancelledByUser, do not retry the same operation; if it contains userReply, first understand what the user meant — if they agree, call again with exactly the same arguments; if they want a change, call with the new arguments; otherwise answer normally. anonGameTools reads before writing and reads back independently after writing; judge success only from tool evidence.\n"
         "Object rules: only use objectIds discovered or returned by reads in the current task; objectIds from earlier requests have been released, so find the objects again in each new request. inspect only describes and never calls property getters automatically; only read reads the given member. Do not treat display text or playData snapshots as real writable data. Locate collection items by observed keys or indexes; structs are written back along the parent path by the Bridge — do not change a copy and report success. Use text for integers and decimals; null is not the same as an empty string; object references are not addresses.\n")
             .arg(replyLanguage, zh ? QStringLiteral("「你说的是存档里的金币（1200），还是商店里的代币（35）？」") : QStringLiteral("\"Do you mean the gold in your save (1200) or the shop tokens (35)?\""))

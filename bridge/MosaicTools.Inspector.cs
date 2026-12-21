@@ -12,10 +12,115 @@ namespace UnityTools
     // 多信号一步式去马赛克诊断（POST /mosaic/inspect，4 ms 帧预算协作让出）
     public static class MosaicInspector
     {
+        private const int MaxInspectorCacheEntries = 2048;
+
         private sealed class ScoredRow
         {
             public int Score;
+            public int Order;
             public JSONObject Row;
+        }
+
+        // Fixed-size Top-K min-heap: keeps at most K highest-scoring rows in O(N log K) time and O(K) memory.
+        private sealed class TopKMinHeap
+        {
+            private readonly int _capacity;
+            private readonly List<ScoredRow> _heap;
+            private int _totalSeen;
+            private int _seq;
+
+            public TopKMinHeap(int capacity)
+            {
+                _capacity = Math.Max(1, capacity);
+                _heap = new List<ScoredRow>(_capacity);
+            }
+
+            public int TotalSeen { get { return _totalSeen; } }
+            public int Count { get { return _heap.Count; } }
+
+            public void Push(int score, JSONObject row)
+            {
+                ++_totalSeen;
+                var item = new ScoredRow { Score = score, Order = ++_seq, Row = row };
+                if (_heap.Count < _capacity)
+                {
+                    _heap.Add(item);
+                    SiftUp(_heap.Count - 1);
+                    return;
+                }
+                if (IsBetter(item, _heap[0]))
+                {
+                    _heap[0] = item;
+                    SiftDown(0);
+                }
+            }
+
+            public void MergeFrom(TopKMinHeap other)
+            {
+                if (other == null) return;
+                _totalSeen += other._totalSeen;
+                for (int i = 0; i < other._heap.Count; ++i)
+                {
+                    var item = other._heap[i];
+                    if (_heap.Count < _capacity)
+                    {
+                        _heap.Add(item);
+                        SiftUp(_heap.Count - 1);
+                    }
+                    else if (IsBetter(item, _heap[0]))
+                    {
+                        _heap[0] = item;
+                        SiftDown(0);
+                    }
+                }
+            }
+
+            public JSONArray ToDescendingJsonArray()
+            {
+                var sorted = new List<ScoredRow>(_heap);
+                sorted.Sort((a, b) =>
+                {
+                    int cmp = b.Score.CompareTo(a.Score);
+                    return cmp != 0 ? cmp : a.Order.CompareTo(b.Order);
+                });
+                var arr = new JSONArray();
+                for (int i = 0; i < sorted.Count; ++i) arr.Add(sorted[i].Row);
+                return arr;
+            }
+
+            private static bool IsBetter(ScoredRow candidate, ScoredRow incumbent)
+            {
+                if (candidate.Score != incumbent.Score) return candidate.Score > incumbent.Score;
+                return candidate.Order < incumbent.Order;
+            }
+
+            private void SiftUp(int idx)
+            {
+                while (idx > 0)
+                {
+                    int parent = (idx - 1) >> 1;
+                    // Min-heap root holds the WORST item among the top K.
+                    if (!IsBetter(_heap[parent], _heap[idx])) break;
+                    var tmp = _heap[parent]; _heap[parent] = _heap[idx]; _heap[idx] = tmp;
+                    idx = parent;
+                }
+            }
+
+            private void SiftDown(int idx)
+            {
+                int count = _heap.Count;
+                while (true)
+                {
+                    int left = (idx << 1) + 1;
+                    int right = left + 1;
+                    int worst = idx;
+                    if (left < count && IsBetter(_heap[worst], _heap[left])) worst = left;
+                    if (right < count && IsBetter(_heap[worst], _heap[right])) worst = right;
+                    if (worst == idx) break;
+                    var tmp = _heap[idx]; _heap[idx] = _heap[worst]; _heap[worst] = tmp;
+                    idx = worst;
+                }
+            }
         }
 
         private sealed class ShaderApiMethods
@@ -27,12 +132,12 @@ namespace UnityTools
 
         private sealed class InspectCache
         {
-            public readonly Dictionary<int, List<JSONNode>> ShaderPropCache = new Dictionary<int, List<JSONNode>>();
-            public readonly Dictionary<int, List<string>> MaterialKwCache = new Dictionary<int, List<string>>();
+            public readonly BoundedLruCache<int, List<JSONNode>> ShaderPropCache = new BoundedLruCache<int, List<JSONNode>>(MaxInspectorCacheEntries);
+            public readonly BoundedLruCache<int, List<string>> MaterialKwCache = new BoundedLruCache<int, List<string>>(MaxInspectorCacheEntries);
             public readonly Dictionary<Type, List<MemberInfo>> SwitchTypeCache = new Dictionary<Type, List<MemberInfo>>();
             public readonly Dictionary<Type, MethodInfo> InstanceIdCache = new Dictionary<Type, MethodInfo>();
             public readonly Dictionary<Type, ShaderApiMethods> ShaderApiCache = new Dictionary<Type, ShaderApiMethods>();
-            public readonly Dictionary<string, int> ShaderCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+            public readonly BoundedLruCache<string, int> ShaderCounts = new BoundedLruCache<string, int>(MaxInspectorCacheEntries, StringComparer.Ordinal);
         }
 
         public static IEnumerable<JSONNode> InspectFrames(JSONNode args, MosaicHost host)
@@ -42,10 +147,10 @@ namespace UnityTools
             var includeAll = args != null && args["includeAll"].AsBool;
             var limit = args != null && args["limit"].AsInt > 0 ? Math.Min(args["limit"].AsInt, 200) : 50;
 
-            var rendererRows = new List<ScoredRow>();
-            var weakRendererRows = new List<ScoredRow>();
-            var cameraRows = new List<ScoredRow>();
-            var switchRows = new List<ScoredRow>();
+            var rendererRows = new TopKMinHeap(limit);
+            var weakRendererRows = new TopKMinHeap(limit);
+            var cameraRows = new TopKMinHeap(limit);
+            var switchRows = new TopKMinHeap(limit);
             var unsupported = new JSONArray();
             var cache = new InspectCache();
 
@@ -148,12 +253,12 @@ namespace UnityTools
                 }
             }
 
-            int strongCount = rendererRows.Count + cameraRows.Count + switchRows.Count;
-            int weakIgnoredCount = includeAll ? 0 : weakRendererRows.Count;
+            int strongCount = rendererRows.TotalSeen + cameraRows.TotalSeen + switchRows.TotalSeen;
+            int weakIgnoredCount = includeAll ? 0 : weakRendererRows.TotalSeen;
             if (includeAll)
-                rendererRows.AddRange(weakRendererRows);
+                rendererRows.MergeFrom(weakRendererRows);
 
-            var topShaderPairs = new List<KeyValuePair<string, int>>(cache.ShaderCounts);
+            var topShaderPairs = cache.ShaderCounts.SnapshotPairs();
             topShaderPairs.Sort((a, b) =>
             {
                 int cmp = b.Value.CompareTo(a.Value);
@@ -175,10 +280,10 @@ namespace UnityTools
             overview["eikanya"] = BuildEikanyaStatus();
 
             result["sceneOverview"] = overview;
-            result["renderers"] = SortAndCap(rendererRows, limit);
-            result["totalRenderers"] = rendererRows.Count;
-            result["cameraEffects"] = SortAndCap(cameraRows, limit);
-            result["switches"] = SortAndCap(switchRows, limit);
+            result["renderers"] = rendererRows.ToDescendingJsonArray();
+            result["totalRenderers"] = rendererRows.TotalSeen;
+            result["cameraEffects"] = cameraRows.ToDescendingJsonArray();
+            result["switches"] = switchRows.ToDescendingJsonArray();
             result["strongCount"] = strongCount;
             result["weakIgnoredCount"] = weakIgnoredCount;
             result["uniqueShadersScanned"] = cache.ShaderCounts.Count;
@@ -206,29 +311,14 @@ namespace UnityTools
             return host.Project(raw);
         }
 
+        // Static-only status: T1 inspect_demosaic_scene NEVER reflects live DemosaicEngine.Instance or calls DemosaicBridge.Action("status").
         private static JSONObject BuildEikanyaStatus()
         {
             var status = new JSONObject();
+            status["loaded"] = DemosaicBridge.IsLoaded;
             status["available"] = DemosaicBridge.ActionsAvailable;
-            if (DemosaicBridge.ActionsAvailable)
-            {
-                try
-                {
-                    var snap = DemosaicBridge.Action(new JSONObject { ["action"] = "status" });
-                    var running = snap != null && snap["error"].Value != "eikanya-not-running" && snap["error"].Value != "eikanya-not-loaded";
-                    status["running"] = running;
-                    if (running)
-                    {
-                        if (snap["processed"] != null) status["processed"] = snap["processed"];
-                        if (snap["scanning"] != null) status["scanning"] = snap["scanning"];
-                    }
-                }
-                catch { status["running"] = false; }
-            }
-            else
-            {
-                status["running"] = false;
-            }
+            status["blockedOnUnity6Urp"] = DemosaicBridge.IsUnity6Il2CppUrp();
+            status["reason"] = DemosaicBridge.ActionsReason;
             return status;
         }
 
@@ -242,14 +332,14 @@ namespace UnityTools
             var go = MosaicReflect.GetGameObject(cam);
             if (go == null) yield break;
             var getComps = go.GetType().GetMethod("GetComponents", MosaicReflect.InstanceFlags, null, Type.EmptyTypes, null);
-            if (getComps == null) yield break;
+            if (getComps == null || !UnsafeInteropGuard.IsSafe(getComps)) yield break;
             var raw = getComps.Invoke(go, null) as IEnumerable;
             if (raw == null) yield break;
             foreach (var item in raw) yield return item;
         }
 
         private static void InspectRenderable(object comp, bool isRenderer, string query, MosaicHost host,
-            InspectCache cache, List<ScoredRow> hits, List<ScoredRow> weakHits)
+            InspectCache cache, TopKMinHeap hits, TopKMinHeap weakHits)
         {
             var go = MosaicReflect.GetGameObject(comp);
             var goName = MosaicReflect.GetString(go, "name");
@@ -279,7 +369,7 @@ namespace UnityTools
             }
 
             object rawMats;
-            var materials = MosaicReflect.ReadMaterialList(comp, isRenderer, out rawMats);
+            var materials = MosaicReflect.ReadMaterialList(comp, isRenderer, out rawMats, host);
             for (int i = 0; i < materials.Count; ++i)
             {
                 var mat = materials[i];
@@ -291,8 +381,8 @@ namespace UnityTools
                 if (!String.IsNullOrEmpty(shaderName))
                 {
                     int prevCount;
-                    cache.ShaderCounts.TryGetValue(shaderName, out prevCount);
-                    cache.ShaderCounts[shaderName] = prevCount + 1;
+                    cache.ShaderCounts.TryGet(shaderName, out prevCount);
+                    cache.ShaderCounts.Set(shaderName, prevCount + 1);
                 }
 
                 int matScore = ScoreWithQuery(matName, query);
@@ -362,9 +452,9 @@ namespace UnityTools
                 ["recommendedMode"] = recommended
             };
 
-            var entry = new ScoredRow { Score = row["score"].AsInt, Row = row };
-            if (bestScore >= 2) hits.Add(entry);
-            else weakHits.Add(entry);
+            int finalScore = row["score"].AsInt;
+            if (bestScore >= 2) hits.Push(finalScore, row);
+            else weakHits.Push(finalScore, row);
         }
 
         private static int GetObjectIdKey(object obj, InspectCache cache)
@@ -376,7 +466,7 @@ namespace UnityTools
                 getId = type.GetMethod("GetInstanceID", MosaicReflect.InstanceFlags, null, Type.EmptyTypes, null);
                 cache.InstanceIdCache[type] = getId;
             }
-            if (getId != null)
+            if (getId != null && UnsafeInteropGuard.IsSafe(getId))
             {
                 try
                 {
@@ -398,17 +488,20 @@ namespace UnityTools
             {
                 int shaderKey = GetObjectIdKey(shader, cache);
                 List<JSONNode> cachedProps;
-                if (!cache.ShaderPropCache.TryGetValue(shaderKey, out cachedProps))
+                if (!cache.ShaderPropCache.TryGet(shaderKey, out cachedProps))
                 {
                     var shaderType = shader.GetType();
                     ShaderApiMethods api;
                     if (!cache.ShaderApiCache.TryGetValue(shaderType, out api))
                     {
+                        var getCount = shaderType.GetMethod("GetPropertyCount", MosaicReflect.InstanceFlags, null, Type.EmptyTypes, null);
+                        var getName = shaderType.GetMethod("GetPropertyName", MosaicReflect.InstanceFlags, null, new[] { typeof(int) }, null);
+                        var getPropType = shaderType.GetMethod("GetPropertyType", MosaicReflect.InstanceFlags, null, new[] { typeof(int) }, null);
                         api = new ShaderApiMethods
                         {
-                            GetCount = shaderType.GetMethod("GetPropertyCount", MosaicReflect.InstanceFlags, null, Type.EmptyTypes, null),
-                            GetName = shaderType.GetMethod("GetPropertyName", MosaicReflect.InstanceFlags, null, new[] { typeof(int) }, null),
-                            GetPropType = shaderType.GetMethod("GetPropertyType", MosaicReflect.InstanceFlags, null, new[] { typeof(int) }, null)
+                            GetCount = getCount != null && UnsafeInteropGuard.IsSafe(getCount) ? getCount : null,
+                            GetName = getName != null && UnsafeInteropGuard.IsSafe(getName) ? getName : null,
+                            GetPropType = getPropType != null && UnsafeInteropGuard.IsSafe(getPropType) ? getPropType : null
                         };
                         cache.ShaderApiCache[shaderType] = api;
                     }
@@ -436,7 +529,7 @@ namespace UnityTools
                         }
                         catch { cachedProps = null; }
                     }
-                    cache.ShaderPropCache[shaderKey] = cachedProps;
+                    cache.ShaderPropCache.Set(shaderKey, cachedProps);
                 }
 
                 if (cachedProps != null)
@@ -492,13 +585,13 @@ namespace UnityTools
             {
                 int matKey = GetObjectIdKey(mat, cache);
                 List<string> cachedKws;
-                if (!cache.MaterialKwCache.TryGetValue(matKey, out cachedKws))
+                if (!cache.MaterialKwCache.TryGet(matKey, out cachedKws))
                 {
                     cachedKws = new List<string>();
                     var kws = MosaicReflect.GetKeywords(mat);
                     for (int i = 0; i < kws.Count; ++i)
                         if (MosaicNames.MatchesShaderKeyword(kws[i])) cachedKws.Add(kws[i]);
-                    cache.MaterialKwCache[matKey] = cachedKws;
+                    cache.MaterialKwCache.Set(matKey, cachedKws);
                 }
                 for (int i = 0; i < cachedKws.Count; ++i)
                     matched.Add(cachedKws[i]);
@@ -507,7 +600,7 @@ namespace UnityTools
             return matched;
         }
 
-        private static void InspectCameraEffect(object effect, string query, MosaicHost host, List<ScoredRow> cameraRows)
+        private static void InspectCameraEffect(object effect, string query, MosaicHost host, TopKMinHeap cameraRows)
         {
             var typeName = effect.GetType().Name;
             int score = ScoreWithQuery(typeName, query);
@@ -530,10 +623,10 @@ namespace UnityTools
                 ["signals"] = camSignals,
                 ["recommendedMode"] = "disable-camera-effect"
             };
-            cameraRows.Add(new ScoredRow { Score = score, Row = row });
+            cameraRows.Push(score, row);
         }
 
-        private static void InspectSwitchBehaviour(object mb, Type type, string query, MosaicHost host, InspectCache cache, List<ScoredRow> switchRows)
+        private static void InspectSwitchBehaviour(object mb, Type type, string query, MosaicHost host, InspectCache cache, TopKMinHeap switchRows)
         {
             int typeScore = ScoreWithQuery(type.Name, query);
             List<MemberInfo> members;
@@ -548,6 +641,7 @@ namespace UnityTools
                     var field = member as FieldInfo;
                     var prop = member as PropertyInfo;
                     if (field == null && prop == null) continue;
+                    if (prop != null && host.TryReadMember == null) continue;
                     if (field != null && field.IsStatic) continue;
                     if (prop != null && (prop.GetGetMethod(true) == null || prop.GetGetMethod(true).IsStatic)) continue;
 
@@ -574,8 +668,12 @@ namespace UnityTools
                     || (!String.IsNullOrEmpty(query) && name.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0);
                 if (!memberMatch && !(typeScore >= 2 && memberType == typeof(bool))) continue;
 
-                object val;
-                try { val = field != null ? field.GetValue(mb) : prop.GetValue(mb, null); }
+                object val = null;
+                try
+                {
+                    if (field != null) val = field.GetValue(mb);
+                    else if (host.TryReadMember == null || !host.TryReadMember(mb, member, out val)) continue;
+                }
                 catch { continue; }
 
                 bool writable = field != null ? !(field.IsInitOnly || field.IsLiteral) : prop.CanWrite;
@@ -598,7 +696,7 @@ namespace UnityTools
                     ["recommendedMode"] = "set-switch"
                 };
                 if (member.DeclaringType != type) row["declaringType"] = member.DeclaringType.FullName ?? member.DeclaringType.Name;
-                switchRows.Add(new ScoredRow { Score = score, Row = row });
+                switchRows.Push(score, row);
             }
         }
 
@@ -614,14 +712,6 @@ namespace UnityTools
             if (!String.IsNullOrEmpty(query) && text.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0)
                 score = Math.Max(score, 3);
             return score;
-        }
-
-        private static JSONArray SortAndCap(List<ScoredRow> list, int limit)
-        {
-            list.Sort((a, b) => b.Score.CompareTo(a.Score));
-            var arr = new JSONArray();
-            for (int i = 0; i < list.Count && i < limit; ++i) arr.Add(list[i].Row);
-            return arr;
         }
     }
 }

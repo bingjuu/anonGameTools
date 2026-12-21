@@ -8,7 +8,7 @@ namespace UnityTools
     // Single facade for all native IL2CPP C API metadata inspection and data read/write.
     // Delegates runtime P/Invoke metadata queries to Il2CppMetadataReader and direct memory/collection I/O to Il2CppNativeCollections.
     // Makes zero direct calls into [Il2Cppmscorlib] and never triggers dormant .cctor initializers.
-    public static unsafe class Il2CppNativeRuntime
+    public static class Il2CppNativeRuntime
     {
         public const int FieldAttributeStatic = 0x0010;
         public const int FieldAttributeInitOnly = 0x0020;
@@ -282,6 +282,23 @@ namespace UnityTools
             return Math.Max(0, count - Math.Max(0, freeCount));
         }
 
+        public static bool TryFindVersionField(NativeFieldDesc[] fields, out NativeFieldDesc versionField)
+        {
+            versionField = null;
+            if (fields == null || fields.Length == 0) return false;
+            for (int i = 0; i < fields.Length; ++i)
+            {
+                var f = fields[i];
+                if (f == null || f.IsStatic || String.IsNullOrEmpty(f.Name)) continue;
+                if (String.Equals(f.Name, "_version", StringComparison.Ordinal) || String.Equals(f.Name, "version", StringComparison.Ordinal))
+                {
+                    versionField = f;
+                    return true;
+                }
+            }
+            return false;
+        }
+
         public static bool TryFindDictionaryEntryFields(
             NativeFieldDesc[] fields,
             out NativeFieldDesc hashCodeField,
@@ -315,55 +332,16 @@ namespace UnityTools
 
         public static bool TryReadPrimitiveAtAddress(IntPtr addr, int typeEnum, out object value)
         {
-            value = null;
-            if (addr == IntPtr.Zero) return false;
-            try
-            {
-                switch (typeEnum)
-                {
-                    case IL2CPP_TYPE_BOOLEAN: value = *(byte*)addr != 0; return true;
-                    case IL2CPP_TYPE_CHAR:    value = *(char*)addr; return true;
-                    case IL2CPP_TYPE_I1:      value = *(sbyte*)addr; return true;
-                    case IL2CPP_TYPE_U1:      value = *(byte*)addr; return true;
-                    case IL2CPP_TYPE_I2:      value = *(short*)addr; return true;
-                    case IL2CPP_TYPE_U2:      value = *(ushort*)addr; return true;
-                    case IL2CPP_TYPE_I4:      value = *(int*)addr; return true;
-                    case IL2CPP_TYPE_U4:      value = *(uint*)addr; return true;
-                    case IL2CPP_TYPE_I8:      value = *(long*)addr; return true;
-                    case IL2CPP_TYPE_U8:      value = *(ulong*)addr; return true;
-                    case IL2CPP_TYPE_R4:      value = *(float*)addr; return true;
-                    case IL2CPP_TYPE_R8:      value = *(double*)addr; return true;
-                    default:                  return false;
-                }
-            }
-            catch { return false; }
+            return SafeNativeMemory.TryReadScalar(addr, typeEnum, out value);
         }
 
         public static bool TryWritePrimitiveAtAddress(IntPtr addr, int typeEnum, object value)
         {
             if (addr == IntPtr.Zero || value == null) return false;
-            try
-            {
-                var vt = value.GetType();
-                if (vt.IsEnum) value = Convert.ChangeType(value, Enum.GetUnderlyingType(vt), CultureInfo.InvariantCulture);
-                switch (typeEnum)
-                {
-                    case IL2CPP_TYPE_BOOLEAN: *(byte*)addr = Convert.ToBoolean(value, CultureInfo.InvariantCulture) ? (byte)1 : (byte)0; return true;
-                    case IL2CPP_TYPE_CHAR:    *(char*)addr = Convert.ToChar(value, CultureInfo.InvariantCulture); return true;
-                    case IL2CPP_TYPE_I1:      *(sbyte*)addr = Convert.ToSByte(value, CultureInfo.InvariantCulture); return true;
-                    case IL2CPP_TYPE_U1:      *(byte*)addr = Convert.ToByte(value, CultureInfo.InvariantCulture); return true;
-                    case IL2CPP_TYPE_I2:      *(short*)addr = Convert.ToInt16(value, CultureInfo.InvariantCulture); return true;
-                    case IL2CPP_TYPE_U2:      *(ushort*)addr = Convert.ToUInt16(value, CultureInfo.InvariantCulture); return true;
-                    case IL2CPP_TYPE_I4:      *(int*)addr = Convert.ToInt32(value, CultureInfo.InvariantCulture); return true;
-                    case IL2CPP_TYPE_U4:      *(uint*)addr = Convert.ToUInt32(value, CultureInfo.InvariantCulture); return true;
-                    case IL2CPP_TYPE_I8:      *(long*)addr = Convert.ToInt64(value, CultureInfo.InvariantCulture); return true;
-                    case IL2CPP_TYPE_U8:      *(ulong*)addr = Convert.ToUInt64(value, CultureInfo.InvariantCulture); return true;
-                    case IL2CPP_TYPE_R4:      *(float*)addr = Convert.ToSingle(value, CultureInfo.InvariantCulture); return true;
-                    case IL2CPP_TYPE_R8:      *(double*)addr = Convert.ToDouble(value, CultureInfo.InvariantCulture); return true;
-                    default:                  return false;
-                }
-            }
-            catch { return false; }
+            byte[] encoded;
+            if (!SafeNativeMemory.TryEncodeScalar(typeEnum, value, out encoded) || encoded == null || encoded.Length == 0)
+                return false;
+            return SafeNativeMemory.TryWriteBytes(addr, encoded, encoded.Length);
         }
 
         public static bool TryReadNullableFromMemory(
@@ -380,13 +358,16 @@ namespace UnityTools
             int hasOff = ComputeFieldOffset(hasValueField.Offset, isBoxedObject);
             int valOff = ComputeFieldOffset(valueField.Offset, isBoxedObject);
             if (hasOff < 0 || valOff < 0) return false;
+            IntPtr hasAddr, valAddr;
+            if (!SafeNativeMemory.TryAddOffsetChecked(ptr, hasOff, out hasAddr)) return false;
+            if (!SafeNativeMemory.TryAddOffsetChecked(ptr, valOff, out valAddr)) return false;
             object hasObj;
-            if (!TryReadPrimitiveAtAddress(IntPtr.Add(ptr, hasOff), IL2CPP_TYPE_BOOLEAN, out hasObj)) return false;
+            if (!TryReadPrimitiveAtAddress(hasAddr, IL2CPP_TYPE_BOOLEAN, out hasObj)) return false;
             hasValue = (bool)hasObj;
             if (!hasValue) return true;
             int eff = EffectiveTypeEnum(valueField.TypeEnum, valueField.IsEnum, valueField.EnumUnderlyingTypeEnum);
             if (!IsPrimitiveTypeEnum(eff)) return false;
-            return TryReadPrimitiveAtAddress(IntPtr.Add(ptr, valOff), eff, out value);
+            return TryReadPrimitiveAtAddress(valAddr, eff, out value);
         }
 
         public static bool TryWriteNullableToMemory(
@@ -401,18 +382,21 @@ namespace UnityTools
             int hasOff = ComputeFieldOffset(hasValueField.Offset, isBoxedObject);
             int valOff = ComputeFieldOffset(valueField.Offset, isBoxedObject);
             if (hasOff < 0 || valOff < 0) return false;
+            IntPtr hasAddr, valAddr;
+            if (!SafeNativeMemory.TryAddOffsetChecked(ptr, hasOff, out hasAddr)) return false;
+            if (!SafeNativeMemory.TryAddOffsetChecked(ptr, valOff, out valAddr)) return false;
             int eff = EffectiveTypeEnum(valueField.TypeEnum, valueField.IsEnum, valueField.EnumUnderlyingTypeEnum);
             if (!IsPrimitiveTypeEnum(eff)) return false;
 
             if (!hasValue)
             {
-                if (!TryWritePrimitiveAtAddress(IntPtr.Add(ptr, hasOff), IL2CPP_TYPE_BOOLEAN, false)) return false;
-                TryWritePrimitiveAtAddress(IntPtr.Add(ptr, valOff), eff, 0);
+                if (!TryWritePrimitiveAtAddress(hasAddr, IL2CPP_TYPE_BOOLEAN, false)) return false;
+                TryWritePrimitiveAtAddress(valAddr, eff, 0);
                 return true;
             }
             if (value == null) return false;
-            if (!TryWritePrimitiveAtAddress(IntPtr.Add(ptr, valOff), eff, value)) return false;
-            return TryWritePrimitiveAtAddress(IntPtr.Add(ptr, hasOff), IL2CPP_TYPE_BOOLEAN, true);
+            if (!TryWritePrimitiveAtAddress(valAddr, eff, value)) return false;
+            return TryWritePrimitiveAtAddress(hasAddr, IL2CPP_TYPE_BOOLEAN, true);
         }
 
         // ------------------------------------------------------------------
@@ -438,8 +422,26 @@ namespace UnityTools
         public static bool TryReadField(IntPtr objPtr, NativeFieldDesc field, out object value) { return Il2CppNativeCollections.TryReadField(objPtr, field, out value); }
         public static bool TryWriteField(IntPtr objPtr, NativeFieldDesc field, object value) { return Il2CppNativeCollections.TryWriteField(objPtr, field, value); }
         public static bool TryReadNativeArray(IntPtr arrayPtr, out List<object> items, int maxItems) { return Il2CppNativeCollections.TryReadNativeArray(arrayPtr, out items, maxItems); }
+        public static bool TryReadNativeArraySlice(IntPtr dataStart, int count, int elemSize, int elemTypeEnum, IntPtr elemKlass, bool elemIsEnum, int enumBase, bool elemIsValueType, out List<object> items) { return Il2CppNativeCollections.TryReadNativeArraySlice(dataStart, count, elemSize, elemTypeEnum, elemKlass, elemIsEnum, enumBase, elemIsValueType, out items); }
         public static bool TryReadNativeList(IntPtr listPtr, out List<object> items, int maxItems) { return Il2CppNativeCollections.TryReadNativeList(listPtr, out items, maxItems); }
         public static bool TryGetNativeCollectionCount(IntPtr objPtr, out int count) { return Il2CppNativeCollections.TryGetNativeCollectionCount(objPtr, out count); }
         public static bool TryReadNativeDictionary(IntPtr dictPtr, out List<KeyValuePair<object, object>> entries, int maxEntries) { return Il2CppNativeCollections.TryReadNativeDictionary(dictPtr, out entries, maxEntries); }
+        public static bool TryReadNativeArrayPage(IntPtr arrayPtr, int startIndex, int pageSize, string expectedVersionTag, out List<object> items, out int nextIndex, out bool hasNextPage, out int totalKnown, out bool staleCursor) { return Il2CppNativeCollections.TryReadNativeArrayPage(arrayPtr, startIndex, pageSize, expectedVersionTag, out items, out nextIndex, out hasNextPage, out totalKnown, out staleCursor); }
+        public static bool TryReadNativeListPage(IntPtr listPtr, int startIndex, int pageSize, string expectedVersionTag, out List<object> items, out int nextIndex, out bool hasNextPage, out int version, out int totalKnown, out bool staleCursor) { return Il2CppNativeCollections.TryReadNativeListPage(listPtr, startIndex, pageSize, expectedVersionTag, out items, out nextIndex, out hasNextPage, out version, out totalKnown, out staleCursor); }
+        public static bool TryReadNativeDictionaryPage(IntPtr dictPtr, int startSlot, int pageSize, string expectedVersionTag, out List<KeyValuePair<object, object>> entries, out int nextEntrySlot, out bool hasNextPage, out int version, out int totalKnown, out bool staleCursor) { return Il2CppNativeCollections.TryReadNativeDictionaryPage(dictPtr, startSlot, pageSize, expectedVersionTag, out entries, out nextEntrySlot, out hasNextPage, out version, out totalKnown, out staleCursor); }
+        public static bool TryReadNativeDictionarySlice(
+            IntPtr dataStart, int entryCount, int maxEntries, int entrySize,
+            int hashOff, int hashTypeEnum, int nextOff,
+            int keyOff, int keyTypeEnum, IntPtr keyClass, bool keyIsEnum, int keyEnumBase, bool keyIsValueType,
+            int valOff, int valTypeEnum, IntPtr valClass, bool valIsEnum, int valEnumBase, bool valIsValueType,
+            out List<KeyValuePair<object, object>> entries)
+        {
+            return Il2CppNativeCollections.TryReadNativeDictionarySlice(
+                dataStart, entryCount, maxEntries, entrySize,
+                hashOff, hashTypeEnum, nextOff,
+                keyOff, keyTypeEnum, keyClass, keyIsEnum, keyEnumBase, keyIsValueType,
+                valOff, valTypeEnum, valClass, valIsEnum, valEnumBase, valIsValueType,
+                out entries);
+        }
     }
 }

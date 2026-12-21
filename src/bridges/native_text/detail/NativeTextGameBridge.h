@@ -16,9 +16,17 @@ public:
     ~NativeTextGameBridge() override;
 
     QString bridgeKey() const override { return QStringLiteral("native-text"); }
+    engine::BridgeFacets facets() const override { return engine::BridgeFacet::LiveTranslation; }
     agt::spi::EngineCapabilities capabilities() const override { return m_capabilities; }
     agt::spi::BridgeState state() const override { return m_state; }
     GameSession session() const override { return m_session; }
+    QPair<QString, QString> liveReadyBadge() const override
+    {
+        return {QStringLiteral("原位文本钩子已就绪"), QStringLiteral("In-place text hook ready")};
+    }
+    bool prefersAsyncDetach() const override { return true; }
+    bool usesPidScopedDetach() const override { return true; }
+    bool supportsLazyLiveAttach() const override { return true; }
 
     bool isAttached(qint64 pid = 0) const override;
     bool isAttaching() const override;

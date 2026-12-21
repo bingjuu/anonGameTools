@@ -39,7 +39,7 @@ struct ToolCallEnvelope {
     QString errorCode;
     QJsonObject result;
     QJsonObject image;
-    GameBackendKind backendKind = static_cast<GameBackendKind>(0);
+    QString backendKey;
 };
 
 struct MiddlewareState {
@@ -106,7 +106,8 @@ public:
     MiddlewareDecision beforeExecute(ToolCallEnvelope &env, ToolContext &ctx, MiddlewareState &state) override;
 
     static QJsonValue maskSecrets(const QJsonValue &value);
-    static QString maskRawArguments(const QString &rawArguments);
+    static QJsonValue maskSecrets(const QJsonValue &value, const QStringList &secretArgKeys);
+    static QString maskRawArguments(const QString &rawArguments, const QStringList &secretArgKeys = {});
 };
 
 class ConfirmationGateMiddleware final : public IToolMiddleware
@@ -158,7 +159,7 @@ public:
                                  const QJsonObject &result,
                                  const QString &compactContent,
                                  bool isError,
-                                 GameBackendKind backendKind,
+                                 const QString &backendKey,
                                  MiddlewareState &state);
     static StallDecision evaluateEndOfRound(MiddlewareState &state, QJsonArray &messages);
     static void recordAssistantProgressText(const QString &answer, MiddlewareState &state);

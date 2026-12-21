@@ -132,7 +132,7 @@
 <details>
 <summary>展开构建步骤</summary>
 
-需要 Visual Studio 2022 或更新版本（MSVC x64，带 C# 编译器 csc）、Qt 6.12.1（msvc2022_64）、CMake 3.21+；IL2CPP 版插件另需 .NET SDK。版本号由仓库根目录 `VERSION`（当前 `1.5.0`）单一驱动，图标位于 `src/resources/unityTools.ico`。
+需要 Visual Studio 2022 或更新版本（MSVC x64，带 C# 编译器 csc）、Qt 6.12.1（msvc2022_64）、CMake 3.21+；IL2CPP 版插件另需 .NET SDK。版本号由仓库根目录 `VERSION`（当前 `1.6.0`）单一驱动，图标位于 `src/resources/unityTools.ico`。
 
 ```powershell
 cmake -S . -B build -A x64 `

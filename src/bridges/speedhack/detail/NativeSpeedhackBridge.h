@@ -16,6 +16,7 @@ public:
     ~NativeSpeedhackBridge() override;
 
     QString bridgeKey() const override { return QStringLiteral("native-speedhack"); }
+    engine::BridgeFacets facets() const override { return engine::BridgeFacet::SpeedControl; }
     agt::spi::EngineCapabilities capabilities() const override { return m_capabilities; }
     agt::spi::BridgeState state() const override { return m_state; }
     GameSession session() const override { return m_session; }

@@ -212,7 +212,8 @@ namespace UnityTools
                 // 优先字段投影属性或底层字段 hasValue/has_value/value，避免调用可能触发额外逻辑的 HasValue/Value getter
                 object hasObj = null;
                 var hasProp = actualType.GetProperty("hasValue", InstanceFlags) ?? actualType.GetProperty("has_value", InstanceFlags);
-                if (hasProp != null && hasProp.GetIndexParameters().Length == 0) hasObj = hasProp.GetValue(value, null);
+                if (hasProp != null && hasProp.GetIndexParameters().Length == 0)
+                    UnsafeInteropGuard.TryGetPropertyValue(hasProp, value, null, out hasObj);
                 else
                 {
                     var hasField = actualType.GetField("hasValue", InstanceFlags) ?? actualType.GetField("has_value", InstanceFlags);
@@ -220,14 +221,16 @@ namespace UnityTools
                     else
                     {
                         var hasFallback = actualType.GetProperty("HasValue", InstanceFlags);
-                        if (hasFallback != null && hasFallback.GetIndexParameters().Length == 0) hasObj = hasFallback.GetValue(value, null);
+                        if (hasFallback != null && hasFallback.GetIndexParameters().Length == 0)
+                            UnsafeInteropGuard.TryGetPropertyValue(hasFallback, value, null, out hasObj);
                     }
                 }
                 if (!(hasObj is bool) || !(bool)hasObj) return true;
 
                 object valObj = null;
                 var valProp = actualType.GetProperty("value", InstanceFlags);
-                if (valProp != null && valProp.GetIndexParameters().Length == 0) valObj = valProp.GetValue(value, null);
+                if (valProp != null && valProp.GetIndexParameters().Length == 0)
+                    UnsafeInteropGuard.TryGetPropertyValue(valProp, value, null, out valObj);
                 else
                 {
                     var valField = actualType.GetField("value", InstanceFlags);
@@ -235,7 +238,8 @@ namespace UnityTools
                     else
                     {
                         var valFallback = actualType.GetProperty("Value", InstanceFlags);
-                        if (valFallback != null && valFallback.GetIndexParameters().Length == 0) valObj = valFallback.GetValue(value, null);
+                        if (valFallback != null && valFallback.GetIndexParameters().Length == 0)
+                            UnsafeInteropGuard.TryGetPropertyValue(valFallback, value, null, out valObj);
                     }
                 }
                 innerValue = valObj;

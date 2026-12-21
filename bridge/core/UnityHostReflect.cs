@@ -152,9 +152,10 @@ namespace UnityTools
         {
             if (type == null) return null;
             var direct = type.GetMethod("get_" + propName, flags, null, Type.EmptyTypes, null);
-            if (direct != null) return direct;
+            if (direct != null && UnsafeInteropGuard.IsSafe(direct)) return direct;
             var prop = type.GetProperty(propName, flags);
-            return prop != null ? prop.GetGetMethod(true) : null;
+            var gm = prop != null ? prop.GetGetMethod(true) : null;
+            return gm != null && UnsafeInteropGuard.IsSafe(gm) ? gm : null;
         }
 
         private static MethodInfo ResolveSetter(Type type, string propName, Type valueType, BindingFlags flags)
@@ -163,22 +164,23 @@ namespace UnityTools
             if (valueType != null)
             {
                 var direct = type.GetMethod("set_" + propName, flags, null, new[] { valueType }, null);
-                if (direct != null) return direct;
+                if (direct != null && UnsafeInteropGuard.IsSafe(direct)) return direct;
             }
             var prop = type.GetProperty(propName, flags);
-            return prop != null ? prop.GetSetMethod(true) : null;
+            var sm = prop != null ? prop.GetSetMethod(true) : null;
+            return sm != null && UnsafeInteropGuard.IsSafe(sm) ? sm : null;
         }
 
         private static object InvokeSafe(MethodInfo method, object target, object[] args = null)
         {
-            if (method == null) return null;
+            if (method == null || !UnsafeInteropGuard.IsSafe(method)) return null;
             try { return method.Invoke(target, args); }
             catch { return null; }
         }
 
         private static bool InvokeBoolSafe(MethodInfo method, object target, object[] args = null, bool fallback = false)
         {
-            if (method == null) return fallback;
+            if (method == null || !UnsafeInteropGuard.IsSafe(method)) return fallback;
             try
             {
                 var raw = method.Invoke(target, args);
@@ -301,7 +303,7 @@ namespace UnityTools
         public static bool SetObjectName(object value, string name)
         {
             EnsureObjectMembers();
-            if (_objSetName == null || !IsInstanceOf(value, _unityObjectType)) return false;
+            if (_objSetName == null || !UnsafeInteropGuard.IsSafe(_objSetName) || !IsInstanceOf(value, _unityObjectType)) return false;
             try { _objSetName.Invoke(value, new object[] { name }); return true; }
             catch { return false; }
         }
@@ -309,7 +311,7 @@ namespace UnityTools
         public static bool SetHideFlags(object value, int flags)
         {
             EnsureObjectMembers();
-            if (_objSetHideFlags == null || !IsInstanceOf(value, _unityObjectType)) return false;
+            if (_objSetHideFlags == null || !UnsafeInteropGuard.IsSafe(_objSetHideFlags) || !IsInstanceOf(value, _unityObjectType)) return false;
             try
             {
                 var arg = _hideFlagsType != null && _hideFlagsType.IsEnum ? Enum.ToObject(_hideFlagsType, flags) : (object)flags;
@@ -321,7 +323,7 @@ namespace UnityTools
 
         private static TDelegate TryCreateDelegate<TDelegate>(MethodInfo method) where TDelegate : class
         {
-            if (method == null) return null;
+            if (method == null || !UnsafeInteropGuard.IsSafe(method)) return null;
             try { return Delegate.CreateDelegate(typeof(TDelegate), method, false) as TDelegate; }
             catch { return null; }
         }
@@ -363,7 +365,7 @@ namespace UnityTools
             EnsureTimeMembers();
             var fast = _setTimeScaleDelegate;
             if (fast != null) { try { fast(value); return true; } catch { return false; } }
-            if (_setTimeScaleMethod == null) return false;
+            if (_setTimeScaleMethod == null || !UnsafeInteropGuard.IsSafe(_setTimeScaleMethod)) return false;
             try { _setTimeScaleMethod.Invoke(null, new object[] { value }); return true; }
             catch { return false; }
         }
@@ -729,7 +731,7 @@ namespace UnityTools
         {
             if (shader == null) return null;
             EnsureMaterialMembers();
-            if (_materialShaderCtor == null) return null;
+            if (_materialShaderCtor == null || !UnsafeInteropGuard.IsSafe(_materialShaderCtor)) return null;
             try { return _materialShaderCtor.Invoke(new[] { shader }); }
             catch { return null; }
         }
@@ -762,7 +764,7 @@ namespace UnityTools
         {
             if (String.IsNullOrEmpty(prop)) return false;
             EnsureMaterialMembers();
-            if (_materialSetColor == null || _colorCtor4 == null || !IsInstanceOf(material, _materialType)) return false;
+            if (_materialSetColor == null || _colorCtor4 == null || !UnsafeInteropGuard.IsSafe(_materialSetColor) || !UnsafeInteropGuard.IsSafe(_colorCtor4) || !IsInstanceOf(material, _materialType)) return false;
             try
             {
                 var color = _colorCtor4.Invoke(new object[] { r, g, b, a });
@@ -775,7 +777,7 @@ namespace UnityTools
         public static bool MaterialSetRenderQueue(object material, int queue)
         {
             EnsureMaterialMembers();
-            if (_materialSetRenderQueue == null || !IsInstanceOf(material, _materialType)) return false;
+            if (_materialSetRenderQueue == null || !UnsafeInteropGuard.IsSafe(_materialSetRenderQueue) || !IsInstanceOf(material, _materialType)) return false;
             try { _materialSetRenderQueue.Invoke(material, new object[] { queue }); return true; }
             catch { return false; }
         }

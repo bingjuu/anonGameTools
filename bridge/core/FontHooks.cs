@@ -46,16 +46,15 @@ namespace UnityTools
             if (env == null) return;
             lock (_hookLock)
             {
-                // 1. SceneManager.Internal_SceneLoaded（即使 sceneLoaded 事件被裁剪仍存在；零参数 postfix 避免 IL2CPP 结构体装箱）
+                // 1. SceneManager.Internal_SceneLoaded / Internal_SceneUnloaded（零参数 postfix 避免 IL2CPP 结构体装箱）
                 if (env.SceneManagerType != null)
                 {
                     foreach (var m in env.SceneManagerType.GetMethods(FontReflectionOps.StaticFlags))
                     {
                         if (m.Name == "Internal_SceneLoaded" && !m.IsAbstract)
-                        {
                             TryPatchLocked(m, HarmonyPatchType.Postfix, "OnInternalSceneLoadedPostfix", log);
-                            break;
-                        }
+                        else if (m.Name == "Internal_SceneUnloaded" && !m.IsAbstract)
+                            TryPatchLocked(m, HarmonyPatchType.Postfix, "OnInternalSceneUnloadedPostfix", log);
                     }
                 }
 
@@ -152,7 +151,20 @@ namespace UnityTools
         {
             if (_hookDepth > 0) return;
             ++_hookDepth;
-            try { FontFallback.OnSceneEvent(); }
+            try
+            {
+                RuntimeIndex.Shared.Invalidate();
+                FontFallback.OnSceneEvent();
+            }
+            catch { }
+            finally { --_hookDepth; }
+        }
+
+        private static void OnInternalSceneUnloadedPostfix()
+        {
+            if (_hookDepth > 0) return;
+            ++_hookDepth;
+            try { RuntimeIndex.Shared.Invalidate(); }
             catch { }
             finally { --_hookDepth; }
         }

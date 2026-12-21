@@ -374,56 +374,19 @@ void MainWindow::wireSessionSignals()
         CheatCenterWindow *cc = ensureCheatCenter();
         cc->setGameDirectory(profile.gameDir);
         cc->updateLanguage(m_currentLang);
-        const bool ue4ssReady = (profile.kind == engine::EngineKind::Unreal
-                                 && m_orchestrator && m_orchestrator->isUe4ssMounted());
-        const bool rgssReady = (profile.kind == engine::EngineKind::RpgMakerRuby
-                                && m_orchestrator && m_orchestrator->isRgssHooksReady());
-        const bool nativeTextReady = (profile.family == engine::RuntimeFamily::NativeMemory
-                                      && profile.kind != engine::EngineKind::RpgMakerRuby
-                                      && !ue4ssReady
-                                      && m_orchestrator && m_orchestrator->isNativeTextHooksReady());
-        const bool bridgeAlreadyConnected =
-            (profile.family == engine::RuntimeFamily::WebCdp && m_orchestrator && m_orchestrator->isBridgeConnected(QStringLiteral("web-cdp")))
-            || (profile.family == engine::RuntimeFamily::RenPy && m_orchestrator && m_orchestrator->isBridgeConnected(QStringLiteral("renpy")))
-            || rgssReady || ue4ssReady || nativeTextReady;
+        const bool bridgeAlreadyConnected = m_orchestrator && m_orchestrator->isActiveBridgeReady();
+        const auto badge = m_orchestrator ? m_orchestrator->activeLiveHookBadge() : QPair<QString, QString>{};
         cc->openUniversalSession(profile, pid, profile.supportsTranslation, bridgeAlreadyConnected);
-        if (rgssReady) {
-            cc->setNativeLiveHookKind(CheatCenterWindow::NativeLiveHookKind::Rgss);
-        } else if (ue4ssReady) {
-            cc->setNativeLiveHookKind(CheatCenterWindow::NativeLiveHookKind::Ue4ss);
-        } else if (nativeTextReady) {
-            cc->setNativeLiveHookKind(CheatCenterWindow::NativeLiveHookKind::NativeText);
+        if (!badge.first.isEmpty() || !badge.second.isEmpty()) {
+            cc->setLiveHookBadge(badge.first, badge.second);
         }
         if (profile.supportsTranslation) {
-            bool translationOn = false;
-            if (profile.family == engine::RuntimeFamily::NativeMemory) {
-                const bool nativeDesired = m_orchestrator && m_orchestrator->isNativeTranslationDesired();
-                if (profile.hasAntiCheat) {
-                    translationOn = false;
-                } else if (ue4ssReady) {
-                    translationOn = m_orchestrator->activeBridge()->isTranslationEnabled();
-                } else if (profile.kind == engine::EngineKind::RpgMakerRuby) {
-                    translationOn = m_launchTranslation && rgssReady;
-                } else {
-                    const bool pendingUnrealBootstrap =
-                        (profile.kind == engine::EngineKind::Unreal
-                         && !GameLauncherWidget::isUnrealShippingExePath(profile.targetPath)
-                         && nativeDesired);
-                    translationOn = m_launchTranslation && nativeDesired
-                                    && (nativeTextReady || pendingUnrealBootstrap);
-                }
-                if (m_launchTranslation && !translationOn) {
-                    const QString sid = (m_orchestrator && !m_orchestrator->activeSessionId().isEmpty())
-                                            ? m_orchestrator->activeSessionId()
-                                            : (m_launcher ? m_launcher->sessionId() : QString());
-                    if (m_sessions && !sid.isEmpty()) {
-                        m_sessions->translationPreferenceChanged(false, sid);
-                        m_sessions->translationOffConfirmed(sid);
-                    }
-                }
-            } else {
-                translationOn = m_launchTranslation;
-            }
+            const QString sid = (m_orchestrator && !m_orchestrator->activeSessionId().isEmpty())
+                                    ? m_orchestrator->activeSessionId()
+                                    : (m_launcher ? m_launcher->sessionId() : QString());
+            const bool translationOn = m_orchestrator
+                ? m_orchestrator->resolveInitialUniversalTranslationOn(profile, m_launchTranslation, sid)
+                : m_launchTranslation;
             cc->setUniversalTranslationState(translationOn, bridgeAlreadyConnected);
         }
         syncMToolStatusUi();
@@ -438,7 +401,8 @@ void MainWindow::wireSessionSignals()
         }
         syncGameDataStatusUi();
         m_launchStack->setCurrentWidget(cc);
-        if (profile.family == engine::RuntimeFamily::NativeMemory && pid > 0) {
+        const auto *launchDesc = agt::detect::findEngineDescriptorForProfile(profile);
+        if (launchDesc && launchDesc->usesNativeMemoryConsoleMode && pid > 0) {
             LogManager::instance().addLog(t("原生内存模式：已启动 %1 (pid %2)，已自动切换至控制面板并支持按需 Speedhack 与 AnonAgent 内存修改",
                                             "Native memory mode: launched %1 (pid %2); switched to Control Panel with on-demand Speedhack and AnonAgent memory editing")
                                               .arg(profile.displayName)
@@ -446,7 +410,8 @@ void MainWindow::wireSessionSignals()
         }
     });
     connect(m_launcher, &GameLauncherWidget::gameLaunched, this, [this](){
-        if (m_launcher->engineProfile().family == engine::RuntimeFamily::Unity) {
+        const auto *desc = agt::detect::findEngineDescriptorForProfile(m_launcher->engineProfile());
+        if (desc && desc->requiresPreLaunchDeploy) {
             if (m_orchestrator) m_orchestrator->cancelPendingLocalModelEnable();
             setSpeedHotkeys(false);
             m_agentPage->unbindGame();

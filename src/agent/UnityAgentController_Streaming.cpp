@@ -301,8 +301,11 @@ void UnityAgentController::toolError(const QString &error, const QString &execut
 {
     m_toolErrors = true;
     const auto function = m_call.value("function").toObject();
-    const QString rawArguments = agt::agent::SecretMaskingMiddleware::maskRawArguments(function.value("arguments").toString());
     const auto name = function.value("name").toString();
+    const auto *spec = agt::agent::ToolRegistry::instance().find(name);
+    const QString rawArguments = agt::agent::SecretMaskingMiddleware::maskRawArguments(
+        function.value("arguments").toString(),
+        spec ? spec->secretArgKeys : QStringList{});
     const auto detail = name.isEmpty() ? error
         : (m_lang == 1 ? QStringLiteral("%1（工具 %2，模型参数 %3）") : QStringLiteral("%1 (tool %2, model arguments %3)")).arg(error, name, rawArguments);
     const auto hint = actionableHint(error, name, m_lang);
@@ -342,7 +345,7 @@ void UnityAgentController::completeTool(const QJsonObject &result, bool isError,
 
     const agt::agent::ToolSpec *spec = agt::agent::ToolRegistry::instance().find(name);
     agt::agent::StallAndCheckInMiddleware::recordToolResult(
-        spec, name, m_arguments, result, compactContent, isError, turnBackendKind(), m_mwState);
+        spec, name, m_arguments, result, compactContent, isError, turnBackendKey(), m_mwState);
 
     appendMessage(toolMessage);
     if (!image.isEmpty()) agentctx::stripExcessImages(m_messages, 2, &m_messagesHeur);

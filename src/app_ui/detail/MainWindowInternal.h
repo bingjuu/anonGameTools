@@ -2,6 +2,7 @@
 
 #include "app_ui/ClassicPresetDialog.h"
 #include "foundation/ConfigManager.h"
+#include "detect/EngineDescriptor.h"
 #include "detect/EngineDetector.h"
 #include "gamedata/GameDataIndex.h"
 #include "mtool/MToolTranslationStore.h"
@@ -57,7 +58,8 @@ inline QString formatByteSize(qint64 bytes)
 
 inline QString gameDataKeyForProfile(const engine::EngineProfile &profile)
 {
-    if (profile.kind == engine::EngineKind::HtmlWeb && !profile.targetPath.isEmpty()) {
+    const auto *desc = agt::detect::findEngineDescriptorForProfile(profile);
+    if (desc && desc->gameDataKeyUsesTargetPath && !profile.targetPath.isEmpty()) {
         return MToolTranslationStore::normalizeGameDir(profile.targetPath);
     }
     return MToolTranslationStore::normalizeGameDir(profile.gameDir);
@@ -65,7 +67,8 @@ inline QString gameDataKeyForProfile(const engine::EngineProfile &profile)
 
 inline QString gameDataKeyForDb(const gamedata::GameDatabase &db)
 {
-    if (db.engineKind == engine::EngineKind::HtmlWeb && !db.targetPath.isEmpty()) {
+    const auto *desc = agt::detect::findEngineDescriptor(db.engineKind);
+    if (desc && desc->gameDataKeyUsesTargetPath && !db.targetPath.isEmpty()) {
         return MToolTranslationStore::normalizeGameDir(db.targetPath);
     }
     return MToolTranslationStore::normalizeGameDir(db.gameDir);

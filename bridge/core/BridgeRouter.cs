@@ -63,8 +63,6 @@ namespace UnityTools
                 return MethodHooks.Clear();
             if (path == "/demosaic/config")
                 return DemosaicBridge.Config(args);
-            if (path == "/demosaic/action")
-                return DemosaicBridge.Action(args);
             if (path == "/mosaic/apply" && deps != null && deps.MosaicHost != null)
                 return LiveDemosaic.Apply(args, deps.MosaicHost);
             if (path == "/mosaic/revert" && deps != null && deps.MosaicHost != null)
@@ -93,6 +91,8 @@ namespace UnityTools
                 return WorldInspector.InspectFrames(args, worldHost);
             if (path == "/progression/inspect" && progressionHost != null)
                 return ProgressionInspector.InspectFrames(args, progressionHost);
+            if (path == "/demosaic/action")
+                return DemosaicBridge.ActionFrames(args);
             return null;
         }
 
@@ -196,13 +196,15 @@ namespace UnityTools
                 hasTimeScale
                     ? "game speed multiplier re-applied every frame; game pause preserved"
                     : "Time.timeScale getter/setter unavailable in host runtime");
-            result["values.search"] = Capability(
+            var statScanCap = Capability(
                 hasValueScan ? "available" : "unavailable",
                 hasValueScan
                     ? (isIl2Cpp
                         ? "read-only scan of field-backed interop properties of live MonoBehaviours, ScriptableObjects and game statics, up to two levels deep; no getters"
                         : "read-only field scan of live MonoBehaviours, ScriptableObjects and game statics, up to two levels deep; no getters")
                     : "object discovery API and engine variable stores unavailable in host runtime");
+            result["stats.find"] = statScanCap;
+            result["values.search"] = statScanCap;
             result["methods.hook"] = Capability(
                 "available",
                 isIl2Cpp

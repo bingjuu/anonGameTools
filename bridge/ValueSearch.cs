@@ -14,7 +14,12 @@ namespace UnityTools
     // 带已知 searchId 只复查那次的命中；每满 4 ms 让出一帧（Task 25 帧预算）。两个运行时共用：IL2CPP 用 IsField 只认字段投影属性。
     public sealed class ValueSearch
     {
-        private sealed class Hit { public object root; public MemberInfo[] path; }
+        private sealed class Hit
+        {
+            public TrackedWeakHandle rootHandle;
+            public long snapshotEpoch;
+            public MemberInfo[] path;
+        }
         private sealed class ReferenceEqualityComparer : IEqualityComparer<object>
         {
             public static readonly ReferenceEqualityComparer Instance = new ReferenceEqualityComparer();
@@ -24,9 +29,16 @@ namespace UnityTools
 
         private const BindingFlags Declared = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
         private readonly Dictionary<string, List<Hit>> searches = new Dictionary<string, List<Hit>>();
+        private readonly WeakHandleRegistry _hitHandles;
         private readonly Dictionary<Type, List<MemberInfo>> instanceMembers = new Dictionary<Type, List<MemberInfo>>();
+
+        public ValueSearch(WeakHandleRegistry hitHandles = null)
+        {
+            _hitHandles = hitHandles ?? new WeakHandleRegistry(NativeWeakRefOps.CreateRuntimeDefault(), null);
+        }
         private readonly Dictionary<Type, List<MemberInfo>> staticMembers = new Dictionary<Type, List<MemberInfo>>();
         public Func<MemberInfo, bool> IsField = member => member is FieldInfo && !((FieldInfo)member).IsLiteral;
+        public StatHost.TryReadMemberFunc TryReadMember;
         public Func<object, object> Project = value => value;
         public Func<object, bool> IsAlive = value => value != null;
         public Func<object, string> NameOf = value => null;
@@ -34,7 +46,21 @@ namespace UnityTools
         public Func<Type, bool> StaticReady;
 
         private string lastFresh;
-        public void Clear() { searches.Clear(); lastFresh = null; }
+        public void Clear()
+        {
+            foreach (var pair in searches)
+                ReleaseHits(pair.Value);
+            searches.Clear();
+            _hitHandles.Clear();
+            lastFresh = null;
+        }
+
+        private void ReleaseHits(List<Hit> list)
+        {
+            if (list == null) return;
+            for (int i = 0; i < list.Count; ++i)
+                if (list[i] != null && list[i].rootHandle != null) _hitHandles.Release(list[i].rootHandle);
+        }
 
         // 静态根：已加载的游戏程序集里的非泛型、非枚举定义类型（排除系统/引擎/纯第三方库程序集）。
         // 跳过编译器生成的 <PrivateImplementationDetails>：其静态字段是 RVA 常量块，IL2CPP 投影读取会使游戏崩溃（be.788 实测）
@@ -67,35 +93,51 @@ namespace UnityTools
         {
             var text = args["text"].Value ?? "";
             var searchId = args["searchId"].Value;
+            long currentEpoch = RuntimeIndex.Shared.SnapshotEpoch;
             List<Hit> previous = null;
             var narrowing = !String.IsNullOrEmpty(searchId) && searches.TryGetValue(searchId, out previous);
             if (!narrowing)
             {
-                // 新的首次搜索释放上一次首次搜索（及其缩小链）保存的命中，只占一份内存
-                if (lastFresh != null) searches.Remove(lastFresh);
+                // 新的首次搜索释放上一次首次搜索（及其缩小链）保存的命中与原生弱句柄，只占一份内存
+                if (lastFresh != null)
+                {
+                    List<Hit> oldHits;
+                    if (searches.TryGetValue(lastFresh, out oldHits)) ReleaseHits(oldHits);
+                    searches.Remove(lastFresh);
+                }
                 lastFresh = searchId = Guid.NewGuid().ToString("N");
             }
             var hits = new List<Hit>();
-            var rows = new JSONArray();
-            var checkDeadline = nearDeadline ?? (() => BridgeProtocol.IsNearActiveDeadline(1000));
-            var truncated = false;
-            var clock = Stopwatch.StartNew();
-            var source = narrowing
-                ? (IEnumerable<object>)previous
-                : SafeRuntimeReader.SafeEnumerate(() => roots, null, "root");
-            foreach (var item in source)
+            bool committed = false;
+            try
             {
-                if (!narrowing && checkDeadline()) { truncated = true; break; }
-                if (narrowing) Recheck((Hit)item, text, hits, rows); else Scan(item, text, hits, rows);
-                if (clock.ElapsedMilliseconds >= 4) { yield return null; clock = Stopwatch.StartNew(); }
+                var rows = new JSONArray();
+                var checkDeadline = nearDeadline ?? (() => BridgeProtocol.IsNearActiveDeadline(1000));
+                var truncated = false;
+                var clock = Stopwatch.StartNew();
+                var source = narrowing
+                    ? (IEnumerable<object>)previous
+                    : SafeRuntimeReader.SafeEnumerate(() => roots, null, "root");
+                foreach (var item in source)
+                {
+                    if (!narrowing && checkDeadline()) { truncated = true; break; }
+                    if (narrowing) Recheck((Hit)item, currentEpoch, text, hits, rows); else Scan(item, currentEpoch, text, hits, rows);
+                    if (clock.ElapsedMilliseconds >= 4) { yield return null; clock = Stopwatch.StartNew(); }
+                }
+                if (narrowing && previous != null) ReleaseHits(previous);
+                searches[searchId] = hits;
+                committed = true;
+                var result = new JSONObject { ["searchId"] = searchId, ["candidates"] = rows, ["total"] = rows.Count, ["narrowed"] = narrowing };
+                if (truncated) result["truncated"] = true;
+                yield return result;
             }
-            searches[searchId] = hits;
-            var result = new JSONObject { ["searchId"] = searchId, ["candidates"] = rows, ["total"] = rows.Count, ["narrowed"] = narrowing };
-            if (truncated) result["truncated"] = true;
-            yield return result;
+            finally
+            {
+                if (!committed) ReleaseHits(hits);
+            }
         }
 
-        private void Scan(object root, string text, List<Hit> hits, JSONArray rows)
+        private void Scan(object root, long snapshotEpoch, string text, List<Hit> hits, JSONArray rows)
         {
             List<MemberInfo> members;
             var staticRoot = root as Type;
@@ -117,10 +159,10 @@ namespace UnityTools
             catch { return; }
             var visited = new HashSet<object>(ReferenceEqualityComparer.Instance);
             if (staticRoot == null && !root.GetType().IsValueType) visited.Add(root);
-            ScanMembers(root, staticRoot != null ? null : root, members, new List<MemberInfo>(3), 0, visited, text, hits, rows);
+            ScanMembers(root, staticRoot != null ? null : root, members, new List<MemberInfo>(3), 0, visited, snapshotEpoch, text, hits, rows);
         }
 
-        private void ScanMembers(object root, object owner, List<MemberInfo> members, List<MemberInfo> path, int depth, HashSet<object> visited, string text, List<Hit> hits, JSONArray rows)
+        private void ScanMembers(object root, object owner, List<MemberInfo> members, List<MemberInfo> path, int depth, HashSet<object> visited, long snapshotEpoch, string text, List<Hit> hits, JSONArray rows)
         {
             for (int i = 0; i < members.Count; ++i)
             {
@@ -130,24 +172,27 @@ namespace UnityTools
                 {
                     var declared = MemberType(member);
                     if (declared == null) continue;
-                    if (Plain(declared)) { Match(root, path, Read(member, owner), declared, text, hits, rows); continue; }
+                    if (Plain(declared)) { Match(root, path, Read(member, owner), declared, snapshotEpoch, text, hits, rows); continue; }
                     if (depth >= 2 || !Nested(declared)) continue;
                     var child = Project(Read(member, owner));
                     if (!IsAlive(child) || !Nested(child.GetType())) continue;
                     if (!child.GetType().IsValueType && !visited.Add(child)) continue;
-                    ScanMembers(root, child, Members(child.GetType()), path, depth + 1, visited, text, hits, rows);
+                    ScanMembers(root, child, Members(child.GetType()), path, depth + 1, visited, snapshotEpoch, text, hits, rows);
                 }
                 catch { }
                 finally { path.RemoveAt(path.Count - 1); }
             }
         }
 
-        private void Recheck(Hit hit, string text, List<Hit> hits, JSONArray rows)
+        private void Recheck(Hit hit, long currentEpoch, string text, List<Hit> hits, JSONArray rows)
         {
             try
             {
-                if (!IsAlive(hit.root)) return;
-                var current = hit.root is Type ? null : hit.root;
+                if (hit == null || hit.snapshotEpoch != currentEpoch) return;
+                object root;
+                if (!_hitHandles.TryResolve(hit.rootHandle, out root, requireCurrentEpoch: false, checkMonoAlive: false) || root == null) return;
+                if (!IsAlive(root)) return;
+                var current = root is Type ? null : root;
                 object value = null;
                 for (int i = 0; i < hit.path.Length; ++i)
                 {
@@ -161,12 +206,12 @@ namespace UnityTools
                 }
                 var leafType = MemberType(hit.path[hit.path.Length - 1]);
                 if (leafType == null) return;
-                Match(hit.root, hit.path, value, leafType, text, hits, rows);
+                Match(root, hit.path, value, leafType, currentEpoch, text, hits, rows);
             }
             catch { }
         }
 
-        private void Match(object root, IList<MemberInfo> path, object value, Type declaredType, string text, List<Hit> hits, JSONArray rows)
+        private void Match(object root, IList<MemberInfo> path, object value, Type declaredType, long snapshotEpoch, string text, List<Hit> hits, JSONArray rows)
         {
             if (value == null) return;
             object unwrapped;
@@ -185,7 +230,12 @@ namespace UnityTools
             var row = new JSONObject { ["objectId"] = Register(root), ["type"] = type.AssemblyQualifiedName,
                 ["name"] = NameOf(root) ?? type.Name, ["member"] = member, ["value"] = text };
             if (root is Type) row["source"] = "static-type";
-            hits.Add(new Hit { root = root, path = pathArray });
+            hits.Add(new Hit
+            {
+                rootHandle = _hitHandles.Track(root, checkUnityAlive: !(root is Type)),
+                snapshotEpoch = snapshotEpoch,
+                path = pathArray
+            });
             rows.Add(row);
         }
 
@@ -202,7 +252,11 @@ namespace UnityTools
                 {
                     foreach (var m in declaredRes.Value)
                     {
-                        try { if (IsField(m)) members.Add(m); }
+                        try
+                        {
+                            if (TryReadMember == null && !(m is FieldInfo)) continue;
+                            if (IsField(m)) members.Add(m);
+                        }
                         catch { }
                     }
                 }
@@ -237,9 +291,15 @@ namespace UnityTools
             return res.Ok ? res.Value : null;
         }
 
-        private static object Read(MemberInfo member, object owner)
+        // T1 Fields-Only: reads FieldInfo.GetValue directly; IL2CPP FieldBacked properties go strictly via TryReadMember -> SafeNativeMemory.
+        private object Read(MemberInfo member, object owner)
         {
-            return member is FieldInfo ? ((FieldInfo)member).GetValue(owner) : ((PropertyInfo)member).GetValue(owner, null);
+            var field = member as FieldInfo;
+            if (field != null) return field.GetValue(owner);
+            object nativeVal;
+            if (TryReadMember != null && TryReadMember(owner ?? member.DeclaringType, member, out nativeVal))
+                return nativeVal;
+            return null;
         }
 
         private static bool Plain(Type type)

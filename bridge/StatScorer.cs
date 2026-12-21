@@ -24,9 +24,11 @@ namespace UnityTools
             return false;
         }
 
-        internal static bool TryTrackHit(Dictionary<object, HashSet<string>> seenHits, StatHitRecord hit, StatHost host)
+        internal static bool TryTrackHit(Dictionary<object, HashSet<string>> seenHits, StatHitRecord hit, StatHost host, WeakHandleRegistry hitHandles = null)
         {
-            var rootKey = StatDecoder.IdentityOf(hit.Root, host);
+            var rootObj = hit.ResolveRoot(hitHandles ?? WeakHandleRegistry.Shared);
+            if (rootObj == null) return false;
+            var rootKey = StatDecoder.IdentityOf(rootObj, host);
             if (rootKey == null) return true;
             HashSet<string> paths;
             if (!seenHits.TryGetValue(rootKey, out paths))
@@ -263,13 +265,22 @@ namespace UnityTools
             }
             score -= Math.Max(0, path.Count - 1) * 2;
 
+            var reg = spec.HitHandles ?? WeakHandleRegistry.Shared;
+            var rootHandle = reg.Track(root, checkUnityAlive: !(root is Type));
+            var siblingHandle = siblingOwner == null
+                ? null
+                : (ReferenceEquals(siblingOwner, root)
+                    ? null
+                    : reg.Track(siblingOwner, checkUnityAlive: !(siblingOwner is Type)));
+
             hits.Add(new StatHitRecord
             {
-                Root = root,
+                RootHandle = rootHandle,
                 Source = source,
                 Path = new List<StatPathStep>(path),
-                SiblingOwner = siblingOwner,
+                SiblingOwnerHandle = siblingHandle,
                 SiblingExcludeKey = siblingExcludeKey,
+                SnapshotEpoch = spec.SnapshotEpoch,
                 Value = value,
                 ValueText = valueText,
                 ValueTypeName = isObscured ? obscuredLabel : (valueType.FullName ?? valueType.Name),
@@ -284,12 +295,17 @@ namespace UnityTools
             });
         }
 
-        internal static JSONObject BuildCandidateRow(StatHitRecord hit, StatHost host, StatTraversal traversal, ScanDiagnostics diag = null)
+        internal static JSONObject BuildCandidateRow(StatHitRecord hit, StatHost host, StatTraversal traversal, WeakHandleRegistry hitHandles = null, ScanDiagnostics diag = null)
         {
-            var rootType = hit.Root as Type ?? hit.Root.GetType();
-            var objectId = hit.Root is Type
-                ? (host.RegisterType != null ? host.RegisterType((Type)hit.Root) : host.Register(hit.Root))
-                : host.Register(hit.Root);
+            var reg = hitHandles ?? WeakHandleRegistry.Shared;
+            var rootObj = hit.ResolveRoot(reg);
+            if (rootObj == null) return null;
+            var siblingObj = hit.SiblingOwnerHandle != null ? hit.ResolveSiblingOwner(reg) : rootObj;
+
+            var rootType = rootObj as Type ?? rootObj.GetType();
+            var objectId = rootObj is Type
+                ? (host.RegisterType != null ? host.RegisterType((Type)rootObj) : host.Register(rootObj))
+                : host.Register(rootObj);
 
             var pathArr = new JSONArray();
             for (int i = 0; i < hit.Path.Count; ++i) pathArr.Add(hit.Path[i].ToJson());
@@ -297,7 +313,7 @@ namespace UnityTools
             string displayName = null;
             if (host.NameOf != null)
             {
-                var nameRes = SafeRuntimeReader.TryRead(() => host.NameOf(hit.Root), diag, "root", rootType.Name);
+                var nameRes = SafeRuntimeReader.TryRead(() => host.NameOf(rootObj), diag, "root", rootType.Name);
                 if (nameRes.Ok) displayName = nameRes.Value;
             }
 
@@ -305,7 +321,7 @@ namespace UnityTools
             row["objectId"] = objectId ?? "";
             row["type"] = rootType.AssemblyQualifiedName ?? rootType.FullName ?? rootType.Name;
             row["name"] = displayName ?? rootType.Name;
-            row["source"] = hit.Source ?? (hit.Root is Type ? "static-type" : "component");
+            row["source"] = hit.Source ?? (rootObj is Type ? "static-type" : "component");
             row["path"] = pathArr;
             if (!String.IsNullOrEmpty(hit.NativeName)) row["nativeName"] = hit.NativeName;
             row["value"] = hit.ValueText ?? "";
@@ -314,7 +330,7 @@ namespace UnityTools
             row["score"] = hit.Score;
             row["reason"] = hit.Reason ?? "";
             if (!String.IsNullOrEmpty(hit.MatchedVia)) row["matchedVia"] = hit.MatchedVia;
-            row["siblings"] = CollectSiblings(hit.SiblingOwner, hit.SiblingExcludeKey, host, traversal, diag);
+            row["siblings"] = CollectSiblings(siblingObj, hit.SiblingExcludeKey, host, traversal, diag);
             return row;
         }
 

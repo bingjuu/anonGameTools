@@ -22,9 +22,8 @@ void CheatCenterWindow::applyCardMode(bool universalNonUnity)
     m_capabilityStatus->setVisible(!universalNonUnity);
     m_evidence->setVisible(!universalNonUnity);
     m_quickActionsWidget->setVisible(universalNonUnity);
-    const auto *desc = agt::detect::findEngineDescriptor(m_activeProfile.kind);
-    const bool isRpgWeb = universalNonUnity
-        && desc && QLatin1String(desc->gameDataKey) == QLatin1String("rpgmaker-mv-mz");
+    const auto *desc = agt::detect::findEngineDescriptorForProfile(m_activeProfile);
+    const bool isRpgWeb = universalNonUnity && desc && desc->supportsRpgQuickActions;
     m_rpgQuickWidget->setVisible(isRpgWeb);
     const bool zh = m_lang == 1;
     m_valuesTitle->setText(universalNonUnity
@@ -38,9 +37,14 @@ void CheatCenterWindow::openSession(const GameSession &session)
     m_universalPid = session.pid;
     m_universalTranslationSupported = true;
     m_universalBridgeConnected = false;
-    m_nativeLiveHookKind = NativeLiveHookKind::None;
+    m_liveHookBadgeZh.clear();
+    m_liveHookBadgeEn.clear();
     m_activeProfile = {};
-    m_activeProfile.family = engine::RuntimeFamily::Unity;
+    if (const auto *u = agt::detect::findEngineDescriptorById(QStringLiteral("unity-mono"))) {
+        m_activeProfile.family = u->family;
+        m_activeProfile.kind = u->kind;
+        m_activeProfile.kindId = QString::fromUtf8(u->kindId);
+    }
     applyCardMode(false);
     setRowVisible(m_translationRowWidget, true);
     setRowVisible(m_mtoolRow, !m_gameDir.isEmpty());
@@ -86,10 +90,12 @@ void CheatCenterWindow::openUniversalSession(const engine::EngineProfile &profil
     m_universalPid = pid;
     m_universalTranslationSupported = translationSupported;
     m_universalBridgeConnected = bridgeConnected;
-    m_nativeLiveHookKind = NativeLiveHookKind::None;
+    m_liveHookBadgeZh.clear();
+    m_liveHookBadgeEn.clear();
     m_gameDir = profile.gameDir;
 
-    const bool nonUnity = (profile.family != engine::RuntimeFamily::Unity);
+    const auto *desc = agt::detect::findEngineDescriptorForProfile(profile);
+    const bool nonUnity = !(desc && desc->requiresPreLaunchDeploy);
     m_universalMode = nonUnity;
     applyCardMode(nonUnity);
 
@@ -120,12 +126,7 @@ void CheatCenterWindow::openUniversalSession(const engine::EngineProfile &profil
     }
 
     setSpeed(100, false);
-    const auto *desc = agt::detect::findEngineDescriptor(profile.kind);
-    const QLatin1String speedKey(desc && desc->speedStrategyKey ? desc->speedStrategyKey : "");
-    if (speedKey == QLatin1String("web-cdp") || speedKey == QLatin1String("renpy")) {
-        setSpeedModeInfo(QStringLiteral("原生调速"), QStringLiteral("Native speed"), true,
-                         bridgeConnected ? "success" : "secondary");
-    } else if (speedKey == QLatin1String("native-speedhack") || profile.family == engine::RuntimeFamily::NativeMemory) {
+    if (desc && desc->usesNativeMemoryConsoleMode) {
         if (profile.hasAntiCheat) {
             setSpeedModeInfo(QStringLiteral("反作弊保护：禁用调速"),
                              QStringLiteral("Anti-cheat protection: speed disabled"),
@@ -135,6 +136,9 @@ void CheatCenterWindow::openUniversalSession(const engine::EngineProfile &profil
                              QStringLiteral("On-demand Speedhack (0 injection at 1×)"),
                              true, "secondary");
         }
+    } else if (desc && desc->launchMode == agt::detect::EngineLaunchMode::BridgeManaged) {
+        setSpeedModeInfo(QStringLiteral("原生调速"), QStringLiteral("Native speed"), true,
+                         bridgeConnected ? "success" : "secondary");
     } else {
         setSpeedModeInfo(QStringLiteral("原生调速"), QStringLiteral("Native speed"), true, "secondary");
     }
@@ -153,27 +157,20 @@ void CheatCenterWindow::openUniversalSession(const engine::EngineProfile &profil
 
 QString CheatCenterWindow::nativeLiveHookReadyText() const
 {
-    switch (m_nativeLiveHookKind) {
-    case NativeLiveHookKind::Rgss:
-        return consoleui::text(m_lang, "RGSS 实时钩子已就绪", "RGSS live hook ready");
-    case NativeLiveHookKind::Ue4ss:
-        return consoleui::text(m_lang, "UE4SS 翻译桥已就绪", "UE4SS translation bridge ready");
-    case NativeLiveHookKind::NativeText:
-        return consoleui::text(m_lang, "原位文本钩子已就绪", "In-place text hook ready");
-    case NativeLiveHookKind::None: {
-        const auto *desc = agt::detect::findEngineDescriptor(m_activeProfile.kind);
-        if (desc && QLatin1String(desc->bridgeKey) == QLatin1String("rgss")) {
-            return consoleui::text(m_lang, "RGSS 实时钩子已就绪", "RGSS live hook ready");
-        }
-        return {};
+    if (!m_liveHookBadgeZh.isEmpty() || !m_liveHookBadgeEn.isEmpty()) {
+        return (m_lang == 1) ? m_liveHookBadgeZh : m_liveHookBadgeEn;
     }
+    const auto *desc = agt::detect::findEngineDescriptorForProfile(m_activeProfile);
+    if (desc && desc->defaultLiveHookBadgeZh && desc->defaultLiveHookBadgeZh[0] != '\0') {
+        return consoleui::text(m_lang, desc->defaultLiveHookBadgeZh, desc->defaultLiveHookBadgeEn);
     }
     return {};
 }
 
-void CheatCenterWindow::setNativeLiveHookKind(NativeLiveHookKind kind)
+void CheatCenterWindow::setLiveHookBadge(const QString &zhBadge, const QString &enBadge)
 {
-    m_nativeLiveHookKind = kind;
+    m_liveHookBadgeZh = zhBadge;
+    m_liveHookBadgeEn = enBadge;
     if (!m_universalMode) return;
     refreshUniversalHeader();
     const QString readyText = nativeLiveHookReadyText();
@@ -193,16 +190,14 @@ void CheatCenterWindow::updateUniversalPid(qint64 pid)
 void CheatCenterWindow::refreshUniversalHeader()
 {
     if (!m_universalMode) return;
-    const QString eng = m_activeProfile.displayName.isEmpty()
-        ? (m_activeProfile.kind != engine::EngineKind::Unknown
-               ? agt::detect::descriptorDisplayName(m_activeProfile.kind, m_lang)
-               : engine::familyDisplayName(m_activeProfile.family, m_lang))
-        : m_activeProfile.displayName;
+    const auto *desc = agt::detect::findEngineDescriptorForProfile(m_activeProfile);
+    const QString eng = agt::detect::profileDisplayName(m_activeProfile, m_lang);
+    const bool isNativeMem = desc && desc->usesNativeMemoryConsoleMode;
     QString stateStr;
     const QString nativeReady = nativeLiveHookReadyText();
-    if (m_activeProfile.family == engine::RuntimeFamily::NativeMemory && m_universalBridgeConnected && !nativeReady.isEmpty()) {
+    if (isNativeMem && m_universalBridgeConnected && !nativeReady.isEmpty()) {
         stateStr = nativeReady;
-    } else if (m_activeProfile.family == engine::RuntimeFamily::NativeMemory) {
+    } else if (isNativeMem) {
         stateStr = consoleui::text(m_lang, "原生进程已附着", "Native process attached");
     } else if (m_universalBridgeConnected) {
         stateStr = consoleui::text(m_lang, "桥接已连接", "Bridge connected");
@@ -220,7 +215,8 @@ void CheatCenterWindow::setUniversalTranslationState(bool enabled, bool active)
         m_translationPreference->setChecked(enabled);
     }
     setTranslationWord(enabled ? (active ? On : Checking) : Off);
-    if (enabled && active && m_activeProfile.family == engine::RuntimeFamily::NativeMemory) {
+    const auto *desc = agt::detect::findEngineDescriptorForProfile(m_activeProfile);
+    if (enabled && active && desc && desc->usesNativeMemoryConsoleMode) {
         const QString readyText = nativeLiveHookReadyText();
         if (!readyText.isEmpty()) {
             m_translationStatus->setText(readyText);
@@ -233,14 +229,15 @@ void CheatCenterWindow::setUniversalBridgeConnected(bool connected)
     if (!m_universalMode) return;
     m_universalBridgeConnected = connected;
     refreshUniversalHeader();
-    if (m_activeProfile.family == engine::RuntimeFamily::WebCdp || m_activeProfile.family == engine::RuntimeFamily::RenPy) {
+    const auto *desc = agt::detect::findEngineDescriptorForProfile(m_activeProfile);
+    if (desc && desc->launchMode == agt::detect::EngineLaunchMode::BridgeManaged) {
         setSpeedModeInfo(QStringLiteral("原生调速"), QStringLiteral("Native speed"), true,
                          connected ? "success" : "secondary");
     }
     if (m_universalTranslationSupported) {
         setTranslationWord(m_translationPreference->isChecked() ? (connected ? On : Checking) : Off);
         if (connected && m_translationPreference->isChecked()
-            && m_activeProfile.family == engine::RuntimeFamily::NativeMemory) {
+            && desc && desc->usesNativeMemoryConsoleMode) {
             const QString readyText = nativeLiveHookReadyText();
             if (!readyText.isEmpty()) {
                 m_translationStatus->setText(readyText);
@@ -333,7 +330,8 @@ void CheatCenterWindow::closeSession(const QString &reason)
     m_universalMode = false;
     m_universalTranslationSupported = false;
     m_universalBridgeConnected = false;
-    m_nativeLiveHookKind = NativeLiveHookKind::None;
+    m_liveHookBadgeZh.clear();
+    m_liveHookBadgeEn.clear();
     m_universalPid = 0;
     m_activeProfile = {};
     applyCardMode(false);

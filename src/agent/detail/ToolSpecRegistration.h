@@ -80,7 +80,8 @@ inline QJsonObject makeParameters(const QJsonObject &properties, const QJsonArra
     };
 }
 
-void registerBridgeToolSpecs(ToolRegistry &reg);
+void registerBridgeInspectToolSpecs(ToolRegistry &reg);
+void registerBridgeActionToolSpecs(ToolRegistry &reg);
 void registerGameDataToolSpecs(ToolRegistry &reg);
 void registerAppToolSpecs(ToolRegistry &reg);
 void registerMemoryToolSpecs(ToolRegistry &reg);

@@ -5,6 +5,7 @@
 #include "app_ui/AgentPage.h"
 #include "app_ui/CheatCenterWindow.h"
 #include "app_ui/GameLauncherWidget.h"
+#include "detect/EngineDescriptor.h"
 #include "foundation/LogManager.h"
 #include "memory/MemoryCheatEngine.h"
 #include "session/SessionOrchestrator.h"
@@ -51,14 +52,10 @@ void MainWindow::initSessionOrchestrator()
                     m_cheatCenter->setUniversalTranslationState(enabled, active);
                 }
             });
-    connect(m_orchestrator, &agt::session::SessionOrchestrator::nativeLiveHookKindChanged, this,
-            [this](const QString &kindKey) {
+    connect(m_orchestrator, &agt::session::SessionOrchestrator::liveHookBadgeChanged, this,
+            [this](const QString &zhBadge, const QString &enBadge) {
                 if (!m_cheatCenter || !m_cheatCenter->isUniversalSession()) return;
-                auto kind = CheatCenterWindow::NativeLiveHookKind::None;
-                if (kindKey == QLatin1String("rgss")) kind = CheatCenterWindow::NativeLiveHookKind::Rgss;
-                else if (kindKey == QLatin1String("ue4ss")) kind = CheatCenterWindow::NativeLiveHookKind::Ue4ss;
-                else if (kindKey == QLatin1String("native-text")) kind = CheatCenterWindow::NativeLiveHookKind::NativeText;
-                m_cheatCenter->setNativeLiveHookKind(kind);
+                m_cheatCenter->setLiveHookBadge(zhBadge, enBadge);
             });
     connect(m_orchestrator, &agt::session::SessionOrchestrator::speedModeInfoChanged, this,
             [this](const QString &zhBadge, const QString &enBadge, bool speedEnabled, const QString &tone) {
@@ -109,7 +106,8 @@ bool MainWindow::launchNonUnityGame(const engine::EngineProfile &profile,
 {
     if (!m_orchestrator) return false;
     const bool ok = m_orchestrator->launchNonUnity(profile, translationEnabled, demosaicEnabled, pidOut, errZh, errEn);
-    if (ok && profile.family == engine::RuntimeFamily::NativeMemory) {
+    const auto *desc = agt::detect::findEngineDescriptorForProfile(profile);
+    if (ok && desc && desc->usesNativeMemoryConsoleMode) {
         m_activeEngineProfile = profile;
     }
     return ok;

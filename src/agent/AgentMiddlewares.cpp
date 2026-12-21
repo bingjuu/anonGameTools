@@ -113,16 +113,54 @@ MiddlewareDecision SessionGuardMiddleware::beforeExecute(ToolCallEnvelope &, Too
 
 // ---- 2. SecretMaskingMiddleware ----
 
+namespace {
+
+QJsonValue lookupSecretArgValue(const QJsonObject &obj, const QString &keyPath)
+{
+    if (obj.contains(keyPath)) return obj.value(keyPath);
+    const int dot = keyPath.indexOf(QLatin1Char('.'));
+    if (dot > 0) {
+        const QString head = keyPath.left(dot);
+        const QString tail = keyPath.mid(dot + 1);
+        const QJsonValue child = obj.value(head);
+        if (child.isObject()) {
+            return lookupSecretArgValue(child.toObject(), tail);
+        }
+    }
+    return QJsonValue::Undefined;
+}
+
+QJsonValue maskSecretsImpl(const QJsonValue &value, const QString &currentPath, const QSet<QString> &secretPaths)
+{
+    if (value.isArray()) {
+        QJsonArray out;
+        for (const auto &item : value.toArray()) out.append(maskSecretsImpl(item, currentPath, secretPaths));
+        return out;
+    }
+    if (!value.isObject()) return value;
+    auto object = value.toObject();
+    for (auto it = object.begin(); it != object.end(); ++it) {
+        const QString fullPath = currentPath.isEmpty() ? it.key() : (currentPath + QLatin1Char('.') + it.key());
+        const bool isDefaultSecret = it.key() == QLatin1String("api_key") || it.key().endsWith(QLatin1String("/api_key"));
+        const bool isDeclaredSecret = secretPaths.contains(fullPath);
+        const bool hasNonEmptyValue = !it.value().isNull() && it.value() != QJsonValue(QString()) && !it.value().isObject() && !it.value().isArray();
+        it.value() = (isDefaultSecret || isDeclaredSecret) && hasNonEmptyValue
+            ? QJsonValue(QStringLiteral("••••"))
+            : maskSecretsImpl(it.value(), fullPath, secretPaths);
+    }
+    return object;
+}
+
+} // namespace
+
 MiddlewareDecision SecretMaskingMiddleware::beforeExecute(ToolCallEnvelope &env, ToolContext &ctx, MiddlewareState &)
 {
-    if (env.toolName == QLatin1String("set_settings")) {
-        const QJsonObject changes = env.args.value(QStringLiteral("changes")).toObject();
-        for (const char *key : {"Settings/api_key", "Agent/api_key"}) {
-            const QJsonValue value = changes.value(QLatin1String(key));
-            if (!value.isUndefined() && !value.isNull() && value != QJsonValue(QString())) {
-                if (ctx.toolError) ctx.toolError(QStringLiteral("key-needs-input-card"), QStringLiteral("not-executed"), {});
-                return {MiddlewareAction::Handled, QStringLiteral("key-needs-input-card"), QStringLiteral("not-executed"), {}};
-            }
+    if (!env.spec || env.spec->secretArgKeys.isEmpty()) return {};
+    for (const QString &keyPath : env.spec->secretArgKeys) {
+        const QJsonValue value = lookupSecretArgValue(env.args, keyPath);
+        if (!value.isUndefined() && !value.isNull() && value != QJsonValue(QString())) {
+            if (ctx.toolError) ctx.toolError(QStringLiteral("key-needs-input-card"), QStringLiteral("not-executed"), {});
+            return {MiddlewareAction::Handled, QStringLiteral("key-needs-input-card"), QStringLiteral("not-executed"), {}};
         }
     }
     return {};
@@ -130,32 +168,36 @@ MiddlewareDecision SecretMaskingMiddleware::beforeExecute(ToolCallEnvelope &env,
 
 QJsonValue SecretMaskingMiddleware::maskSecrets(const QJsonValue &value)
 {
-    if (value.isArray()) {
-        QJsonArray out;
-        for (const auto &item : value.toArray()) out.append(maskSecrets(item));
-        return out;
-    }
-    if (!value.isObject()) return value;
-    auto object = value.toObject();
-    for (auto it = object.begin(); it != object.end(); ++it) {
-        it.value() = (it.key() == QLatin1String("api_key") || it.key().endsWith(QLatin1String("/api_key")))
-                     && !it.value().isNull() && it.value() != QJsonValue(QString())
-            ? QJsonValue(QStringLiteral("••••"))
-            : maskSecrets(it.value());
-    }
-    return object;
+    return maskSecrets(value, {});
 }
 
-QString SecretMaskingMiddleware::maskRawArguments(const QString &rawArguments)
+QJsonValue SecretMaskingMiddleware::maskSecrets(const QJsonValue &value, const QStringList &secretArgKeys)
+{
+    QSet<QString> paths;
+    for (const QString &k : secretArgKeys) {
+        if (!k.isEmpty()) paths.insert(k);
+    }
+    return maskSecretsImpl(value, QString(), paths);
+}
+
+QString SecretMaskingMiddleware::maskRawArguments(const QString &rawArguments, const QStringList &secretArgKeys)
 {
     QString raw = rawArguments.trimmed();
     if (raw.isEmpty()) raw = QStringLiteral("{}");
     const auto parsed = QJsonDocument::fromJson(raw.toUtf8());
     if (parsed.isObject()) {
-        raw = QString::fromUtf8(QJsonDocument(maskSecrets(parsed.object()).toObject()).toJson(QJsonDocument::Compact));
+        raw = QString::fromUtf8(QJsonDocument(maskSecrets(parsed.object(), secretArgKeys).toObject()).toJson(QJsonDocument::Compact));
     } else {
         static const QRegularExpression secret(QStringLiteral(R"(("(?:[^"]*/)?api_key"\s*:\s*")[^"]+)"));
         raw.replace(secret, QStringLiteral("\\1••••"));
+        for (const QString &keyPath : secretArgKeys) {
+            if (keyPath.isEmpty()) continue;
+            const int dot = keyPath.lastIndexOf(QLatin1Char('.'));
+            const QString leaf = dot >= 0 ? keyPath.mid(dot + 1) : keyPath;
+            if (leaf.isEmpty()) continue;
+            const QRegularExpression re(QStringLiteral(R"(("%1"\s*:\s*")[^"]+)").arg(QRegularExpression::escape(leaf)));
+            raw.replace(re, QStringLiteral("\\1••••"));
+        }
     }
     if (raw.size() > 200) raw = raw.left(200) + QStringLiteral("…");
     return raw;
@@ -324,7 +366,7 @@ void IdenticalErrorCircuitBreakerMiddleware::recordSuccess(MiddlewareState &stat
 MiddlewareDecision StallAndCheckInMiddleware::afterExecute(ToolCallEnvelope &env, ToolContext &, MiddlewareState &state)
 {
     const QString compact = QString::fromUtf8(QJsonDocument(env.result).toJson(QJsonDocument::Compact));
-    recordToolResult(env.spec, env.toolName, env.args, env.result, compact, env.isError, env.backendKind, state);
+    recordToolResult(env.spec, env.toolName, env.args, env.result, compact, env.isError, env.backendKey, state);
     return {};
 }
 
@@ -334,13 +376,13 @@ void StallAndCheckInMiddleware::recordToolResult(const ToolSpec *spec,
                                                  const QJsonObject &result,
                                                  const QString &compactContent,
                                                  bool isError,
-                                                 GameBackendKind backendKind,
+                                                 const QString &backendKey,
                                                  MiddlewareState &state)
 {
     const bool passiveObservation = spec && (
         spec->progressKind == ProgressKind::PassiveObservation
         || (spec->isPassiveObservationPred && spec->isPassiveObservationPred(args, result)));
-    const bool empty = isError || (spec && spec->isEmptyResultPred && spec->isEmptyResultPred(args, result, backendKind));
+    const bool empty = isError || (spec && spec->isEmptyResultPred && spec->isEmptyResultPred(args, result, backendKey));
 
     const auto seenBefore = state.seenResults.size();
     if (!empty && !passiveObservation) {

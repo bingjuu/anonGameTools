@@ -96,4 +96,7 @@ bool createJunction(const QString &linkPath, const QString &targetDir, QString *
 // Removes a file if it exists (clearing read-only attribute if needed); returns true if absent afterwards.
 bool removeFileIfExists(const QString &path);
 
+// Flushes OS file buffers to storage for an open C runtime file descriptor (FlushFileBuffers on Windows, fsync on POSIX).
+bool flushFileDescriptor(int fd);
+
 } // namespace agt::fs

@@ -34,34 +34,13 @@ namespace UnityTools
         internal static readonly Dictionary<string, string> CategoryAliases = BuildCategoryAliases();
         internal static readonly Dictionary<string, string[]> CategoryUiTerms = BuildCategoryUiTerms();
 
-        internal static readonly HashSet<string> RuntimeOwnerTokens = Set(
-            "player", "runtime", "model", "save", "savedata", "playdata", "gamedata", "user", "userdata",
-            "profile", "hero", "character", "chara", "actor", "unit", "party", "wallet", "inventory",
-            "bag", "progress", "state", "status", "stats", "manager", "controller", "session", "record", "account",
-            "mana", "datamgr", "datamanager", "slotmanager", "savedataoncloud", "saveoncloud", "gamestate");
-        internal static readonly HashSet<string> UiTypeTokens = Set(
-            "view", "panel", "ui", "hud", "canvas", "widget", "window", "dialog", "dialogue", "popup",
-            "tooltip", "button", "btn", "text", "label", "tmp", "display", "presenter", "overlay",
-            "screen", "menu", "bar", "gauge", "slider", "icon", "sprite", "renderer", "mesh", "audio",
-            "sound", "bgm", "se", "sfx", "voice", "effect", "particle", "vfx", "anim", "animator", "camera");
-        internal static readonly HashSet<string> UiMemberSuffixTokens = Set(
-            "text", "txt", "label", "lbl", "str", "string", "format", "fmt", "msg", "message",
-            "title", "desc", "description", "caption", "tooltip", "icon", "sprite", "color", "prefab", "audio", "clip", "bgm");
-        internal static readonly HashSet<string> CostOrConfigMemberTokens = Set(
-            "cost", "price", "fee", "rate", "ratio", "need", "needs", "require", "required", "req",
-            "min", "minimum", "cap", "reward", "rewards", "drop", "drops", "default", "init", "initial",
-            "per", "single", "multi", "tax", "discount", "weight", "chance", "prob", "probability", "consume", "consumption", "spend");
-        internal static readonly HashSet<string> ConfigOrShopTypeTokens = Set(
-            "gacha", "shop", "store", "market", "catalog", "catalogue", "config", "cfg", "setting", "settings",
-            "master", "table", "database", "db", "template", "def", "definition", "preset", "recipe",
-            "loot", "drop", "reward", "enemy", "monster", "mob", "npc", "boss", "tutorial", "debug", "mock");
-        internal static readonly HashSet<string> WrapperFieldNames = Set(
-            "value", "_value", "m_value", "latestvalue", "currentvalue", "<value>k__backingfield", "val", "_val");
-        internal static readonly HashSet<string> WrapperTypeHints = Set(
-            "reactiveproperty", "intreactiveproperty", "floatreactiveproperty", "boolreactiveproperty",
-            "stringreactiveproperty", "longreactiveproperty", "doublereactiveproperty", "readonlyreactiveproperty",
-            "bindable", "bindableproperty", "observable", "observableproperty", "statvalue", "livedata",
-            "trackedvalue", "clampedfloat", "clampedint", "safefloat", "safeint");
+        internal static readonly HashSet<string> RuntimeOwnerTokens = Set(StatCatalogVocab.RuntimeOwnerTokens);
+        internal static readonly HashSet<string> UiTypeTokens = Set(StatCatalogVocab.UiTypeTokens);
+        internal static readonly HashSet<string> UiMemberSuffixTokens = Set(StatCatalogVocab.UiMemberSuffixTokens);
+        internal static readonly HashSet<string> CostOrConfigMemberTokens = Set(StatCatalogVocab.CostOrConfigMemberTokens);
+        internal static readonly HashSet<string> ConfigOrShopTypeTokens = Set(StatCatalogVocab.ConfigOrShopTypeTokens);
+        internal static readonly HashSet<string> WrapperFieldNames = Set(StatCatalogVocab.WrapperFieldNames);
+        internal static readonly HashSet<string> WrapperTypeHints = Set(StatCatalogVocab.WrapperTypeHints);
 
         private static HashSet<string> Set(params string[] items)
         {
@@ -70,152 +49,22 @@ namespace UnityTools
 
         private static Dictionary<string, StatCategoryPack> BuildCategories()
         {
-            var packs = new[]
-            {
-                new StatCategoryPack
-                {
-                    Name = "currency",
-                    Kind = StatCategoryKind.Numeric,
-                    Strong = Set(
-                        "money", "gold", "coin", "coins", "cash", "yen", "gem", "gems", "diamond", "diamonds",
-                        "crystal", "crystals", "credit", "credits", "currency", "wallet", "balance", "fund", "funds",
-                        "gil", "zenny", "zeni", "okane", "kane", "shojikin", "syojikin", "kinka", "kahei", "rupee", "rupees",
-                        "dollar", "dollars", "jewel", "jewels", "medal", "medals", "ticket", "tickets", "bank", "bankgold",
-                        "コイン", "お金", "所持金", "ゴールド", "マネー"),
-                    Secondary = Set("token", "tokens", "point", "points", "pt", "pts", "silver", "copper", "soul", "souls", "stone", "stones", "ishi", "ポイント")
-                },
-                new StatCategoryPack
-                {
-                    Name = "hp",
-                    Kind = StatCategoryKind.Numeric,
-                    Strong = Set(
-                        "hp", "health", "life", "hitpoint", "hitpoints", "maxhp", "curhp", "currenthp", "nowhp",
-                        "tairyoku", "seimei", "inochi", "inoti", "体力", "生命"),
-                    Secondary = Set("vitality", "vit", "shield", "armor", "armour", "barrier", "durability", "heart", "hearts")
-                },
-                new StatCategoryPack
-                {
-                    Name = "mp",
-                    Kind = StatCategoryKind.Numeric,
-                    Strong = Set(
-                        "mp", "mana", "magicpoint", "magicpoints", "maxmp", "curmp", "currentmp", "nowmp",
-                        "sp", "skillpoint", "skillpoints", "maryoku", "mahou", "mahouyoku", "魔力", "スキル"),
-                    Secondary = Set("magic", "spirit", "chakra", "ether", "ki", "psyche", "focus", "ep", "魔法")
-                },
-                new StatCategoryPack
-                {
-                    Name = "stamina",
-                    Kind = StatCategoryKind.Numeric,
-                    Strong = Set(
-                        "stamina", "energy", "fatigue", "endurance", "vigor", "hunger", "satiety", "actionpoint", "actionpoints",
-                        "sutamina", "genki", "hirou", "kiryoku", "manpuku", "kufuku", "suimin",
-                        "体力", "気力", "スタミナ", "元気"),
-                    Secondary = Set("tired", "tiredness", "thirst", "sleep", "sleepiness", "rest", "ap", "bp", "fuel", "boost", "oxygen", "breath", "dash")
-                },
-                new StatCategoryPack
-                {
-                    Name = "ammo",
-                    Kind = StatCategoryKind.Numeric,
-                    Strong = Set(
-                        "ammo", "ammunition", "bullet", "bullets", "magazine", "mag", "clip", "shell", "shells",
-                        "cartridge", "arrow", "arrows", "bolt", "bolts", "grenade", "grenades", "bomb", "bombs",
-                        "missile", "missiles", "tama", "danyaku", "zandan", "juudan", "bakudan", "残弾", "弾薬"),
-                    Secondary = Set("round", "rounds", "reload", "loaded", "reserve", "shot", "shots", "charge", "charges", "ya")
-                },
-                new StatCategoryPack
-                {
-                    Name = "level",
-                    Kind = StatCategoryKind.Numeric,
-                    Strong = Set(
-                        "level", "lvl", "lv", "rank", "grade", "tier", "reberu", "ranku", "dan", "レベル"),
-                    Secondary = Set("stage", "floor", "prestige", "ascension", "awakening", "limitbreak", "star", "stars")
-                },
-                new StatCategoryPack
-                {
-                    Name = "exp",
-                    Kind = StatCategoryKind.Numeric,
-                    Strong = Set(
-                        "exp", "xp", "experience", "keiken", "keikenchi", "keikenti", "nextexp", "totalexp", "curexp", "currentexp", "needexp", "skillexp",
-                        "経験値", "経験"),
-                    Secondary = Set("proficiency", "mastery", "jukurendo", "growth")
-                },
-                new StatCategoryPack
-                {
-                    Name = "stats",
-                    Kind = StatCategoryKind.Numeric,
-                    Strong = Set(
-                        "atk", "attack", "str", "strength", "def", "defense", "defence", "agi", "agility",
-                        "dex", "dexterity", "int", "intel", "intelligence", "luk", "luck", "spd", "speed",
-                        "crit", "critical", "matk", "mdef", "stat", "stats", "status", "movespeed",
-                        "kougeki", "bougyo", "subayasa", "chikara", "tikara", "kashikosa", "chiryoku", "nouryoku", "suteetasu",
-                        "スキル", "ポイント", "体力", "気力", "攻撃", "防御", "ステータス", "能力"),
-                    Secondary = Set("pow", "power", "res", "resist", "resistance", "eva", "evasion", "acc", "accuracy", "param", "params", "attribute", "attributes", "ability", "jump", "damage", "un", "経験値", "レベル", "日数")
-                },
-                new StatCategoryPack
-                {
-                    Name = "inventory",
-                    Kind = StatCategoryKind.Inventory,
-                    Strong = Set(
-                        "inventory", "inv", "item", "items", "bag", "bags", "pouch", "backpack", "storage", "warehouse",
-                        "equip", "equipment", "weapon", "weapons", "material", "materials", "potion", "potions", "consumable", "consumables",
-                        "keyitem", "keyitems", "aitemu", "mochimono", "motimono", "soubi", "buki", "bougu", "sozai", "dougu", "shoji", "syoji", "kaban", "souko",
-                        "アイテム", "持ち物"),
-                    Secondary = Set("slot", "slots", "owned", "possession", "possessions", "quantity", "qty", "stock", "box", "stash", "pack", "kazu", "kosuu", "fukuro")
-                },
-                new StatCategoryPack
-                {
-                    Name = "gallery",
-                    Kind = StatCategoryKind.FlagOrGallery,
-                    Strong = Set(
-                        "gallery", "cg", "cgs", "recollection", "recollections", "album", "archive", "encyclopedia", "compendium", "bestiary",
-                        "zukan", "kaisou", "kaisouroku", "gyararii", "gararii", "omake", "hscene", "hscenes", "replay", "replays", "unlock", "unlocked", "unlocks",
-                        "ギャラリー", "回想", "図鑑"),
-                    Secondary = Set("memory", "memories", "omoide", "scene", "scenes", "collection", "collections", "viewed", "watched", "seen", "ending", "endings", "extra", "extras", "bonus", "illust", "illustration", "still", "stills", "movie", "movies", "ero", "ecchi", "secret")
-                },
-                new StatCategoryPack
-                {
-                    Name = "affection",
-                    Kind = StatCategoryKind.Numeric,
-                    Strong = Set(
-                        "affection", "love", "favor", "favour", "favorability", "favourability", "likability", "likeability",
-                        "bond", "bonds", "intimacy", "trust", "friendship", "affinity", "loyalty",
-                        "lewd", "lewdness", "corruption", "obedience", "submission", "arousal", "lust",
-                        "koukando", "kokando", "shinmitsu", "sinmitu", "shinmitsudo", "aichaku", "aijou", "nakayoshi", "nakayosi",
-                        "kizuna", "shinrai", "sinrai", "inran", "inrando", "kaikan", "koufun", "jujun", "kairaku", "hatsujou", "hatujou",
-                        "好感度", "好感", "親密度", "開発度", "愛情"),
-                    Secondary = Set("relationship", "romance", "heart", "hearts", "charm", "mood", "pleasure", "desire", "rapport", "chujitsu", "親密")
-                },
-                new StatCategoryPack
-                {
-                    Name = "flags",
-                    Kind = StatCategoryKind.FlagOrGallery,
-                    Strong = Set(
-                        "flag", "flags", "switch", "switches", "quest", "quests", "mission", "missions",
-                        "progress", "progression", "story", "chapter", "cleared", "achievement", "achievements", "trophy", "trophies",
-                        "furagu", "suicchi", "shinkou", "sinkou", "kuesuto", "kuria", "tassei", "kaihou", "jisseki", "shougou",
-                        "フラグ", "進捗"),
-                    Secondary = Set("event", "events", "ibento", "trigger", "triggered", "complete", "completed", "finished", "done", "unlocked", "opened", "visited", "phase", "step", "clear", "route", "routes")
-                },
-                new StatCategoryPack
-                {
-                    Name = "time",
-                    Kind = StatCategoryKind.Numeric,
-                    Strong = Set(
-                        "time", "day", "days", "date", "hour", "hours", "minute", "minutes", "clock", "calendar",
-                        "week", "weekday", "month", "year", "season", "turn", "turns", "timer", "countdown", "playtime",
-                        "jikan", "zikan", "nichiji", "nitiji", "nichi", "niti", "youbi", "taimu", "taimaa", "asa", "hiru", "yuugata", "yoru",
-                        "日数", "時間", "日付"),
-                    Secondary = Set("second", "seconds", "period", "phase", "morning", "noon", "evening", "night", "dawn", "dusk", "elapsed", "keika", "tsuki", "tuki", "toshi", "tosi", "shuu", "syuu", "kikan", "hi")
-                }
-            };
-
             var map = new Dictionary<string, StatCategoryPack>(StringComparer.OrdinalIgnoreCase);
-            for (int i = 0; i < packs.Length; ++i)
+            var defs = StatCatalogVocab.Categories;
+            for (int i = 0; i < defs.Length; ++i)
             {
-                var p = packs[i];
-                p.NonAsciiStrong = ExtractNonAsciiTerms(p.Strong);
-                p.NonAsciiSecondary = ExtractNonAsciiTerms(p.Secondary);
-                map[p.Name] = p;
+                var d = defs[i];
+                var strong = Set(d.Strong);
+                var secondary = Set(d.Secondary);
+                map[d.Name] = new StatCategoryPack
+                {
+                    Name = d.Name,
+                    Kind = d.Kind,
+                    Strong = strong,
+                    Secondary = secondary,
+                    NonAsciiStrong = ExtractNonAsciiTerms(strong),
+                    NonAsciiSecondary = ExtractNonAsciiTerms(secondary)
+                };
             }
             return map;
         }
@@ -573,44 +422,28 @@ namespace UnityTools
 
         private static Dictionary<string, string> BuildCategoryAliases()
         {
-            return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var defs = StatCatalogVocab.Categories;
+            for (int i = 0; i < defs.Length; ++i)
             {
-                ["gold"] = "currency", ["money"] = "currency", ["coin"] = "currency", ["coins"] = "currency", ["cash"] = "currency",
-                ["金币"] = "currency", ["金钱"] = "currency", ["钱"] = "currency", ["货币"] = "currency", ["钻石"] = "currency",
-                ["お金"] = "currency", ["所持金"] = "currency", ["残高"] = "currency", ["コイン"] = "currency", ["ゴールド"] = "currency", ["マネー"] = "currency",
-                ["health"] = "hp", ["life"] = "hp", ["血"] = "hp", ["血量"] = "hp", ["生命"] = "hp", ["生命值"] = "hp",
-                ["mana"] = "mp", ["sp"] = "mp", ["蓝"] = "mp", ["蓝量"] = "mp", ["魔力"] = "mp", ["魔法"] = "mp",
-                ["energy"] = "stamina", ["体力"] = "stamina", ["精力"] = "stamina", ["耐力"] = "stamina", ["饥饿"] = "stamina", ["スタミナ"] = "stamina", ["気力"] = "stamina",
-                ["bullet"] = "ammo", ["bullets"] = "ammo", ["子弹"] = "ammo", ["弹药"] = "ammo", ["残弾"] = "ammo",
-                ["lv"] = "level", ["lvl"] = "level", ["等级"] = "level", ["レベル"] = "level",
-                ["xp"] = "exp", ["experience"] = "exp", ["经验"] = "exp", ["经验值"] = "exp", ["経験値"] = "exp",
-                ["stat"] = "stats", ["attack"] = "stats", ["defense"] = "stats", ["属性"] = "stats", ["攻击"] = "stats", ["防御"] = "stats", ["攻撃"] = "stats", ["スキル"] = "stats", ["ポイント"] = "stats",
-                ["item"] = "inventory", ["items"] = "inventory", ["bag"] = "inventory", ["道具"] = "inventory", ["背包"] = "inventory", ["物品"] = "inventory", ["持ち物"] = "inventory", ["アイテム"] = "inventory",
-                ["cg"] = "gallery", ["unlock"] = "gallery", ["图鉴"] = "gallery", ["回想"] = "gallery", ["画廊"] = "gallery", ["全cg"] = "gallery", ["ギャラリー"] = "gallery",
-                ["love"] = "affection", ["favor"] = "affection", ["好感"] = "affection", ["好感度"] = "affection", ["亲密"] = "affection", ["亲密度"] = "affection", ["親密度"] = "affection", ["親密"] = "affection", ["愛情"] = "affection", ["開発度"] = "affection", ["开发度"] = "affection",
-                ["flag"] = "flags", ["switch"] = "flags", ["quest"] = "flags", ["开关"] = "flags", ["标志"] = "flags", ["剧情"] = "flags", ["任务"] = "flags", ["進捗"] = "flags",
-                ["day"] = "time", ["clock"] = "time", ["时间"] = "time", ["天数"] = "time", ["日期"] = "time", ["時間"] = "time", ["日数"] = "time"
-            };
+                var d = defs[i];
+                if (d.Aliases == null) continue;
+                for (int j = 0; j < d.Aliases.Length; ++j)
+                    map[d.Aliases[j]] = d.Name;
+            }
+            return map;
         }
 
         private static Dictionary<string, string[]> BuildCategoryUiTerms()
         {
-            return new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
+            var map = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
+            var defs = StatCatalogVocab.Categories;
+            for (int i = 0; i < defs.Length; ++i)
             {
-                ["currency"] = new[] { "金币", "金钱", "货币", "钻石", "所持金", "お金", "残高", "コイン", "ゴールド", "マネー", "gold", "money", "coin", "cash", "yen" },
-                ["hp"] = new[] { "血量", "生命", "生命值", "体力", "hp", "health", "life" },
-                ["mp"] = new[] { "蓝量", "魔力", "魔法", "mp", "mana", "sp" },
-                ["stamina"] = new[] { "体力", "精力", "耐力", "饥饿", "スタミナ", "気力", "stamina", "energy" },
-                ["ammo"] = new[] { "子弹", "弹药", "残弾", "ammo", "bullet" },
-                ["level"] = new[] { "等级", "レベル", "level", "lv", "lvl", "rank" },
-                ["exp"] = new[] { "经验", "经验值", "経験値", "exp", "xp" },
-                ["stats"] = new[] { "属性", "攻击", "防御", "攻撃", "スキル", "ポイント", "atk", "def", "attack", "defense", "status" },
-                ["inventory"] = new[] { "道具", "背包", "物品", "持ち物", "アイテム", "item", "bag", "inventory" },
-                ["gallery"] = new[] { "图鉴", "回想", "画廊", "ギャラリー", "gallery", "cg" },
-                ["affection"] = new[] { "好感度", "好感", "亲密度", "亲密", "親密度", "親密", "愛情", "開発度", "开发度", "affection", "love", "favor", "intimacy", "trust" },
-                ["flags"] = new[] { "开关", "标志", "剧情", "任务", "進捗", "flag", "quest", "progress" },
-                ["time"] = new[] { "时间", "天数", "日期", "時間", "日数", "day", "time" }
-            };
+                var d = defs[i];
+                if (d.UiTerms != null) map[d.Name] = d.UiTerms;
+            }
+            return map;
         }
 
         internal static StatCategoryPack ResolveCategory(string raw)

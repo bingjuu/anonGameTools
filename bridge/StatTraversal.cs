@@ -41,6 +41,8 @@ namespace UnityTools
                     var f = m as FieldInfo;
                     var p = m as PropertyInfo;
                     if (f == null && p == null) continue;
+                    // T1 Fields-Only: on Mono (no native TryReadMember) never enumerate PropertyInfo; on IL2CPP only FieldBacked read via SafeNativeMemory.
+                    if (p != null && (host == null || host.TryReadMember == null)) continue;
                     if (staticOnly)
                     {
                         if (f != null && !f.IsStatic) continue;
@@ -241,7 +243,7 @@ namespace UnityTools
             object decoded;
             Type decodedType;
             string obscuredLabel;
-            if (StatDecoder.TryDecodeObscured(rawVal, out decoded, out decodedType, out obscuredLabel, diag))
+            if (StatDecoder.TryDecodeObscured(rawVal, out decoded, out decodedType, out obscuredLabel, diag, host))
             {
                 StatScorer.EvaluateCandidate(root, source, parentObj, parentExcludeKey, path, decoded, decodedType,
                     writable: false, isObscured: true, obscuredLabel: obscuredLabel, unwrappedLabel: null, spec: spec, hits: hits);
@@ -281,7 +283,7 @@ namespace UnityTools
                 object obsDecoded;
                 Type obsType;
                 string obsLabel;
-                if (StatDecoder.TryDecodeObscured(nullableInner, out obsDecoded, out obsType, out obsLabel, diag))
+                if (StatDecoder.TryDecodeObscured(nullableInner, out obsDecoded, out obsType, out obsLabel, diag, host))
                 {
                     StatScorer.EvaluateCandidate(root, source, parentObj, parentExcludeKey, path, obsDecoded, obsType,
                         writable: false, isObscured: true, obscuredLabel: obsLabel, unwrappedLabel: null, spec: spec, hits: hits);
@@ -312,7 +314,7 @@ namespace UnityTools
                         object obsDecoded;
                         Type obsType;
                         string obsLabel;
-                        if (StatDecoder.TryDecodeObscured(innerVal, out obsDecoded, out obsType, out obsLabel, diag))
+                        if (StatDecoder.TryDecodeObscured(innerVal, out obsDecoded, out obsType, out obsLabel, diag, host))
                         {
                             StatScorer.EvaluateCandidate(root, source, parentObj, parentExcludeKey, path, obsDecoded, obsType,
                                 writable: false, isObscured: true, obscuredLabel: obsLabel, unwrappedLabel: wrapperLabel, spec: spec, hits: hits);
@@ -437,10 +439,11 @@ namespace UnityTools
             try
             {
                 var type = dictObj.GetType();
-                var keysProp = type.GetProperty("Keys", BindingFlags.Instance | BindingFlags.Public);
+                var keysGetter = type.GetMethod("get_Keys", BindingFlags.Instance | BindingFlags.Public, null, Type.EmptyTypes, null);
                 var indexer = StatDecoder.FindIndexer(type, diag);
-                if (keysProp == null || indexer == null) return;
-                var keys = keysProp.GetValue(dictObj, null);
+                var idxGetter = indexer != null ? indexer.GetGetMethod(true) : null;
+                if (keysGetter == null || idxGetter == null || !UnsafeInteropGuard.IsSafe(keysGetter) || !UnsafeInteropGuard.IsSafe(idxGetter)) return;
+                var keys = keysGetter.Invoke(dictObj, null);
                 if (keys == null) return;
                 var canWriteRes = SafeRuntimeReader.TryIsMemberWritable(indexer, diag);
                 bool writable = canWriteRes.Ok && canWriteRes.Value;
@@ -451,7 +454,7 @@ namespace UnityTools
                     if (checkDeadline()) { truncated = true; break; }
                     if (key == null) continue;
                     object val;
-                    try { val = indexer.GetValue(dictObj, new[] { key }); }
+                    try { val = idxGetter.Invoke(dictObj, new[] { key }); }
                     catch (Exception error) { if (diag != null) diag.RecordEntryFault(error, "DictIndexer"); continue; }
                     if (val == null) continue;
                     string keyText;
@@ -550,7 +553,8 @@ namespace UnityTools
         {
             try
             {
-                var root = prev.Root;
+                var reg = spec.HitHandles ?? WeakHandleRegistry.Shared;
+                var root = prev.ResolveRoot(reg);
                 if (root == null) return;
                 if (!(root is Type))
                 {
@@ -579,10 +583,14 @@ namespace UnityTools
                     }
                 }
 
-                if (!String.IsNullOrEmpty(prev.UnwrappedLabel) && prev.SiblingOwner != null && host.IsAlive(prev.SiblingOwner))
+                if (!String.IsNullOrEmpty(prev.UnwrappedLabel))
                 {
-                    parentObj = prev.SiblingOwner;
-                    parentExcludeKey = prev.SiblingExcludeKey;
+                    var prevSib = prev.SiblingOwnerHandle != null ? prev.ResolveSiblingOwner(reg) : root;
+                    if (prevSib != null && host.IsAlive(prevSib))
+                    {
+                        parentObj = prevSib;
+                        parentExcludeKey = prev.SiblingExcludeKey;
+                    }
                 }
 
                 object value = current;
@@ -601,12 +609,12 @@ namespace UnityTools
                     object decoded;
                     Type decType;
                     string label;
-                    if (!StatDecoder.TryDecodeObscured(value, out decoded, out decType, out label, diag)) return;
+                    if (!StatDecoder.TryDecodeObscured(value, out decoded, out decType, out label, diag, host)) return;
                     value = decoded;
                     valueType = decType;
                 }
 
-                StatScorer.EvaluateCandidate(prev.Root, prev.Source, parentObj, parentExcludeKey, prev.Path, value, valueType,
+                StatScorer.EvaluateCandidate(root, prev.Source, parentObj, parentExcludeKey, prev.Path, value, valueType,
                     prev.Writable, prev.IsObscured, prev.ObscuredLabel, prev.UnwrappedLabel, spec, hits, isNarrowRecheck: true);
             }
             catch (Exception error)
@@ -663,7 +671,8 @@ namespace UnityTools
                     }
                 }
                 var indexer = StatDecoder.FindIndexer(parent.GetType(), diag);
-                return indexer == null ? null : indexer.GetValue(parent, new[] { step.DictKey });
+                var idxGetter = indexer != null ? indexer.GetGetMethod(true) : null;
+                return idxGetter != null && UnsafeInteropGuard.IsSafe(idxGetter) ? idxGetter.Invoke(parent, new[] { step.DictKey }) : null;
             }
             if (step.IsIndex)
             {

@@ -9,11 +9,10 @@ QString shortTypeName(const QString &type)
     return name.mid(name.lastIndexOf('.') + 1);
 }
 
-// find_objects 与 search_values 共用一个分页缓存槽（Ruling 29）；键区分工具与查询参数
-QString pagedKey(const QString &tool, const QJsonObject &args)
+// find_objects 分页缓存键
+QString pagedKey(const QString &, const QJsonObject &args)
 {
-    return tool == "search_values" ? QStringLiteral("values\n%1\n%2").arg(args.value("text").toString(), args.value("searchId").toString())
-                                   : args.value("type").toString() + QLatin1Char('\n') + args.value("name").toString();
+    return args.value("type").toString() + QLatin1Char('\n') + args.value("name").toString();
 }
 
 // ask_user 问题示例：按界面语言（即回复语言）给出，参数说明与修正提示共用
@@ -24,51 +23,18 @@ QString questionExample(int lang)
 
 QString actionableHint(const QString &error, const QString &tool, int lang)
 {
-    if (error == "query-required") return tool == "inspect_game_code"
-        ? QStringLiteral("inspect_game_code with mode \"find_refs\" requires a non-empty query keyword, e.g. {\"mode\":\"find_refs\",\"query\":\"isKekkon\"}.")
-        : QStringLiteral("search_types arguments are missing query. Provide one focused keyword (English, Japanese kanji/kana, or Romaji), e.g. {\"query\":\"Gold\"} or {\"query\":\"koukando\"}.");
-    if (error == "invalid-code-inspect-mode") return QStringLiteral("inspect_game_code mode must be \"find_refs\" or \"read_method\".");
-    if (error == "type-required") return QStringLiteral("inspect_game_code with mode \"read_method\" requires a non-empty type name, e.g. {\"mode\":\"read_method\",\"type\":\"InventoryManager\",\"method\":\"ItemUse\"}.");
-    if (error == "method-required") return QStringLiteral("inspect_game_code with mode \"read_method\" requires a non-empty method name, e.g. {\"mode\":\"read_method\",\"type\":\"InventoryManager\",\"method\":\"ItemUse\"}.");
-    if (error == "type-not-found") return QStringLiteral("Target type was not found in loaded game assemblies. Call search_types or inspect_game_code(mode=\"find_refs\") first to confirm the exact type name.");
-    if (error == "method-not-found") return QStringLiteral("Target method was not found on that type. Call inspect_game_code(mode=\"find_refs\") or search_types to confirm the method name.");
-    if (error == "method-has-no-il-body") return QStringLiteral("This method is abstract, extern, or has no managed IL body to inspect. Pick a concrete implementing method or use inspect_game_code with mode \"find_refs\" instead.");
-    if (error == "question-required") return QStringLiteral("ask_user needs a non-empty string argument question, written in the reply language, e.g. {\"question\":\"%1\"}.").arg(questionExample(lang));
+    if (const auto *spec = agt::agent::ToolRegistry::instance().find(tool)) {
+        if (spec->errorHintFn) {
+            const QString hint = spec->errorHintFn(error, lang);
+            if (!hint.isEmpty()) return hint;
+        }
+    }
     if (error == "invalid-tool-arguments") return QStringLiteral("arguments must be a valid JSON object string, e.g. {} or {\"query\":\"Gold\"}. Fix it and call again.");
-    if (error == "target-not-observed") return QStringLiteral("This objectId was not returned by a discovery or read in this session. Find the object with find_objects first and use only the objectIds it returns.");
+    if (error == "target-not-observed") return QStringLiteral("This objectId was not returned by a discovery or read in this session. Find the object with find_objects or find_game_stat first and use only the objectIds it returns.");
     if (error == "target-inspection-required") return QStringLiteral("Call inspect_object on this object to see its members before writing.");
-    if (error == "member-not-observed-or-readonly") return QStringLiteral("The target member was not confirmed writable in the inspect result, so it cannot be written. Call inspect_object first to confirm the member and whether it is writable.");
-    if (error == "invalid-write-contract") return QStringLiteral("write_member needs operation set or add, and value must be one of {\"text\":…} / {\"null\":true} / {\"objectId\":…}.");
-    if (error == "collection-entry-not-observed") return QStringLiteral("The first step of a collection path must be a key or index that appeared in the inspect result.");
-    if (error == "entry-not-observed") return QStringLiteral("This providerId/consoleId is not in this session's capability list. Use an id from the capability list.");
-    if (error == "hook-failed") return QStringLiteral("This method cannot be intercepted (Harmony patching failed). Do not retry the same method; use another way, such as changing the related value with write_member.");
-    if (error == "game-method-required") return QStringLiteral("Only the game's own methods can be intercepted, not engine methods such as SetActive. Pick a method with a clear purpose on a game type, or use write_member instead.");
     if (error == "key-needs-input-card") return QStringLiteral("Call request_key_input; never ask the user to paste a key in chat.");
-    if (error == "demosaic-module-not-installed") return QStringLiteral("Pass one module name from get_demosaic_config's modules (listed in installed). Only demosaic modules anonGameTools installed in this game can be changed; other plugins' configs cannot.");
-    if (error == "eikanya-not-running" || error == "eikanya-not-loaded") return QStringLiteral("Eikanya Demosaic is not running in this game. Use find_mosaic_candidates and get_demosaic_config's log instead.");
-    if (error == "actions-required") return QStringLiteral("apply_demosaic_live needs a non-empty actions array or {\"revert\":true}.");
-    if (error == "nothing-to-revert" || error == "batch-not-found") return QStringLiteral("There is no matching live demosaic batch in the current session undo stack.");
-    if (error == "query-or-value-required") return QStringLiteral("find_game_stat needs at least one of category, query, currentValue, or previousSearchId.");
-    if (error == "search-id-not-found") return QStringLiteral("This previousSearchId was not found in the current session. Run a fresh find_game_stat search without previousSearchId.");
-    if (error == "cheat-actions-required") return QStringLiteral("apply_game_cheats needs a non-empty actions array.");
-    if (error == "unsupported-cheat-action") return QStringLiteral("This apply_game_cheats action type is not supported by the active game backend. Use batch-write, freeze, unfreeze, or clear-all (plus noclip on RPG Maker Web CDP).");
-    if (error == "no-teleport-history") return QStringLiteral("There is no previous teleport position in this session to return to.");
-    if (error == "unsupported-return-type") return QStringLiteral("Constant return-value hooks only support bool, int, float, double, and string return types; omit returnValue to skip with default return.");
-    if (error == "freeze-mode-requires-numeric") return QStringLiteral("Freeze modes min and max require a numeric field; use mode exact for non-numeric values.");
-    if (error == "mem-not-attached") return QStringLiteral("No target process is attached yet. Call mem_attach_game with action \"list\" or \"attach\" first.");
-    if (error == "invalid-mem-action") return QStringLiteral("Provide a valid action for this memory tool and retry.");
-    if (error == "mem-targets-required") return QStringLiteral("mem_apply_value_cheat with set/freeze/unfreeze requires a non-empty targets array with valid hex addresses.");
-    if (error == "stale-memory-target" || error == "stale-tagged-slot") return QStringLiteral("One or more target addresses failed live pre-read or no longer hold a valid V8 Smi / Ruby Fixnum (likely relocated by GC into a pointer). Run mem_locate_value(action=\"narrow\") or start a fresh scan and only pass verified live addresses.");
-    if (error == "invalid-address") return QStringLiteral("Pass a valid memory address as a hex string copied from mem_locate_value, mem_inspect_memory, or mem_analyze_value_writer, e.g. \"0x7FF612340000\".");
-    if (error == "pid-or-filter-required") return QStringLiteral("mem_attach_game with action \"attach\" requires either pid or name_filter.");
-    if (error == "invalid-patch-action") return QStringLiteral("mem_apply_code_patch requires action: nop_instruction, custom_asm, revert_patch, revert_all, or list_patches.");
-    if (error == "patch-not-found") return QStringLiteral("That patch_id is not active; call mem_apply_code_patch with action \"list_patches\" to see active patch IDs.");
-    if (error == "patch-bytes-changed") return QStringLiteral("Live code bytes at that patch address changed externally or the page was remapped; revert was skipped to avoid corrupting unrelated code.");
-    if (error == "address-already-patched") return QStringLiteral("An active code patch already overlaps this address; revert that patch_id first before patching here again.");
-    if (error == "asm-assemble-failed") return QStringLiteral("Check the Intel x86/x64 assembly syntax in asm_code (separate multiple instructions with ';' or newline) and match the target architecture.");
-    if (error == "debug-attach-failed") return QStringLiteral("Could not attach hardware breakpoint debugger to this process (another debugger may be attached or target requires administrator privileges).");
     if (error == "tool-not-allowed") return QStringLiteral("Tool %1 is not in the available tool list for this request; do not call it.").arg(tool);
-    if (error == "discovery-cancelled") return QStringLiteral("The broad bridge scan timed out before completing. Do NOT blindly repeat the same broad search_values or discovery call — narrow by specific type/member with find_game_stat or search_types, or use mem_attach_game + mem_locate_value with an on-screen number.");
+    if (error == "discovery-cancelled") return QStringLiteral("The broad bridge scan timed out before completing. Do NOT blindly repeat the same broad discovery call — narrow by specific type/member with find_game_stat or search_types, or use mem_attach_game + mem_locate_value with an on-screen number.");
     return {};
 }
 
@@ -118,6 +84,10 @@ UnityAgentController::~UnityAgentController()
 
 void UnityAgentController::setAppHost(AgentAppHost host)
 {
+    if (m_memoryEngine != host.memoryEngine) {
+        if (active()) cancel();
+        shutdownSync();
+    }
     m_host = std::move(host);
     m_memoryEngine = m_host.memoryEngine;
     m_memoryBackend.setEngine(m_memoryEngine.data());
@@ -126,6 +96,10 @@ void UnityAgentController::setAppHost(AgentAppHost host)
 
 void UnityAgentController::setMemoryEngine(MemoryCheatEngine *engine)
 {
+    if (m_memoryEngine != engine) {
+        if (active()) cancel();
+        shutdownSync();
+    }
     m_host.memoryEngine = engine;
     m_memoryEngine = engine;
     m_memoryBackend.setEngine(engine);
@@ -216,76 +190,42 @@ void UnityAgentController::setReasoningEffort(const QString &reasoningEffort)
 void UnityAgentController::bindBridge(agt::spi::IGameBridge *bridge, const QJsonObject &capabilities)
 {
     const QString nextKey = bridge ? bridge->bridgeKey() : QString();
-    const bool isUnity = (nextKey == QLatin1String("unity"));
+    const auto *nextHooks = !nextKey.isEmpty() ? agt::agent::BackendHooksRegistry::instance().find(nextKey) : nullptr;
+    const bool strictSession = nextHooks && nextHooks->requiresExplicitSessionStart();
     const QString nextSessionId = bridge ? bridge->session().sessionId : QString();
 
-    if (m_bridge != bridge || (isUnity && nextSessionId != m_session.sessionId)) {
+    if (m_bridge != bridge || (strictSession && nextSessionId != m_boundSessionId)) {
         if (active() && !m_session.sessionId.isEmpty()) cancel();
         m_hooks = {};
         m_releasedObjects.clear();
         m_capabilitiesFetched = false;
         m_capsSessionKey.clear();
+        m_hasUncertainWrite = false;
+        m_memFallbackSearchSeq = 0;
         if (!active()) m_session = {};
     }
     if (m_bridge) {
         disconnect(m_bridge, nullptr, this, nullptr);
     }
     m_bridge = bridge;
+    m_boundSessionId = nextSessionId;
     if (!bridge) {
         m_capabilities = {};
         return;
     }
 
-    if (isUnity) {
-        m_capabilities = capabilities;
+    if (strictSession) {
         connect(bridge, &agt::spi::IGameBridge::sessionChanged, this, [this] {
             if (active() && !m_session.sessionId.isEmpty()) cancel();
         });
-        connect(bridge, &agt::spi::IGameBridge::rpcCompleted, this,
-                [this](const QString &id, const QString &path, const agt::spi::BridgeRpcEnvelope &env) {
-                    handleBridge(id, path, env.toJson());
-                });
-        connect(bridge, &agt::spi::IGameBridge::rpcFailed, this, [this](const QString &id, const QString &, const QString &error) {
-            if (id != m_bridgeId || !active()) return;
-            if (m_stage == "write") { m_uncertainRequest = id; m_evidence["state"] = "unknown"; sendBridge("/requests/status", {{"requestId", id}}, "status"); return; }
-            if (m_stage == "demosaic-set") { m_bridgeId.clear(); completeDemosaicConfig({}, "unknown", error); return; }
-            if (m_stage == "demosaic-get") { m_bridgeId.clear(); completeTool(m_demosaic); return; }
-            const bool isReadOnlyDiscovery = m_stage == QLatin1String("tool")
-                || m_stage == QLatin1String("mosaic-inspect")
-                || m_stage == QLatin1String("world-inspect")
-                || m_stage == QLatin1String("progression-inspect")
-                || m_stage == QLatin1String("code-inspect")
-                || m_stage == QLatin1String("code-inspect-il2cpp-refs")
-                || m_stage == QLatin1String("code-inspect-il2cpp-method");
-            const bool isTimeout = error.contains(QLatin1String("timed out"), Qt::CaseInsensitive)
-                || error.contains(QLatin1String("timeout"), Qt::CaseInsensitive);
-            if (isReadOnlyDiscovery && isTimeout && sameSession()) {
-                m_bridgeId.clear();
-                const QString toolName = m_call.value(QStringLiteral("function")).toObject().value(QStringLiteral("name")).toString();
-                QJsonObject extra{
-                    {QStringLiteral("retryable"), true},
-                    {QStringLiteral("hint"), QStringLiteral("Bridge scan timed out. Narrow the search with a more specific query, category, or currentValue.")}
-                };
-                if (!toolName.isEmpty()) extra[QStringLiteral("tool")] = toolName;
-                toolError(error, QStringLiteral("timeout"), extra);
-                return;
-            }
-            fail(error, m_stage == "verify" || m_stage == "invoke" || m_stage == "command" || m_stage == "mosaic-apply" || m_stage == "cheats-apply" ? "unknown" : "failed");
-        });
-        return;
-    }
-
-    if (nextKey == QLatin1String("web-cdp") || nextKey == QLatin1String("renpy")) {
-        const auto kind = (nextKey == QLatin1String("web-cdp"))
-            ? agt::agent::GameBackendKind::WebCdp
-            : agt::agent::GameBackendKind::RenPy;
-        connect(bridge, &agt::spi::IGameBridge::connectedChanged, this, [this, kind, bridge](bool connected) {
+    } else {
+        connect(bridge, &agt::spi::IGameBridge::connectedChanged, this, [this, bridge](bool connected) {
             if (connected) {
-                m_capabilities = agt::agent::normalizeBackendCapabilities(kind, bridge->capabilities().raw);
+                m_capabilities = bridge->normalizedAgentCapabilities();
                 m_capabilitiesFetched = false;
                 m_capsSessionKey.clear();
             } else {
-                if (active() && turnBackendKind() == kind) {
+                if (active() && m_turnBackend && m_turnBackend->backendKey() == bridge->bridgeKey()) {
                     cancel();
                 }
                 m_capabilities = {};
@@ -293,38 +233,191 @@ void UnityAgentController::bindBridge(agt::spi::IGameBridge *bridge, const QJson
                 m_capsSessionKey.clear();
             }
         });
-        if (bridge->isConnected()) {
-            const QJsonObject raw = capabilities.isEmpty() ? bridge->capabilities().raw : capabilities;
-            m_capabilities = agt::agent::normalizeBackendCapabilities(kind, raw);
-        } else {
-            m_capabilities = {};
-        }
+    }
+    connect(bridge, &agt::spi::IGameBridge::rpcCompleted, this,
+            [this](const QString &id, const QString &path, const agt::spi::BridgeRpcEnvelope &env) {
+                if (m_settledBridgeIds.remove(id)) return;
+                handleBridge(id, path, env.toJson());
+            });
+    connect(bridge, &agt::spi::IGameBridge::rpcFailed, this,
+            [this](const QString &id, const QString &path, const QString &error) {
+                if (m_settledBridgeIds.remove(id)) return;
+                handleBridgeFailure(id, path, error);
+            });
+
+    if (bridge->isConnected() || !capabilities.isEmpty()) {
+        m_capabilities = bridge->normalizedAgentCapabilities(capabilities);
+    } else {
+        m_capabilities = {};
+    }
+}
+
+void UnityAgentController::handleBridgeFailure(const QString &id, const QString &, const QString &error)
+{
+    if (id != m_bridgeId || !active()) return;
+    const auto *hooks = activeAgentHooks();
+    if (m_stage == QLatin1String("write") && hooks && hooks->supportsRequestStatusReconcile()) {
+        m_uncertainRequest = id;
+        m_evidence[QStringLiteral("state")] = QStringLiteral("unknown");
+        sendBridge(QStringLiteral("/requests/status"), {{QStringLiteral("requestId"), id}}, QStringLiteral("status"));
         return;
     }
+    if (hooks) {
+        auto hctx = makeHooksContext();
+        if (hooks->onBridgeFailure(hctx, m_stage, error)) {
+            m_bridgeId.clear();
+            return;
+        }
+    }
+    const bool isReadOnlyDiscovery = m_stage == QLatin1String("tool")
+        || m_stage == QLatin1String("mosaic-inspect")
+        || m_stage == QLatin1String("world-inspect")
+        || m_stage == QLatin1String("progression-inspect")
+        || m_stage == QLatin1String("code-inspect")
+        || m_stage == QLatin1String("code-inspect-il2cpp-refs")
+        || m_stage == QLatin1String("code-inspect-il2cpp-method");
+    const bool isTimeout = error.contains(QLatin1String("timed out"), Qt::CaseInsensitive)
+        || error.contains(QLatin1String("timeout"), Qt::CaseInsensitive);
+    if (isReadOnlyDiscovery && isTimeout && sameSession()) {
+        m_bridgeId.clear();
+        const QString toolName = m_call.value(QStringLiteral("function")).toObject().value(QStringLiteral("name")).toString();
+        QJsonObject extra{
+            {QStringLiteral("retryable"), true},
+            {QStringLiteral("hint"), QStringLiteral("Bridge scan timed out. Narrow the search with a more specific query, category, or currentValue.")}
+        };
+        if (!toolName.isEmpty()) extra[QStringLiteral("tool")] = toolName;
+        toolError(error, QStringLiteral("timeout"), extra);
+        return;
+    }
+    fail(error, m_stage == QLatin1String("write") || m_stage == QLatin1String("verify")
+        || m_stage == QLatin1String("status") || m_stage == QLatin1String("reconcile")
+        || m_stage == QLatin1String("invoke") || m_stage == QLatin1String("command")
+        || m_stage == QLatin1String("mosaic-apply") || m_stage == QLatin1String("cheats-apply")
+        ? QStringLiteral("unknown") : QStringLiteral("failed"));
+}
 
-    m_capabilities = capabilities;
+void UnityAgentController::sendBridge(const QString &path, const QJsonObject &args, const QString &stage)
+{
+    if (!sameSession()) { fail(QStringLiteral("session-changed")); return; }
+    if (!m_turnBackend) { fail(QStringLiteral("session-disconnected")); return; }
+    sendBridgeWithBackend(*m_turnBackend, path, args, stage);
+}
+
+void UnityAgentController::sendBridgeWithBackend(agt::agent::IAgentGameBackend &backend,
+                                                 const QString &path,
+                                                 const QJsonObject &args,
+                                                 const QString &stage)
+{
+    agt::agent::BackendDispatchCallbacks callbacks;
+    const quint64 gen = m_generation;
+    QPointer<UnityAgentController> self(this);
+    callbacks.onStageStarted = [this](const QString &st, const QString &ctrlState) {
+        m_stage = st;
+        setState(ctrlState);
+    };
+    callbacks.onRequestIssued = [this](const QString &id) {
+        m_bridgeId = id;
+    };
+    callbacks.isStillCurrent = [self, gen](const QString &reqId) {
+        return self && gen == self->m_generation && reqId == self->m_bridgeId && self->active();
+    };
+    callbacks.isSameSession = [self]() {
+        return self && self->sameSession();
+    };
+    callbacks.onEnvelope = [self](const QString &reqId, const QString &p, const QJsonObject &env) {
+        if (!self) return;
+        if (!reqId.isEmpty()) self->m_settledBridgeIds.insert(reqId);
+        self->handleBridge(reqId, p, env);
+    };
+    callbacks.onRpcFailure = [self](const QString &reqId, const QString &p, const QString &err) {
+        if (!self) return;
+        if (!reqId.isEmpty()) self->m_settledBridgeIds.insert(reqId);
+        self->handleBridgeFailure(reqId, p, err);
+    };
+    callbacks.onFail = [self](const QString &reason, const QString &st) {
+        if (!self) return;
+        if (!self->m_bridgeId.isEmpty()) self->m_settledBridgeIds.insert(self->m_bridgeId);
+        self->m_bridgeId.clear();
+        self->fail(reason, st);
+    };
+    callbacks.onToolError = [self](const QString &err, const QString &exec, const QJsonObject &extra) {
+        if (!self) return;
+        if (!self->m_bridgeId.isEmpty()) self->m_settledBridgeIds.insert(self->m_bridgeId);
+        self->m_bridgeId.clear();
+        self->toolError(err, exec, extra);
+    };
+    backend.dispatch(path, args, stage, m_requestCaps, m_evidence, callbacks);
 }
 
 void UnityAgentController::setCapabilities(const QJsonObject &capabilities) { m_capabilities = capabilities; }
 
+bool UnityAgentController::hasRunningAsyncMemoryWork() const
+{
+    if (m_memAnalyzeWatcher && m_memAnalyzeWatcher->isRunning()) return true;
+    for (const auto &w : std::as_const(m_asyncToolWatchers)) {
+        if (w && w->isRunning()) return true;
+    }
+    return false;
+}
+
+bool UnityAgentController::attachMemoryEngineForProfile(qint64 pid, QString *errorOut, bool cancelActiveOnDrain)
+{
+    if (!m_memoryEngine || pid <= 0) {
+        if (errorOut) *errorOut = QStringLiteral("memory-oop-no-valid-target-pid");
+        return false;
+    }
+    qint64 targetPid = pid;
+    const qint64 rendererPid = m_memoryEngine->resolveRecommendedRendererPid(pid);
+    if (rendererPid > 0) targetPid = rendererPid;
+
+    const auto *desc = agt::detect::findEngineDescriptorForProfile(m_activeEngineProfile);
+    QString hintOverride;
+    if (desc && desc->hintString && desc->hintString[0] != '\0') {
+        hintOverride = QString::fromUtf8(desc->hintString);
+    } else if (!m_activeEngineProfile.kindId.isEmpty()) {
+        hintOverride = m_activeEngineProfile.kindId;
+    } else {
+        hintOverride = engine::kindToHintString(m_activeEngineProfile.kind);
+    }
+    const QString normalizedHint = hintOverride.trimmed().toLower();
+    const bool meaningfulHint = !normalizedHint.isEmpty()
+        && normalizedHint != QLatin1String("native")
+        && normalizedHint != QLatin1String("unknown");
+
+    if (m_memoryEngine->isAttached()
+        && m_memoryEngine->attachedProcess().pid == targetPid
+        && (!meaningfulHint || m_memoryEngine->attachedProcess().engineHint == normalizedHint)) {
+        return true;
+    }
+    if (hasRunningAsyncMemoryWork()) {
+        if (cancelActiveOnDrain && active()) cancel();
+        shutdownSync();
+    }
+    return m_memoryEngine->attach(targetPid, errorOut, hintOverride);
+}
+
 void UnityAgentController::setActiveEngineProfile(const engine::EngineProfile &profile, qint64 pid)
 {
-    auto hasRunningAsyncMemoryWork = [this]() {
-        if (m_memAnalyzeWatcher && m_memAnalyzeWatcher->isRunning()) return true;
-        for (const auto &w : std::as_const(m_asyncToolWatchers)) {
-            if (w && w->isRunning()) return true;
-        }
-        return false;
-    };
+    const auto *desc = agt::detect::findEngineDescriptorForProfile(profile);
+    const bool isNativeMem = desc && desc->usesNativeMemoryConsoleMode;
+    const qint64 oldActivePid = m_activeEnginePid;
+    const bool switchedNativePid = (!m_bridge && pid > 0 && oldActivePid > 0 && pid != oldActivePid);
+    const bool closedNativeSession = (!m_bridge && (!profile.isValid() || pid <= 0));
 
-    if ((!profile.isValid() || pid <= 0 || profile.family != engine::RuntimeFamily::NativeMemory || pid != m_activeEnginePid)
+    if (!m_bridge && active() && !hasTurnBackend()
+        && (switchedNativePid || (oldActivePid > 0 && closedNativeSession))) {
+        cancel();
+    }
+
+    if ((!profile.isValid() || pid <= 0 || !isNativeMem || pid != oldActivePid)
         && m_preAttachedPid > 0) {
         if (m_memoryEngine && m_memoryEngine->isAttached()
             && m_memoryEngine->attachedProcess().pid == m_preAttachedPid) {
-            if (active() && (m_stage == QLatin1String("mem-analyze") || turnBackendKind() == agt::agent::GameBackendKind::None)) {
+            const bool runningAsync = hasRunningAsyncMemoryWork();
+            if (active() && (runningAsync || m_stage == QLatin1String("mem-analyze") || !hasTurnBackend())) {
                 cancel();
             }
-            if (hasRunningAsyncMemoryWork()) {
+            if (runningAsync) {
                 shutdownSync();
             }
             m_memoryEngine->detach();
@@ -335,16 +428,9 @@ void UnityAgentController::setActiveEngineProfile(const engine::EngineProfile &p
     m_activeEngineProfile = profile;
     m_activeEnginePid = pid;
 
-    if (profile.family == engine::RuntimeFamily::NativeMemory && pid > 0 && m_memoryEngine) {
-        if (hasRunningAsyncMemoryWork()) {
-            shutdownSync();
-        }
-        qint64 targetPid = pid;
-        const qint64 rendererPid = m_memoryEngine->resolveRecommendedRendererPid(pid);
-        if (rendererPid > 0) targetPid = rendererPid;
-        const QString hintOverride = engine::kindToHintString(profile.kind);
+    if (isNativeMem && pid > 0 && m_memoryEngine) {
         QString err;
-        if (m_memoryEngine->attach(targetPid, &err, hintOverride)) {
+        if (attachMemoryEngineForProfile(pid, &err, /*cancelActiveOnDrain=*/true)) {
             m_preAttachedPid = m_memoryEngine->attachedProcess().pid;
             LogManager::instance().addLog(
                 QStringLiteral("[Agent] Pre-attached native memory target PID %1 (%2, engine=%3)")
@@ -352,14 +438,62 @@ void UnityAgentController::setActiveEngineProfile(const engine::EngineProfile &p
                     .arg(m_memoryEngine->attachedProcess().name, m_memoryEngine->attachedProcess().engineHint));
         } else if (!err.isEmpty()) {
             LogManager::instance().addLog(
-                QStringLiteral("[Agent] Native memory pre-attach failed for PID %1: %2").arg(targetPid).arg(err.toHtmlEscaped()));
+                QStringLiteral("[Agent] Native memory pre-attach failed for PID %1: %2").arg(pid).arg(err.toHtmlEscaped()));
         }
+    }
+
+    if (switchedNativePid || closedNativeSession) {
+        m_hasUncertainWrite = false;
     }
 }
 
-agt::agent::GameBackendKind UnityAgentController::turnBackendKind() const
+QString UnityAgentController::turnBackendKey() const
 {
-    return m_turnBackend ? m_turnBackend->kind() : agt::agent::GameBackendKind::None;
+    return m_turnBackend ? m_turnBackend->backendKey() : QString();
+}
+
+const agt::agent::IBackendAgentHooks *UnityAgentController::activeAgentHooks() const
+{
+    auto &reg = agt::agent::BackendHooksRegistry::instance();
+    if (m_turnBackend) return reg.find(m_turnBackend->backendKey());
+    if (m_bridge) return reg.find(m_bridge->bridgeKey());
+    if (const auto *desc = agt::detect::findEngineDescriptorForProfile(m_activeEngineProfile)) {
+        return reg.find(QString::fromUtf8(desc->bridgeKey));
+    }
+    const QString appEngineKind = m_appState.value(QStringLiteral("game")).toObject().value(QStringLiteral("engineKind")).toString();
+    if (!appEngineKind.isEmpty()) {
+        if (const auto *desc = agt::detect::findEngineDescriptorById(appEngineKind)) {
+            return reg.find(QString::fromUtf8(desc->bridgeKey));
+        }
+    }
+    return reg.defaultPreLaunchHooks();
+}
+
+agt::agent::AgentHooksContext UnityAgentController::makeHooksContext()
+{
+    return agt::agent::AgentHooksContext{
+        m_gameDir,
+        m_playerPrefsRootOverride,
+        m_session,
+        m_appState,
+        m_requestCaps,
+        m_arguments,
+        m_demosaic,
+        m_evidence,
+        m_observedObjects,
+        m_inspections,
+        m_hooks,
+        [this](const QString &p, const QJsonObject &a, const QString &st) { sendBridge(p, a, st); },
+        [this](const QJsonObject &res) { completeTool(res); },
+        [this](const QString &err, const QString &exec, const QJsonObject &extra) { toolError(err, exec, extra); },
+        [this](const QJsonObject &summary) { requestConfirmation(summary); },
+        [this](const QString &t, const QJsonObject &a) { return isRepliedAuthorized(t, a); },
+        [this]() { clearRepliedKey(); },
+        [this](std::function<QJsonObject()> work, std::function<void(const QJsonObject &)> done) {
+            runAsyncTool(std::move(work), std::move(done));
+        },
+        [this](const QString &gd) { emit demosaicModulesChanged(gd); }
+    };
 }
 
 bool UnityAgentController::sameSession() const
@@ -416,13 +550,16 @@ void UnityAgentController::cancel()
     if (m_turnBackend && !m_bridgeId.isEmpty()) m_turnBackend->cancelPending(m_bridgeId);
     else if (m_bridge && !m_bridgeId.isEmpty()) m_bridge->cancelRequest(m_bridgeId);
     if (wasActive) {
-        const auto uncertain = m_stage == "write" || m_stage == "verify" || m_stage == "invoke" || m_stage == "command" || m_stage == "mosaic-apply" || m_stage == "cheats-apply";
+        const auto uncertain = m_stage == "write" || m_stage == "verify" || m_stage == "status" || m_stage == "reconcile"
+            || m_stage == "invoke" || m_stage == "command" || m_stage == "mosaic-apply" || m_stage == "cheats-apply";
+        if (uncertain) m_hasUncertainWrite = true;
         m_evidence["state"] = uncertain ? "unknown" : "cancelled";
         closePendingTools(uncertain ? "unknown" : "cancelled", "cancelled-by-user");
         emit evidenceChanged(m_evidence);
         setState(uncertain ? "unknown" : "cancelled");
     }
     m_bridgeId.clear();
+    m_settledBridgeIds.clear();
     m_pendingConfirmation = {}; m_mwState.pendingKey.clear(); clearRepliedKey();
     m_mwState.overflowCompactionRecordedFail = false;
     releaseTaskResources();
@@ -451,6 +588,7 @@ void UnityAgentController::fail(const QString &reason, const QString &state)
     m_mwState.overflowCompactionRecordedFail = false;
     const bool preserveUnknown = state == "failed" && m_evidence.value("state") == "unknown";
     const QString finalState = preserveUnknown ? QStringLiteral("unknown") : state;
+    if (finalState == QLatin1String("unknown")) m_hasUncertainWrite = true;
     m_evidence["error"] = reason; m_evidence["state"] = finalState;
     emitWorkEvent(QJsonObject{{"phase", "end"}, {"tool", m_call.value("function").toObject().value("name").toString()},
         {"state", finalState}, {"error", reason}});
@@ -484,6 +622,7 @@ void UnityAgentController::clearConversation()
 {
     cancel(); m_history = {}; m_messages = {}; m_messagesHeur.clear(); m_session = {}; m_hooks = {}; m_releasedObjects.clear();
     m_capabilitiesFetched = false; m_capsSessionKey.clear();
+    m_memFallbackSearchSeq = 0;
     m_anchorUsage = -1;
     m_mwState.compactionFailures = 0;
     m_mwState.autoCompaction = true;
@@ -528,7 +667,8 @@ void UnityAgentController::rememberReferences(const QJsonValue &value)
 
 void UnityAgentController::releaseTaskResources()
 {
-    if (turnBackendKind() == agt::agent::GameBackendKind::Unity && m_turnBackend && !m_session.sessionId.isEmpty() && sameSession()) {
+    const auto *hooks = activeAgentHooks();
+    if (hooks && hooks->releasesBridgeResourcesOnTaskEnd() && m_turnBackend && !m_session.sessionId.isEmpty() && sameSession()) {
         m_turnBackend->releaseResources(m_observedObjects.values(), m_snapshots.values());
     }
     m_releasedObjects.unite(m_observedObjects);

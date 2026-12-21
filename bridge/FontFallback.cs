@@ -98,6 +98,8 @@ namespace UnityTools
             FontProviders.ResetForTests();
             FontAssetFactory.ResetCaches();
             FontReflectionOps.ResetCaches();
+            RuntimeIndex.Shared.Clear();
+            UnityCoreReflect.ClearOverrideFindCacheForTests();
             ShouldAttach = null;
             EnqueueMainThread = null;
         }
@@ -623,6 +625,7 @@ namespace UnityTools
 
         private static void OnSceneLoaded<TScene, TMode>(TScene scene, TMode mode)
         {
+            RuntimeIndex.Shared.Invalidate();
             OnSceneEvent();
         }
     }

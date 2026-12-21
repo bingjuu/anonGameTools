@@ -388,11 +388,12 @@ namespace UnityTools
                     var agent = agents[i];
                     if (!WorldReflect.GetBool(agent, "enabled", true)) continue;
                     var warp = agent.GetType().GetMethod("Warp", WorldReflect.InstanceFlags);
-                    if (warp != null && warp.GetParameters().Length == 1)
+                    if (warp != null && warp.GetParameters().Length == 1 && UnsafeInteropGuard.IsSafe(warp))
                     {
                         var paramType = warp.GetParameters()[0].ParameterType;
                         var warpArg = paramType.IsInstanceOfType(targetVec) ? targetVec : WorldReflect.MakeVector(paramType, x, y, z);
-                        try { warp.Invoke(agent, new[] { warpArg }); navWarped = true; } catch { }
+                        object ignored;
+                        try { if (UnsafeInteropGuard.TryInvoke(warp, agent, new[] { warpArg }, out ignored)) navWarped = true; } catch { }
                     }
                 }
 

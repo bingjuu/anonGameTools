@@ -28,7 +28,8 @@ ToolRegistry::ToolRegistry(bool loadBuiltins)
     m_index.max_load_factor(0.5f);
     if (loadBuiltins) {
         detail::registerGameDataToolSpecs(*this);
-        detail::registerBridgeToolSpecs(*this);
+        detail::registerBridgeInspectToolSpecs(*this);
+        detail::registerBridgeActionToolSpecs(*this);
         detail::registerAppToolSpecs(*this);
         detail::registerMemoryToolSpecs(*this);
     }

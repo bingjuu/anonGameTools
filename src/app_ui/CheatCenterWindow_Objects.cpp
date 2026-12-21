@@ -164,13 +164,13 @@ void CheatCenterWindow::handle(const QString &id, const QString &, const agt::sp
         m_inspection = result;
         QVector<ObjectMemberRow> rows;
         const auto members = result["members"].toArray();
-        const auto entries = result["entries"].toArray();
-        rows.reserve(members.size() + entries.size());
+        const auto items = result["items"].toArray();
+        rows.reserve(members.size() + items.size());
         for (const auto &item : members) {
             const auto member = item.toObject();
             rows.push_back({member["name"].toString(), member["type"].toString(), member["writable"].toBool()});
         }
-        for (const auto &item : entries) {
+        for (const auto &item : items) {
             const auto entry = item.toObject();
             const auto step = entry.contains("key") ? QJsonObject{{"key", entry["key"]}} : QJsonObject{{"index", entry["index"]}};
             rows.push_back({QString::fromUtf8(QJsonDocument(QJsonArray{step}).toJson(QJsonDocument::Compact)),

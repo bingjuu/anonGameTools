@@ -8,6 +8,7 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QPointer>
+#include <QRegularExpression>
 #include <QTimer>
 
 using namespace webcdp_detail;
@@ -484,6 +485,19 @@ void WebCdpBridge::request(const QString &action,
         return;
     }
 
+    if (action == QLatin1String("object.inspect")) {
+        requestCdpObjectInspect(args, std::move(cb), timeoutMs);
+        return;
+    }
+
+    requestInPageRpc(action, args, std::move(cb), timeoutMs);
+}
+
+void WebCdpBridge::requestInPageRpc(const QString &action,
+                                    const QJsonObject &args,
+                                    std::function<void(const QJsonObject &)> cb,
+                                    int timeoutMs)
+{
     const QString actionLit = jsStringLiteral(action);
     const QString argsLit = jsonToJsLiteral(QJsonDocument(args).toJson(QJsonDocument::Compact));
     const QString expr = QStringLiteral(
@@ -521,6 +535,219 @@ void WebCdpBridge::request(const QString &action,
                            return;
                        }
                        cb(parsed.object());
+                   },
+                   timeoutMs);
+}
+
+namespace {
+bool parseCdpInspectCursor(const QString &cursor, const QString &expectedPath, int expectedLen, int *startIndexOut)
+{
+    if (cursor.isEmpty()) {
+        *startIndexOut = 0;
+        return true;
+    }
+    if (!cursor.startsWith(QLatin1String("v1:"))) return false;
+    const QString body = cursor.mid(3);
+    const int lastSep = body.lastIndexOf(QLatin1Char(':'));
+    if (lastSep <= 0 || lastSep >= body.size() - 1) return false;
+    const int prevSep = body.lastIndexOf(QLatin1Char(':'), lastSep - 1);
+    if (prevSep < 0) return false;
+    const QString curPath = body.left(prevSep);
+    bool okLen = false, okIdx = false;
+    const int curLen = body.mid(prevSep + 1, lastSep - prevSep - 1).toInt(&okLen);
+    const int curIdx = body.mid(lastSep + 1).toInt(&okIdx);
+    if (!okLen || !okIdx || curPath != expectedPath || curLen != expectedLen || curIdx < 0) return false;
+    *startIndexOut = curIdx;
+    return true;
+}
+
+QString formatJsMemberPath(const QString &basePath, const QString &key, bool isArray)
+{
+    if (isArray) {
+        bool okIdx = false;
+        const int idx = key.toInt(&okIdx);
+        if (okIdx) return basePath.isEmpty() ? QStringLiteral("[%1]").arg(idx) : QStringLiteral("%1[%2]").arg(basePath).arg(idx);
+    }
+    static const QRegularExpression kIdent(QStringLiteral("^[A-Za-z_$][A-Za-z0-9_$]*$"));
+    if (kIdent.match(key).hasMatch()) {
+        return basePath.isEmpty() ? key : (basePath + QLatin1Char('.') + key);
+    }
+    QString esc = key;
+    esc.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
+    esc.replace(QLatin1Char('"'), QStringLiteral("\\\""));
+    return basePath.isEmpty() ? QStringLiteral("[\"%1\"]").arg(esc) : QStringLiteral("%1[\"%2\"]").arg(basePath, esc);
+}
+
+bool isSkippedCdpGlobal(const QString &name)
+{
+    if (name.startsWith(QLatin1String("__agt"))) return true;
+    static const QSet<QString> kSkip = {
+        QStringLiteral("window"), QStringLiteral("self"), QStringLiteral("document"), QStringLiteral("location"),
+        QStringLiteral("navigator"), QStringLiteral("history"), QStringLiteral("screen"), QStringLiteral("frames"),
+        QStringLiteral("parent"), QStringLiteral("top"), QStringLiteral("opener"), QStringLiteral("console"),
+        QStringLiteral("performance"), QStringLiteral("crypto"), QStringLiteral("localStorage"),
+        QStringLiteral("sessionStorage"), QStringLiteral("indexedDB"), QStringLiteral("caches"),
+        QStringLiteral("chrome"), QStringLiteral("nw"), QStringLiteral("globalThis")
+    };
+    return kSkip.contains(name);
+}
+
+QJsonValue summarizeCdpRemoteValue(const QJsonObject &valObj, QString *typeOut)
+{
+    const QString cdpType = valObj.value(QStringLiteral("type")).toString();
+    const QString subtype = valObj.value(QStringLiteral("subtype")).toString();
+    if (subtype == QLatin1String("null")) {
+        *typeOut = QStringLiteral("null");
+        return QJsonValue::Null;
+    }
+    if (cdpType == QLatin1String("number") || cdpType == QLatin1String("boolean") || cdpType == QLatin1String("string")) {
+        *typeOut = cdpType;
+        if (valObj.contains(QStringLiteral("value"))) {
+            const QJsonValue v = valObj.value(QStringLiteral("value"));
+            if (v.isString()) {
+                const QString s = v.toString();
+                return s.size() > 200 ? (s.left(200) + QStringLiteral("...")) : s;
+            }
+            return v;
+        }
+        return valObj.value(QStringLiteral("unserializableValue")).toString(valObj.value(QStringLiteral("description")).toString());
+    }
+    if (cdpType == QLatin1String("undefined")) {
+        *typeOut = QStringLiteral("undefined");
+        return QStringLiteral("[undefined]");
+    }
+    *typeOut = cdpType.isEmpty() ? QStringLiteral("object") : cdpType;
+    const QString desc = valObj.value(QStringLiteral("description")).toString();
+    if (!desc.isEmpty()) return QStringLiteral("[%1]").arg(desc);
+    const QString cls = valObj.value(QStringLiteral("className")).toString(QStringLiteral("Object"));
+    return QStringLiteral("[%1]").arg(cls);
+}
+} // namespace
+
+void WebCdpBridge::requestCdpObjectInspect(const QJsonObject &args,
+                                           std::function<void(const QJsonObject &)> cb,
+                                           int timeoutMs)
+{
+    const QString path = args.value(QStringLiteral("path")).toString();
+    int pageSize = args.value(QStringLiteral("pageSize")).toInt(32);
+    if (pageSize < 1) pageSize = 1;
+    if (pageSize > 256) pageSize = 256;
+    const QString cursor = args.value(QStringLiteral("cursor")).toString().trimmed();
+
+    const QString pathLit = jsStringLiteral(path);
+    const QString expr = QStringLiteral("(typeof window.__agtResolveObject==='function'?window.__agtResolveObject(%1):undefined)").arg(pathLit);
+    QPointer<WebCdpBridge> guard(this);
+
+    sendCdpCommand(QStringLiteral("Runtime.evaluate"),
+                   QJsonObject{
+                       {QStringLiteral("expression"), expr},
+                       {QStringLiteral("returnByValue"), false},
+                       {QStringLiteral("silent"), true}
+                   },
+                   [guard, args, path, pageSize, cursor, timeoutMs, cb = std::move(cb)](const QJsonObject &evalResp) mutable {
+                       if (!guard || !cb) return;
+                       if (evalResp.contains(QStringLiteral("error"))) {
+                           guard->requestInPageRpc(QStringLiteral("object.inspect"), args, std::move(cb), timeoutMs);
+                           return;
+                       }
+                       const QJsonObject resObj = evalResp.value(QStringLiteral("result")).toObject();
+                       if (resObj.contains(QStringLiteral("exceptionDetails"))) {
+                           guard->requestInPageRpc(QStringLiteral("object.inspect"), args, std::move(cb), timeoutMs);
+                           return;
+                       }
+                       const QJsonObject remote = resObj.value(QStringLiteral("result")).toObject();
+                       const QString objectId = remote.value(QStringLiteral("objectId")).toString();
+                       const QString subtype = remote.value(QStringLiteral("subtype")).toString();
+                       if (objectId.isEmpty() || subtype == QLatin1String("null")) {
+                           guard->requestInPageRpc(QStringLiteral("object.inspect"), args, std::move(cb), timeoutMs);
+                           return;
+                       }
+                       const bool isArray = (subtype == QLatin1String("array"));
+
+                       guard->sendCdpCommand(
+                           QStringLiteral("Runtime.getProperties"),
+                           QJsonObject{
+                               {QStringLiteral("objectId"), objectId},
+                               {QStringLiteral("ownProperties"), true},
+                               {QStringLiteral("accessorPropertiesOnly"), false},
+                               {QStringLiteral("generatePreview"), false}
+                           },
+                           [guard, objectId, args, path, pageSize, cursor, isArray, timeoutMs, cb = std::move(cb)](const QJsonObject &propResp) mutable {
+                               if (guard && guard->m_ws && guard->m_ws->isConnected()) {
+                                   guard->sendCdpCommand(QStringLiteral("Runtime.releaseObject"),
+                                                         QJsonObject{{QStringLiteral("objectId"), objectId}},
+                                                         {},
+                                                         3000);
+                               }
+                               if (!guard || !cb) return;
+                               if (propResp.contains(QStringLiteral("error"))) {
+                                   guard->requestInPageRpc(QStringLiteral("object.inspect"), args, std::move(cb), timeoutMs);
+                                   return;
+                               }
+                               const QJsonArray rawProps = propResp.value(QStringLiteral("result")).toObject().value(QStringLiteral("result")).toArray();
+                               QList<QJsonObject> filtered;
+                               filtered.reserve(rawProps.size());
+                               for (const QJsonValue &pv : rawProps) {
+                                   const QJsonObject desc = pv.toObject();
+                                   // Strictly skip accessor properties (get/set without data value) — never invokes getters!
+                                   if (!desc.contains(QStringLiteral("value"))) continue;
+                                   if (!desc.value(QStringLiteral("enumerable")).toBool(true)) continue;
+                                   const QString name = desc.value(QStringLiteral("name")).toString();
+                                   if (name.isEmpty()) continue;
+                                   if (path.isEmpty() && isSkippedCdpGlobal(name)) continue;
+                                   const QJsonObject valObj = desc.value(QStringLiteral("value")).toObject();
+                                   if (valObj.value(QStringLiteral("type")).toString() == QLatin1String("function")) continue;
+                                   filtered.append(desc);
+                               }
+
+                               const int totalKnown = filtered.size();
+                               int startIdx = 0;
+                               if (!parseCdpInspectCursor(cursor, path, totalKnown, &startIdx)) {
+                                   cb(QJsonObject{
+                                       {QStringLiteral("protocolVersion"), QStringLiteral("2")},
+                                       {QStringLiteral("ok"), false},
+                                       {QStringLiteral("state"), QStringLiteral("error")},
+                                       {QStringLiteral("error"), QStringLiteral("cursor-stale")}
+                                   });
+                                   return;
+                               }
+
+                               QJsonArray items;
+                               const int endIdx = qMin(totalKnown, startIdx + pageSize);
+                               for (int i = startIdx; i < endIdx; ++i) {
+                                   const QJsonObject &desc = filtered[i];
+                                   const QString name = desc.value(QStringLiteral("name")).toString();
+                                   QString itemType;
+                                   const QJsonValue itemVal = summarizeCdpRemoteValue(desc.value(QStringLiteral("value")).toObject(), &itemType);
+                                   items.append(QJsonObject{
+                                       {QStringLiteral("name"), name},
+                                       {QStringLiteral("path"), formatJsMemberPath(path, name, isArray)},
+                                       {QStringLiteral("type"), itemType},
+                                       {QStringLiteral("value"), itemVal}
+                                   });
+                               }
+                               const bool hasNextPage = endIdx < totalKnown;
+                               const QString endCursor = hasNextPage
+                                                             ? QStringLiteral("v1:%1:%2:%3").arg(path).arg(totalKnown).arg(endIdx)
+                                                             : QString();
+                               const QJsonObject result{
+                                   {QStringLiteral("path"), path},
+                                   {QStringLiteral("type"), isArray ? QStringLiteral("array") : QStringLiteral("object")},
+                                   {QStringLiteral("items"), items},
+                                   {QStringLiteral("pageInfo"), QJsonObject{
+                                       {QStringLiteral("hasNextPage"), hasNextPage},
+                                       {QStringLiteral("endCursor"), endCursor},
+                                       {QStringLiteral("totalKnown"), totalKnown}
+                                   }}
+                               };
+                               cb(QJsonObject{
+                                   {QStringLiteral("protocolVersion"), QStringLiteral("2")},
+                                   {QStringLiteral("ok"), true},
+                                   {QStringLiteral("state"), QStringLiteral("executed")},
+                                   {QStringLiteral("result"), result}
+                               });
+                           },
+                           timeoutMs);
                    },
                    timeoutMs);
 }

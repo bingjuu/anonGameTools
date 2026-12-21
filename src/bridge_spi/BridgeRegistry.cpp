@@ -20,6 +20,68 @@ void BridgeRegistry::registerFactory(const QString &bridgeKey, BridgeFactory fac
     m_factories.insert(bridgeKey.trimmed().toLower(), std::move(factory));
 }
 
+void BridgeRegistry::unregisterFactory(const QString &bridgeKey)
+{
+    if (bridgeKey.trimmed().isEmpty()) return;
+    QMutexLocker locker(&m_mutex);
+    m_factories.remove(bridgeKey.trimmed().toLower());
+}
+
+void BridgeRegistry::registerLaunchHook(const QString &bridgeKey, BridgeLaunchHook hook)
+{
+    if (bridgeKey.trimmed().isEmpty()) return;
+    QMutexLocker locker(&m_mutex);
+    const QString key = bridgeKey.trimmed().toLower();
+    if (!hook) m_launchHooks.remove(key);
+    else m_launchHooks.insert(key, std::move(hook));
+}
+
+BridgeLaunchHook BridgeRegistry::launchHook(const QString &bridgeKey) const
+{
+    QMutexLocker locker(&m_mutex);
+    return m_launchHooks.value(bridgeKey.trimmed().toLower());
+}
+
+void BridgeRegistry::registerAttachHook(const QString &bridgeKey, BridgeAttachHook hook)
+{
+    if (bridgeKey.trimmed().isEmpty()) return;
+    QMutexLocker locker(&m_mutex);
+    const QString key = bridgeKey.trimmed().toLower();
+    if (!hook) m_attachHooks.remove(key);
+    else m_attachHooks.insert(key, std::move(hook));
+}
+
+BridgeAttachHook BridgeRegistry::attachHook(const QString &bridgeKey) const
+{
+    QMutexLocker locker(&m_mutex);
+    return m_attachHooks.value(bridgeKey.trimmed().toLower());
+}
+
+BridgeRegistry::ScopedFactory::ScopedFactory(const QString &bridgeKey, BridgeFactory factory)
+    : m_key(bridgeKey.trimmed().toLower())
+{
+    auto &reg = BridgeRegistry::instance();
+    if (m_key.isEmpty() || !factory) return;
+    QMutexLocker locker(&reg.m_mutex);
+    if (reg.m_factories.contains(m_key)) {
+        m_hadPrevious = true;
+        m_previous = reg.m_factories.value(m_key);
+    }
+    reg.m_factories.insert(m_key, std::move(factory));
+}
+
+BridgeRegistry::ScopedFactory::~ScopedFactory()
+{
+    if (m_key.isEmpty()) return;
+    auto &reg = BridgeRegistry::instance();
+    QMutexLocker locker(&reg.m_mutex);
+    if (m_hadPrevious && m_previous) {
+        reg.m_factories.insert(m_key, std::move(m_previous));
+    } else {
+        reg.m_factories.remove(m_key);
+    }
+}
+
 std::unique_ptr<IGameBridge> BridgeRegistry::create(const QString &bridgeKey, QObject *parent) const
 {
     BridgeFactory fn;

@@ -87,8 +87,12 @@ namespace UnityTools
                 var prop = type.GetProperty(name, InstanceFlags | BindingFlags.DeclaredOnly);
                 if (prop != null && prop.CanRead && prop.GetIndexParameters().Length == 0)
                 {
-                    value = prop.GetValue(obj, null);
-                    return true;
+                    var getter = prop.GetGetMethod(true);
+                    if (getter != null && UnsafeInteropGuard.IsSafe(getter))
+                    {
+                        value = getter.Invoke(obj, null);
+                        return true;
+                    }
                 }
                 var field = type.GetField(name, InstanceFlags | BindingFlags.DeclaredOnly);
                 if (field != null)
@@ -108,8 +112,12 @@ namespace UnityTools
                 var prop = type.GetProperty(name, InstanceFlags | BindingFlags.DeclaredOnly);
                 if (prop != null && prop.CanWrite && prop.GetIndexParameters().Length == 0)
                 {
-                    prop.SetValue(obj, value, null);
-                    return true;
+                    var setter = prop.GetSetMethod(true);
+                    if (setter != null && UnsafeInteropGuard.IsSafe(setter))
+                    {
+                        setter.Invoke(obj, new[] { value });
+                        return true;
+                    }
                 }
                 var field = type.GetField(name, InstanceFlags | BindingFlags.DeclaredOnly);
                 if (field != null && !field.IsInitOnly && !field.IsLiteral)
@@ -167,9 +175,10 @@ namespace UnityTools
         internal static object MakeVector(Type vectorType, float x, float y, float z)
         {
             var ctor3 = vectorType.GetConstructor(new[] { typeof(float), typeof(float), typeof(float) });
-            if (ctor3 != null) return ctor3.Invoke(new object[] { x, y, z });
+            object created;
+            if (ctor3 != null && UnsafeInteropGuard.TryInvoke(ctor3, null, new object[] { x, y, z }, out created)) return created;
             var ctor2 = vectorType.GetConstructor(new[] { typeof(float), typeof(float) });
-            if (ctor2 != null) return ctor2.Invoke(new object[] { x, y });
+            if (ctor2 != null && UnsafeInteropGuard.TryInvoke(ctor2, null, new object[] { x, y }, out created)) return created;
             var instance = Activator.CreateInstance(vectorType);
             SetMember(instance, "x", x);
             SetMember(instance, "y", y);

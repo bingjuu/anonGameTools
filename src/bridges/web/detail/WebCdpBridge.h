@@ -106,6 +106,13 @@ private:
                         const QJsonObject &params,
                         std::function<void(const QJsonObject &)> cb,
                         int timeoutMs = 10000);
+    void requestInPageRpc(const QString &action,
+                          const QJsonObject &args,
+                          std::function<void(const QJsonObject &)> cb,
+                          int timeoutMs);
+    void requestCdpObjectInspect(const QJsonObject &args,
+                                 std::function<void(const QJsonObject &)> cb,
+                                 int timeoutMs);
     void handleWsMessage(const QString &msg);
     void handleBindingCalled(const QJsonObject &params);
     void resolveJsTranslation(const QString &requestId, const QJsonValue &translations, const QString &error);

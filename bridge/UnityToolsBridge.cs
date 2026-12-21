@@ -69,6 +69,7 @@ namespace UnityTools
             FontFallback.EnqueueMainThread = action => _mainQueue.Enqueue(action);
             FontFallback.Install(_log.LogInfo);
             SafeRendererDemosaic.Install(_log.LogInfo);
+            RuntimeIndex.EnsureSceneLifecycleHooks();
             if (_objectAccess == null)
             {
                 _objectAccess = new ObjectAccess();
@@ -181,6 +182,7 @@ namespace UnityTools
             _objectAccess?.Clear();
             _entries?.Clear();
             _statFinder.Clear();
+            RuntimeIndex.Shared.Clear();
         }
 
         private static string HandleRequest(string method, string path, string body, IDictionary<string, string> headers)
@@ -196,7 +198,7 @@ namespace UnityTools
             if (path == "/objects/find") return FindObjectsNode(args);
             if (path == "/objects/release")
             {
-                if (args["all"].AsBool) { _entries.Clear(); _statFinder.Clear(); }
+                if (args["all"].AsBool) { _entries.Clear(); _statFinder.Clear(); RuntimeIndex.Shared.Clear(); }
                 return _objectAccess.ExecuteNode("release", args);
             }
             if (path == "/objects/inspect" || path == "/objects/read"
@@ -208,11 +210,6 @@ namespace UnityTools
 
         private static JSONNode CapabilitiesNode()
         {
-            foreach (var component in UnityCoreReflect.FindObjectsOfTypeAll(UnityHostReflect.MonoBehaviourType))
-            {
-                if (UnityHostReflect.IsObjectInLoadedScene(component))
-                    _entries.RegisterProvider(component, null);
-            }
             var providers = _entries.ProviderRows();
             var consoles = _entries.DiscoverConsoles(AppDomain.CurrentDomain.GetAssemblies());
             return BridgeRouter.BuildCapabilities(new CapabilitiesInput

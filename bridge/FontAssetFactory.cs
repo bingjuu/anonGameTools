@@ -84,6 +84,8 @@ namespace UnityTools
                 _maxTexSizePropCache[sysInfoType] = prop;
             }
             if (prop == null || !prop.CanRead) return DefaultAtlasSize;
+            var getter = prop.GetGetMethod(true);
+            if (getter == null || !UnsafeInteropGuard.IsSafe(getter)) return DefaultAtlasSize;
 
             try
             {
@@ -298,6 +300,13 @@ namespace UnityTools
             bool matchedCjkIdeograph = false;
             try
             {
+                if (tryAddTarget != null && !UnsafeInteropGuard.IsSafe(tryAddTarget)) tryAddTarget = null;
+                if (hasCharTarget != null && !UnsafeInteropGuard.IsSafe(hasCharTarget)) hasCharTarget = null;
+                if (tryAddTarget == null && hasCharTarget == null)
+                {
+                    result.Reason = "verify-method-unsafe";
+                    return false;
+                }
                 if (tryAddTarget != null)
                 {
                     var p = tryAddTarget.GetParameters();
@@ -455,7 +464,7 @@ namespace UnityTools
                 }
                 if (handlerArg == null) return false;
 
-                if (addMethod != null)
+                if (addMethod != null && UnsafeInteropGuard.IsSafe(addMethod))
                 {
                     try
                     {
@@ -472,9 +481,9 @@ namespace UnityTools
                     }
                 }
 
-                if (prop != null && prop.CanWrite)
+                if (prop != null && prop.CanWrite && UnsafeInteropGuard.IsSafe(prop.GetSetMethod(true)))
                 {
-                    var current = prop.CanRead ? prop.GetValue(null, null) : null;
+                    var current = (prop.CanRead && UnsafeInteropGuard.IsSafe(prop.GetGetMethod(true))) ? prop.GetValue(null, null) : null;
                     var combined = CombineSceneLoadedHandler(current, handlerArg, handlerType, log);
                     if (combined != null)
                     {
@@ -496,7 +505,7 @@ namespace UnityTools
             if (current is Delegate && added is Delegate)
                 return Delegate.Combine((Delegate)current, (Delegate)added);
             var addOp = handlerType.GetMethod("op_Addition", FontReflectionOps.StaticFlags, null, new[] { handlerType, handlerType }, null);
-            if (addOp != null)
+            if (addOp != null && UnsafeInteropGuard.IsSafe(addOp))
             {
                 try
                 {
@@ -509,7 +518,7 @@ namespace UnityTools
             if (il2cppDelegateType != null)
             {
                 var combine = il2cppDelegateType.GetMethod("Combine", FontReflectionOps.StaticFlags, null, new[] { il2cppDelegateType, il2cppDelegateType }, null);
-                if (combine != null)
+                if (combine != null && UnsafeInteropGuard.IsSafe(combine))
                 {
                     try
                     {
@@ -529,7 +538,7 @@ namespace UnityTools
             if (env == null || env.UnityFontType == null) return null;
             var fontType = env.UnityFontType;
             var pathCtor = fontType.GetConstructor(BindingFlags.Public | BindingFlags.Instance, null, new[] { typeof(string) }, null);
-            if (pathCtor != null && !String.IsNullOrEmpty(fontPath))
+            if (pathCtor != null && UnsafeInteropGuard.IsSafe(pathCtor) && !String.IsNullOrEmpty(fontPath))
             {
                 try
                 {
@@ -596,7 +605,7 @@ namespace UnityTools
                     {
                         if (m.Name != name) continue;
                         var p = m.GetParameters();
-                        if (p.Length == 1 && p[0].ParameterType.IsInstanceOfType(obj))
+                        if (p.Length == 1 && p[0].ParameterType.IsInstanceOfType(obj) && UnsafeInteropGuard.IsSafe(m))
                         {
                             m.Invoke(null, new[] { obj });
                             return;
@@ -632,7 +641,7 @@ namespace UnityTools
             int bestParams = -1;
             foreach (var method in assetType.GetMethods(FontReflectionOps.StaticFlags))
             {
-                if (method.Name != "CreateFontAsset") continue;
+                if (method.Name != "CreateFontAsset" || !UnsafeInteropGuard.IsSafe(method)) continue;
                 var p = method.GetParameters();
                 if (p.Length < 7 || p.Length > 9) continue;
                 if (p[0].ParameterType != typeof(string) || p[1].ParameterType != typeof(int)) continue;
@@ -674,7 +683,7 @@ namespace UnityTools
             MethodInfo best8 = null, best7 = null, best1 = null;
             foreach (var method in assetType.GetMethods(FontReflectionOps.StaticFlags))
             {
-                if (method.Name != "CreateFontAsset") continue;
+                if (method.Name != "CreateFontAsset" || !UnsafeInteropGuard.IsSafe(method)) continue;
                 var p = method.GetParameters();
                 if (p.Length == 0 || !p[0].ParameterType.IsAssignableFrom(unityFontType)) continue;
                 if (p.Length == 8 && p[1].ParameterType == typeof(int)) best8 = method;
@@ -734,6 +743,9 @@ namespace UnityTools
                 var toIl2CppStr = env.Il2CppRuntimeType.GetMethod("ManagedStringToIl2Cpp", FontReflectionOps.StaticFlags, null, new[] { typeof(string) }, null);
                 var ptrCtor = env.UnityFontType.GetConstructor(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance, null, new[] { typeof(IntPtr) }, null);
                 if (objNew == null || resolveIcall == null || toIl2CppStr == null || ptrCtor == null) return null;
+                if (!UnsafeInteropGuard.IsSafe(objNew) || !UnsafeInteropGuard.IsSafe(resolveIcall)
+                    || !UnsafeInteropGuard.IsSafe(toIl2CppStr) || !UnsafeInteropGuard.IsSafe(ptrCtor))
+                    return null;
 
                 var icallPtr = (IntPtr)resolveIcall.Invoke(null, new object[] { "UnityEngine.Font::Internal_CreateFontFromPath" });
                 if (icallPtr == IntPtr.Zero) return null;
@@ -769,7 +781,7 @@ namespace UnityTools
 
             // Array overload FIRST: CreateDynamicFontFromOSFont(string[], int)
             var arrayMethod = fontType.GetMethod("CreateDynamicFontFromOSFont", FontReflectionOps.StaticFlags, null, new[] { typeof(string[]), typeof(int) }, null);
-            if (arrayMethod != null)
+            if (arrayMethod != null && UnsafeInteropGuard.IsSafe(arrayMethod))
             {
                 try
                 {
@@ -784,7 +796,7 @@ namespace UnityTools
 
             // Single-string fallback: CreateDynamicFontFromOSFont(string, int)
             var singleMethod = fontType.GetMethod("CreateDynamicFontFromOSFont", FontReflectionOps.StaticFlags, null, new[] { typeof(string), typeof(int) }, null);
-            if (singleMethod == null) return null;
+            if (singleMethod == null || !UnsafeInteropGuard.IsSafe(singleMethod)) return null;
             foreach (var name in candidates)
             {
                 try
@@ -816,11 +828,15 @@ namespace UnityTools
                 foreach (var method in delegateSupportType.GetMethods(FontReflectionOps.StaticFlags))
                 {
                     if (method.Name == "ConvertDelegate" && method.IsGenericMethodDefinition && method.GetParameters().Length == 1)
-                        return method.MakeGenericMethod(targetHandlerType).Invoke(null, new object[] { clrDelegate });
+                    {
+                        var closed = method.MakeGenericMethod(targetHandlerType);
+                        if (UnsafeInteropGuard.IsSafe(closed))
+                            return closed.Invoke(null, new object[] { clrDelegate });
+                    }
                 }
             }
             var implicitOp = targetHandlerType.GetMethod("op_Implicit", FontReflectionOps.StaticFlags, null, new[] { clrDelegate.GetType() }, null);
-            return implicitOp != null ? implicitOp.Invoke(null, new object[] { clrDelegate }) : null;
+            return implicitOp != null && UnsafeInteropGuard.IsSafe(implicitOp) ? implicitOp.Invoke(null, new object[] { clrDelegate }) : null;
         }
     }
 }

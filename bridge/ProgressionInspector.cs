@@ -17,6 +17,7 @@ namespace UnityTools
         public Func<object, bool> IsAlive = value => value != null;
         public Func<object, object, bool> SameObject = (a, b) => ReferenceEquals(a, b);
         public Func<MemberInfo, bool> IsField = member => member is FieldInfo && !((FieldInfo)member).IsLiteral;
+        public StatHost.TryReadMemberFunc TryReadMember;
         public Func<object, string> NameOf = value => null;
         public Func<IEnumerable<object>> FindMonoBehaviours;
         public Func<IEnumerable<object>> FindScriptableObjects;
@@ -319,7 +320,7 @@ namespace UnityTools
                 var cleanName = ProgressionSnapshotReader.NormalizeMemberName(m.Name ?? "");
                 if (stateObj[cleanName] != null) continue;
                 object val;
-                try { val = ProgressionSnapshotReader.ReadMember(m, owner); }
+                try { val = ProgressionSnapshotReader.ReadMember(m, owner, host); }
                 catch { continue; }
                 if (val == null) continue;
                 stateObj[cleanName] = ProgressionSnapshotReader.ExpandValue(val, 1, maxDepth, host, visited, ref budget);
@@ -403,7 +404,7 @@ namespace UnityTools
                 var cleanName = ProgressionSnapshotReader.NormalizeMemberName(m.Name ?? "");
                 if (ProgressionSnapshotReader.ShouldSkipMemberName(cleanName) || fieldsObj[cleanName] != null) continue;
                 object val;
-                try { val = ProgressionSnapshotReader.ReadMember(m, asset); }
+                try { val = ProgressionSnapshotReader.ReadMember(m, asset, host); }
                 catch { continue; }
                 if (val == null) continue;
                 fieldsObj[cleanName] = ProgressionSnapshotReader.ExpandValue(val, 1, maxDepth, host, visited, ref budget);

@@ -245,16 +245,18 @@ namespace UnityTools
                 var go = MosaicReflect.GetGameObject(target);
                 if (go == null || !host.IsAlive(go)) throw new InvalidOperationException("gameobject-missing");
                 var setActive = go.GetType().GetMethod("SetActive", MosaicReflect.InstanceFlags, null, new[] { typeof(bool) }, null);
-                if (setActive == null) throw new InvalidOperationException("setactive-missing");
+                if (setActive == null || !UnsafeInteropGuard.IsSafe(setActive)) throw new InvalidOperationException("setactive-missing");
                 bool before = MosaicReflect.GetBool(go, "activeSelf", true);
-                setActive.Invoke(go, new object[] { false });
+                object ignored;
+                if (!UnsafeInteropGuard.TryInvoke(setActive, go, new object[] { false }, out ignored))
+                    throw new InvalidOperationException("setactive-missing");
                 bool after = MosaicReflect.GetBool(go, "activeSelf", true);
                 row["before"] = before ? "True" : "False";
                 row["after"] = after ? "True" : "False";
                 undo = new UndoEntry
                 {
                     Mode = mode, ObjectId = objectId, Target = go,
-                    Undo = h => setActive.Invoke(go, new object[] { before }),
+                    Undo = h => { object u; UnsafeInteropGuard.TryInvoke(setActive, go, new object[] { before }, out u); },
                     VerifyUndo = h => MosaicReflect.GetBool(go, "activeSelf", !before) == before
                 };
                 return !after;
@@ -379,23 +381,33 @@ namespace UnityTools
                 var prop = member as PropertyInfo;
                 if (field != null && (field.IsInitOnly || field.IsLiteral)) throw new InvalidOperationException("readonly-member");
                 if (prop != null && !prop.CanWrite) throw new InvalidOperationException("readonly-member");
+                if (prop != null && !UnsafeInteropGuard.IsSafeProperty(prop, true, true)) throw new InvalidOperationException("unsafe-interop-member");
 
                 var declaredType = field != null ? field.FieldType : prop.PropertyType;
-                object before = field != null ? field.GetValue(target) : prop.GetValue(target, null);
+                object before;
+                if (field != null) before = field.GetValue(target);
+                else if (!UnsafeInteropGuard.TryGetPropertyValue(prop, target, null, out before)) throw new InvalidOperationException("unsafe-interop-member");
                 object desired = ConvertSwitchValue(action["value"], declaredType);
 
                 if (field != null) field.SetValue(target, desired);
-                else prop.SetValue(target, desired, null);
+                else if (!UnsafeInteropGuard.TrySetPropertyValue(prop, target, desired, null)) throw new InvalidOperationException("unsafe-interop-member");
 
-                object after = field != null ? field.GetValue(target) : prop.GetValue(target, null);
+                object after;
+                if (field != null) after = field.GetValue(target);
+                else if (!UnsafeInteropGuard.TryGetPropertyValue(prop, target, null, out after)) throw new InvalidOperationException("unsafe-interop-member");
                 row["member"] = memberName;
                 row["before"] = before == null ? "null" : Convert.ToString(before, CultureInfo.InvariantCulture);
                 row["after"] = after == null ? "null" : Convert.ToString(after, CultureInfo.InvariantCulture);
                 undo = new UndoEntry
                 {
                     Mode = mode, ObjectId = objectId, Target = target,
-                    Undo = h => { if (field != null) field.SetValue(target, before); else prop.SetValue(target, before, null); },
-                    VerifyUndo = h => ValuesEqual(field != null ? field.GetValue(target) : prop.GetValue(target, null), before)
+                    Undo = h => { if (field != null) field.SetValue(target, before); else UnsafeInteropGuard.TrySetPropertyValue(prop, target, before, null); },
+                    VerifyUndo = h => {
+                        object curVal;
+                        if (field != null) curVal = field.GetValue(target);
+                        else if (!UnsafeInteropGuard.TryGetPropertyValue(prop, target, null, out curVal)) return false;
+                        return ValuesEqual(curVal, before);
+                    }
                 };
                 return ValuesEqual(after, desired);
             }

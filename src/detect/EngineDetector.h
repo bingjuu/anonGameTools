@@ -62,7 +62,11 @@ struct EngineProfile {
     bool isSugarCube = false;
     QString warning;
 
-    bool isValid() const { return family != RuntimeFamily::Unknown && kind != EngineKind::Unknown; }
+    bool isValid() const
+    {
+        return (family != RuntimeFamily::Unknown && kind != EngineKind::Unknown)
+            || !kindId.trimmed().isEmpty();
+    }
 };
 
 EngineProfile detect(const QString &targetPath);

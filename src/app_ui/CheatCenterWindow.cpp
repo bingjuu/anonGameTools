@@ -2,6 +2,7 @@
 #include "detail/CheatCenterWindowInternal.h"
 
 #include "bridge_spi/BridgeRegistry.h"
+#include "detect/EngineDescriptor.h"
 #include "ui_kit/CardGroup.h"
 #include "ui_kit/ConsolePresentation.h"
 #include "ui_kit/EmbeddedTableModel.h"
@@ -511,8 +512,9 @@ void CheatCenterWindow::updateLanguage(int lang)
     m_translationTitle->setText(zh ? QStringLiteral("启用翻译（当前游戏）") : QStringLiteral("Enable live translation (current game)"));
     m_translationPreference->setAccessibleName(m_translationTitle->text());
     setTranslationWord(m_translationWord);
+    const auto *desc = agt::detect::findEngineDescriptorForProfile(m_activeProfile);
     if (m_universalMode && m_universalBridgeConnected && m_translationPreference->isChecked()
-        && m_activeProfile.family == engine::RuntimeFamily::NativeMemory) {
+        && desc && desc->usesNativeMemoryConsoleMode) {
         const QString readyText = nativeLiveHookReadyText();
         if (!readyText.isEmpty()) {
             m_translationStatus->setText(readyText);
